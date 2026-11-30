@@ -67,17 +67,17 @@ The exact field widths, field order, and byte positions are defined in
 
 ### Archive End Frame
 
-The final clean archive-level frame, with `channel_type = archive_end`. An archive is not cleanly complete unless a valid Archive End frame is found with `CLEAN_END = 1`.
+The final clean archive-level frame, with `channel_type = archive_end`. An archive is not cleanly complete unless a valid Archive End frame is found with `CLEAN_END = 1`. It carries no frame payload (`frame_payload_size = 0`) and carries an archive-level summary commitment (`total_slices`, `total_content_bytes`, `archive_digest`) in `sideband_data`.
 
 ### Archive Catalog
 
-Optional advisory metadata listing the planned contents of the whole archive: the plan file, carried as the leading `ch_metadata` run of slice 0 (see [09-plan-metadata.md](09-plan-metadata.md)). It is not required for basic restore correctness. The Archive End frame carries no payload.
+Optional metadata listing the planned slices and authoritative archived entry metadata of a plan-driven archive: the plan stream, carried as the leading `ch_metadata` run of slice 0 (see [09-plan-metadata.md](09-plan-metadata.md)). For readers, it serves as an advisory index for listing and slice selection and is not required for basic restore correctness.
 
 ## Payload Terms
 
 ### Payload
 
-The byte stream transported by NeoTape. NeoTape core is payload-format agnostic and does not enforce any payload profile.
+The byte stream transported by NeoTape `ch_content` frames. `payload_kind` identifies the content format (`payload_raw` or `payload_pax`), while the framing layer itself transports opaque record bytes without parsing payload internals.
 
 ## Frame Flags
 
@@ -92,8 +92,8 @@ Frame flag indicating that the `signature` field holds a signature of this frame
 ### SIDEBAND
 
 Frame flag indicating that `sideband_data` contains meaningful
-channel-type-specific data. No `header_version = 1` channel defines sideband
-data, so the flag is prohibited on every frame.
+channel-type-specific data. In `header_version = 1`, `archive_end` requires
+`SIDEBAND = 1` and `ch_content` / `ch_metadata` require `SIDEBAND = 0`.
 
 ### CLEAN_END
 
@@ -152,9 +152,10 @@ The fixed NeoTape record size for an entire archive, including all its volumes, 
 
 ### Repeated Archive Identity Fields
 
-`archive_uuid`, `archive_label`, `volume_seq_num`, and `volume_block_size_kib`
-are repeated in every frame, so any frame identifies its archive on its own.
-`archive_uuid` is the authoritative identity; `archive_label` and
+`archive_uuid`, `archive_label`, `created_utc`, `payload_kind`,
+`volume_seq_num`, and `volume_block_size_kib` are repeated in every frame, so
+any frame identifies its archive, creation timestamp, and content format on its
+own. `archive_uuid` is the authoritative identity; `archive_label` and
 `volume_seq_num` are operator-facing.
 
 ## Spool Concepts

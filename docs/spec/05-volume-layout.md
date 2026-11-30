@@ -59,7 +59,7 @@ Physical Medium (LTO tape)
 
 ## No Volume Header
 
-There is no dedicated Volume Header tape file. The first NeoTape record on a new volume may begin a slice, continue an interrupted slice, replay an unacknowledged suffix, or contain only the Archive End marker. Every frame repeats `volume_block_size_kib`, `archive_uuid`, `archive_label`, and `volume_seq_num`, so a reader can parse a frame independently. Complete continuity validation and replay detection still require prior archive state.
+There is no dedicated Volume Header tape file. The first NeoTape record on a new volume may begin a slice, continue an interrupted slice, replay an unacknowledged suffix, or contain only the Archive End marker. Every frame repeats `volume_block_size_kib`, `archive_uuid`, `archive_label`, `created_utc`, `payload_kind`, and `volume_seq_num`, so a reader can parse a frame independently. Complete continuity validation and replay detection still require prior archive state.
 
 Within a backend-defined physical or virtual volume, all NeoTape frames SHOULD carry the same `volume_seq_num`. A reader MAY warn if `volume_seq_num` changes unexpectedly within the same backend volume.
 
@@ -79,7 +79,7 @@ filemark
 File 1:   Slice 1 tape file
           ...
 filemark
-File N:   Archive End frame (END, CLEAN_END)
+File N:   Archive End frame (END, SIDEBAND, CLEAN_END)
 filemark
 ```
 
@@ -146,11 +146,12 @@ When the writer encounters EOT (physical end of tape) or reaches the configured 
    its complete `volume_block_size_kib * 1024`-byte NeoTape record has been
    successfully written. A partial record is not part of the archive. The next
    volume MUST write the same logical frame again from byte zero. Its
-   `archive_uuid`, `global_frame_seq_num`, `slice_seq_num`,
-   `channel_frame_seq_num`, channel semantics, and payload content remain the
-   same. Only `volume_seq_num` and the resulting `frame_hash` and `signature`
-   may change; the archive block size MUST remain unchanged. The producer
-   recomputes the hash and, when signed, the signature for the new image.
+   `archive_uuid`, `archive_label`, `created_utc`, `payload_kind`,
+   `global_frame_seq_num`, `slice_seq_num`, `channel_frame_seq_num`, channel
+   semantics, sideband data, and payload content remain the same. Only
+   `volume_seq_num` and the resulting `frame_hash` and `signature` may change;
+   the archive block size MUST remain unchanged. The producer recomputes the
+   hash and, when signed, the signature for the new image.
 2. **Frame committed and acknowledged:** The next volume continues with the
    next frame. A committed frame MUST NOT be repeated merely because a
    following filemark could not be written. If acknowledgement was lost, the

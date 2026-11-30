@@ -34,6 +34,8 @@ only `ch_content`.
 
 A slice MAY span multiple archive volumes. Sequence continuity is maintained across volume boundaries: `global_frame_seq_num`, `slice_seq_num`, and `channel_frame_seq_num` do not reset at a volume boundary.
 
+For `payload_pax` archives produced from a plan ([09-plan-metadata.md](09-plan-metadata.md)), each slice's `ch_content` begins and ends on a 512-byte pax entry boundary and hardlinks do not reference entries in other slices; only the final slice ends with the 1024-byte zero tar end-of-archive marker so that concatenating all slices yields a single valid pax stream, while an isolated slice can be extracted independently by appending 1024 zero bytes if needed.
+
 ## Channel Types
 
 Channel values are assigned in
@@ -60,7 +62,7 @@ These rules apply to the current `channel_type` stream within the slice:
 | `>0`                    | `0` | Continuation frame.                         |
 | `>0`                    | `1` | Final frame of a multi-frame channel stream. |
 
-The `archive_end` frame sets `END = 1`, `CLEAN_END = 1`, and `channel_frame_seq_num = 0`.
+The `archive_end` frame sets `END = 1`, `SIDEBAND = 1`, `CLEAN_END = 1`, and `channel_frame_seq_num = 0`.
 
 ## Per-Frame Integrity
 
@@ -99,7 +101,7 @@ The writer decides when to close a slice. When it closes:
 
 - Written as the final record of a cleanly completed archive.
 - `channel_type = archive_end`.
-- `END = 1`, `CLEAN_END = 1`.
-- `frame_payload_size = 0`. The Archive End frame carries no payload.
+- `END = 1`, `SIDEBAND = 1`, `CLEAN_END = 1`.
+- `frame_payload_size = 0`. The Archive End frame carries no payload; its `sideband_data` holds `total_slices`, `total_content_bytes`, and `archive_digest` as specified in [02-frame-header.md](02-frame-header.md#sideband_data).
 - `slice_seq_num = 0`, `channel_frame_seq_num = 0`.
 - Because `archive_end` is a control frame identified by `channel_type`, these scoped sequence fields are fixed canonical values, not membership in slice 0 or a normal channel group.

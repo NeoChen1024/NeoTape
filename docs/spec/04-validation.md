@@ -57,19 +57,23 @@ For every received frame record, the validator MUST check:
   its record
 - `frame_hash`
 - Allowed `channel_type`
+- Allowed `payload_kind`
 - Allowed flag bits for the current `header_version`
 - Reserved fixed-header bytes that are required to be zero
 - `nt_name` and `nt_uuid` bytes after the terminator are zero
 - Payload padding bytes are zero
-- `SIDEBAND` clear and `sideband_data` all zero
+- Channel-specific `SIDEBAND` flag and `sideband_data` rules
 - `SIGNED` flag vs. signature-field consistency
 
 Specifically:
 
-- Unknown `channel_type` values MUST be rejected in normal mode.
+- Unknown `channel_type` or `payload_kind` values MUST be rejected in normal mode.
 - For `ch_content` and `ch_metadata`, a frame with `END = 0` MUST satisfy
   `frame_payload_size = (volume_block_size_kib * 1024) - 512`.
-- Every frame MUST have `SIDEBAND = 0` and zero-filled `sideband_data`.
+- For `ch_content` and `ch_metadata`, `SIDEBAND` MUST be `0` and all 128 bytes
+  of `sideband_data` MUST be zero.
+- For `archive_end`, `SIDEBAND` MUST be `1` and `_sideband_reserved` (bytes
+  48..127 of `sideband_data`) MUST be all zero.
 - `archive_end` is the only frame type allowed to set `CLEAN_END`.
 
 ## Signature Validation Modes
@@ -119,6 +123,8 @@ Within one logical archive instance, the validator MUST check:
 
 - `archive_uuid` consistency across all frames, including `archive_end`
 - `archive_label` consistency across all frames, including `archive_end`
+- `created_utc` consistency across all frames, including `archive_end`
+- `payload_kind` consistency across all frames, including `archive_end`
 - Decoded `volume_block_size_kib` consistency across the entire archive, including volume transitions and `archive_end`
 
 `volume_seq_num` is advisory. A validator MUST NOT use it as the sole
@@ -159,12 +165,18 @@ Physical spool file-number collisions are separate enumeration errors and are
 not permitted by this rule. This applies to any channel, including `archive_end`.
 
 A replay MUST independently pass frame integrity and the active signature
-policy. To establish equivalence with an already accepted frame, compare the
-entire record, excluding only `volume_seq_num`, `signature`, and `frame_hash`.
-All other header bytes, payload bytes, and padding MUST match. These excluded
-fields may change when a frame is reissued on a new volume; they still undergo
-their own validation. A normalized digest of these comparison bytes MAY be
-retained instead of the full original record.
+policy. Equivalence with an already accepted frame is established when both
+records have the same [`logical_frame_hash`](00-format-common.md#logical-frame-hash)
+— that is, identical canonical bytes across the entire record excluding only
+`volume_seq_num`, `signature`, and `frame_hash`. These excluded fields may
+change when a frame is reissued on a new volume; they still undergo their own
+validation.
+
+A producer MUST NOT emit a replay suffix longer than `max_replay_window = 1024`
+logical frames ([07-tcp-protocol.md](07-tcp-protocol.md#multi-volume)). A
+conforming validator MUST retain at least the most recent `1024` accepted
+`logical_frame_hash` values so any compliant replay suffix can be verified in
+bounded memory.
 
 The replay must start at a previously accepted global sequence number, proceed
 in order, and reach the prior logical endpoint before new frames are accepted.
@@ -222,15 +234,36 @@ A conforming validator MUST check that an `archive_end` frame has:
 
 - `channel_type = archive_end`
 - `END = 1`
+- `SIDEBAND = 1`
 - `CLEAN_END = 1`
 - `slice_seq_num = 0`
 - `channel_frame_seq_num = 0`
 - `frame_payload_size = 0`
+- `_sideband_reserved` (bytes 48..127 of `sideband_data`) all zero
 
 Before accepting `archive_end` as proof of clean archive conformance, the
 validator MUST confirm that every channel present in the preceding slice has
 reached `END`. Checking only the physically preceding frame is insufficient:
 another channel of the slice may still be open.
+
+When the validator has observed the logical archive stream continuously from
+`global_frame_seq_num = 0`, it MUST also verify the `sideband_data` summary
+fields ([02-frame-header.md](02-frame-header.md#sideband_data)) against the
+unique logical frames accepted before `archive_end`:
+
+- `total_slices` equals `0` if no slice preceded `archive_end`, or
+  `last_slice_seq_num + 1` otherwise;
+- `total_content_bytes` equals the sum of `frame_payload_size` across all
+  accepted logical `ch_content` frames;
+- `archive_digest` equals `chain[N]` over the `N = global_frame_seq_num`
+  accepted logical frames preceding `archive_end`, where `chain[0]` is 32 zero
+  bytes and `chain[i+1] = BLAKE3(chain[i] || logical_frame_hash[i])` (subject
+  only to the restore-mode metadata exception below).
+
+A validator seeded mid-archive (for example, a per-volume writer starting on a
+continuation volume) MUST validate the frame-local `archive_end` and
+`_sideband_reserved` rules above, without claiming whole-archive summary
+verification.
 
 Each cleanly completed logical archive instance MUST contain exactly one
 logical `archive_end`. Equivalent physical replays are handled under
@@ -257,7 +290,11 @@ warning if all of the following remain unambiguous:
 - Sequence continuity
 
 When this exception is used, the implementation SHOULD warn, ignore the
-unusable metadata payload, and continue.
+unusable metadata payload, and continue. On `archive_end`, `total_slices` and
+`total_content_bytes` MUST still match the observed logical stream; an
+`archive_digest` mismatch caused by the damaged `ch_metadata` frame MAY
+likewise be downgraded to a warning. If no `ch_metadata` integrity failure
+occurred earlier in the archive, an `archive_digest` mismatch MUST be rejected.
 
 This exception applies only to already-identified `ch_metadata`. It MUST NOT be
 used to skip:

@@ -27,7 +27,7 @@ Message direction depends on the pipeline (see [Message direction](#message-dire
 
 | ID | Name | Payload |
 |---|---|---|
-| 0x01 | `next_frame` | empty |
+| 0x01 | `next_frame` | `uint32_t` LE credit count (`>= 1`) |
 | 0x02 | `frame_record` | raw NeoTape record bytes |
 | 0x03 | `tape_eof` | empty |
 | 0x04 | `error` | UTF-8 error message |
@@ -57,49 +57,75 @@ pipeline, the Server (Extractor) pulls frames from the Client (Reader):
 `next_frame` flows Server→Client and `frame_record` / `tape_eof` flow
 Client→Server.  `error` is always bidirectional.
 
+### Credit-based pipelining
+
+`next_frame` carries a 4-byte little-endian unsigned integer `credit` (`credit >= 1`). A `next_frame` message whose payload is not 4 bytes or whose `credit` is `0` MUST be rejected with `error`.
+
+The pulling endpoint (Writer in the writing pipeline, Extractor in the reading pipeline) MAY send `next_frame(credit)` asynchronously as local buffer capacity becomes available instead of waiting for each round-trip. Credits accumulate on the sending endpoint (`credit` addition that would overflow `uint64` MUST be rejected).
+
+Neither pipeline may have more than `max_replay_window = 1024` unacknowledged `frame_record` messages in flight at any time (`next_send_seq - next_unacked_seq <= 1024`). Pullers SHOULD bound granted credits to both their local buffer capacity and `max_replay_window`, and senders MUST NOT transmit a new `frame_record` while `1024` previously sent frames remain unacknowledged.
+
 ### Writing pipeline (Archiver = Server, Writer = Client)
 
 1. Writer connects. If configured with a trusted public key, it completes the
    challenge-response exchange before opening, rewinding, or writing the target
    medium.
-2. Writer sends `next_frame`.
-3. Archiver responds with `frame_record` or `tape_eof` or `error`.
-4. Writer validates the record, writes the complete record to media, then sends
-   `ack_frame(seq)` only after the record is committed
-5. Writer requests another `next_frame` (bounded by local output buffer)
-6. On `tape_eof` from Archiver: Writer writes a filemark and continues
-   requesting frames (slice boundary).  The Archiver may send more frames
-   from subsequent slices.
-7. On `archive_end` (`frame_record` with `archive_end` channel): Writer
-   drains queued writes, commits the end record, and sends its final ACK. It
-   then writes the trailing filemark (or finalizes the spool file) before
-   reporting success. The ACK confirms the record, not the later filemark.
-   If finalization fails, Writer reports a media-layout failure and exits
-   non-zero; it SHOULD send `error` if the connection remains available.
-   The committed end record remains a valid logical completion marker and
-   MUST NOT be replayed solely to retry a filemark. The Archiver's receipt of
-   the final ACK does not certify successful media finalization.
-8. On physical EOT (tape drive reports write failure): Writer sends ACKs only
+2. Writer sends `next_frame(credit)` (for example `credit = 1` before learning
+   `volume_block_size_kib` from the first frame, then pipelined credits bounded
+   by its local output queue capacity and `max_replay_window`).
+3. While credit is positive and fewer than `max_replay_window` frames are
+   unacknowledged, Archiver streams items in order; each `frame_record` or
+   `tape_eof` (slice boundary) consumes `1` credit, or Archiver sends `error`
+   and closes on failure.
+4. Writer validates each received record, writes complete records to media in
+   order, sends `ack_frame(seq)` asynchronously as each record is committed,
+   and replenishes credits with `next_frame(credit)` as local buffer space frees up.
+5. On `tape_eof` from Archiver: Writer queues/writes a filemark at that stream
+   position and continues receiving subsequent slices.
+6. On `archive_end` (`frame_record` with `archive_end` channel): Archiver
+   consumes `1` credit, discards any remaining unused credits, sends no further
+   items, and awaits acknowledgements through `archive_end`. Writer drains
+   queued writes, commits the end record, and sends its final ACK. It then
+   writes the trailing filemark (or finalizes the spool file) before reporting
+   success. The ACK confirms the record, not the later filemark. If
+   finalization fails, Writer reports a media-layout failure and exits
+   non-zero; it SHOULD send `error` if the connection remains available. The
+   committed end record remains a valid logical completion marker and MUST NOT
+   be replayed solely to retry a filemark. The Archiver's receipt of the final
+   ACK does not certify successful media finalization.
+7. On physical EOT (tape drive reports write failure): Writer sends ACKs only
    for records that were completely committed. It does not acknowledge the
    incomplete record and exits non-zero.
 
 ### Reading pipeline (Extractor = Server, Reader = Client)
 
-1. Reader connects → Extractor sends `next_frame`
-2. Reader skips ordinary tape filemarks or spool file boundaries and sends
-   the next record as `frame_record`. Filemarks are not forwarded as
-   `tape_eof` in this direction.
-3. Extractor validates/processes the record, applying the replay rules and,
-   when enabled, the salvage rules, then sends `ack_frame(seq)` for the received record. Reader
-   MUST check the ACK payload is exactly eight bytes and matches that record.
-   This ACK permits Reader to advance; it does not certify full archive
-   conformance or durable storage of extracted output.
-4. Repeat from step 1. On accepted `archive_end`, Extractor finishes pending
-   output, sends the final ACK, and closes the connection. Reader treats the
-   subsequent close as successful completion of this archive.
-5. At the end of the current volume's readable data, Reader sends `tape_eof`
-   and disconnects. This may be EOD, physical EOT, or the end of a spool root;
-   it is not by itself clean archive completion.
+1. Reader connects → Extractor sends initial `next_frame(credit)` (bounded by
+   its validation/output buffer and `max_replay_window`).
+2. While credit is positive and fewer than `max_replay_window` sent frames
+   remain unacknowledged, Reader skips ordinary tape filemarks or spool file
+   boundaries and streams each record as `frame_record` (consuming `1` credit
+   per `frame_record`). Filemarks are not forwarded as `tape_eof` in this
+   direction.
+3. Extractor validates/processes each received record in order, applying the
+   replay rules and, when enabled, the salvage rules, then sends
+   `ack_frame(seq)` and replenishes credits via `next_frame(credit)` as buffer
+   space permits. Reader MUST check that each `ack_frame` payload is 8 bytes
+   and acknowledges its sent records in exact sequence order. This ACK permits
+   Reader to advance its unacknowledged window; it does not certify full
+   archive conformance or durable storage of extracted output.
+4. **Stop-on-`archive_end` rule:** As soon as Reader reads and forwards a frame
+   with `channel_type = archive_end`, Reader MUST immediately stop reading
+   further records from the physical medium and discard any remaining unused
+   credits. This prevents pipelined credits from advancing the physical tape
+   head past the archive's trailing filemark into a subsequent archive on the
+   same medium. On accepted `archive_end`, Extractor finishes pending output,
+   sends the final ACK, and closes the connection; Reader awaits ACKs through
+   `archive_end` and treats the subsequent close as successful completion.
+5. At the end of the current volume's readable data, Reader stops reading media,
+   discards any remaining unused credits, sends `tape_eof`, and waits until
+   every `frame_record` sent on this connection has received its `ack_frame`
+   before disconnecting. `tape_eof` may reflect EOD, physical EOT, or the end
+   of a spool root; it is not by itself clean archive completion.
 6. If the archive has not completed, Extractor retains state while the
    operator supplies the next volume and reconnects Reader.
 
@@ -155,16 +181,18 @@ for a physical tape.
 
 If a connection is lost after a write but before the ACK reaches the Archiver,
 the producer cannot know whether the record exists on media. It MAY replay the
-unacknowledged suffix on the next volume, starting immediately after its last
-acknowledged frame. Reissued frames preserve all logical data and header fields
-except the new `volume_seq_num` and recomputed `frame_hash` and `signature`.
-Readers MUST NOT emit verified replays twice; comparison and acceptance rules
-are defined in [04-validation.md](04-validation.md#replayed-records).
+unacknowledged suffix (at most `max_replay_window = 1024` logical frames) on
+the next volume, starting immediately after its last acknowledged frame.
+Reissued frames preserve all logical data and header fields except the new
+`volume_seq_num` and recomputed `frame_hash` and `signature`. Readers MUST NOT
+emit verified replays twice; comparison and acceptance rules are defined in
+[04-validation.md](04-validation.md#replayed-records).
 
 The same lost-ACK ambiguity can occur in the reading pipeline. A reconnecting
-Reader may resend an uncertain suffix, which the Extractor verifies and
-suppresses using its retained state. A receiver lacking comparison state MUST
-report that it cannot validate the replay rather than silently accept it.
+Reader may resend an uncertain suffix (at most `max_replay_window = 1024`
+frames), which the Extractor verifies and suppresses using its retained state.
+A receiver lacking comparison state MUST report that it cannot validate the
+replay rather than silently accept it.
 
 ## Security
 

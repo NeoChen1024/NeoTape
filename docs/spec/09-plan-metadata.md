@@ -3,122 +3,195 @@
 Status: normative.
 
 The `neotape-plan` command emits a machine-readable metadata stream describing
-how source filesystem trees should be packed into slices. Downstream tools
-consume this stream to produce pax slices that match the plan.
+how source filesystem trees are packed into self-contained slices and freezing
+the metadata of every archived entry. Downstream tools consume this stream to
+produce deterministic pax slices without re-querying filesystem metadata.
 
 This chapter is the authoritative source for both the planning stream consumed
-by `neotape-archiver --plan` and the archive catalog written into
-`ch_metadata`.
+by `neotape-archiver --plan` / `mt-pax --plan` and the archive catalog written
+into `ch_metadata`.
 
-The plan fixes slice boundaries before archiving starts. An interrupted
-archive can therefore be continued from the start of a slice, provided the
-same plan is used: replanning may move the boundaries. The plan is not
-required to restore an existing archive.
+The plan fixes slice boundaries, entry ordering, hardlink targets, and entry
+attributes before archiving starts. Consequently:
 
-## Record Format
+- An interrupted archive can be resumed from the start of any slice in $O(1)$
+  metadata state without rescanning earlier slices on disk.
+- Provided regular-file contents are unchanged, archiving the same plan again
+  yields a bit-for-bit identical `ch_content` and `ch_metadata` stream even if
+  filesystem timestamps, permissions, extended attributes, inode numbers, or
+  host user/group databases changed after planning.
+- The plan is not required to restore an existing archive.
+
+## Record Framing
 
 Every record is a byte sequence terminated by `\0\n` (NUL byte followed by
-newline). NUL cannot appear in file paths, so `\0\n` is an unambiguous record
-separator even when paths contain embedded newlines.
+newline). NUL cannot appear in POSIX file paths, so `\0\n` is an unambiguous
+record separator even when paths contain embedded newlines.
 
-The leading path component after the initial `/` determines the record type.
-Records whose leading component is a decimal `<slice>` number are **entry
-records**. A record whose leading component is `chdir` is a **directive** —
-it MUST appear at most once and MUST be the first record in the stream. If
-present, it changes the working directory for all subsequent entry records.
+Each logical item in the stream is one of:
+
+1. An optional `/chdir/<path>\0\n` **directive** at the start of the stream.
+2. A **main entry record** whose leading component after the initial `/` is a
+   decimal `<slice>` number, immediately followed by zero to five **sub-entry
+   records** in the exact order and count declared by the main entry's `<ext>`
+   field.
+
+Because `<ext>` declares every following sub-entry record up front, a streaming
+parser knows the exact number and types of sub-entry records to read without
+lookahead.
 
 ## Record Types
 
 ### `/chdir/<path>\0\n`
 
-Changes the working directory before processing subsequent sources. The `<path>` is
-a filesystem path to a directory, resolved using normal working-directory
-lookup, including following a symlink to a directory. A trailing `/` is not
-required to follow such a symlink.
+Changes the working directory before opening source files. `<path>` is a
+filesystem path to a directory, resolved using normal working-directory lookup,
+including following a symlink to a directory. A trailing `/` is not required to
+follow such a symlink.
 
 This directive is emitted whenever the user specified `-C <dir>` on the command
-line.
+line. `/chdir/` MUST appear at most once and MUST be the first record in the
+stream. All subsequent entry records are resolved relative to this directory.
 
-`/chdir/` MUST appear at most once and MUST be the first record in the stream.
-All entry records that follow are resolved relative to this directory.
+### Main Entry Record
 
-### `/<slice>/<file_num>/<kind>/<size>/<mtime>/<uid>/<uname>/<gid>/<gname>/<filepath>\0\n`
+```text
+/<slice>/<file_num>/<kind>/<ext>/<mode>/<size>/<mtime>/<atime>/<uid>/<uname>/<gid>/<gname>/<rdev>/<blake3>/<filepath>\0\n
+```
 
-An entry record. Fields:
+Parsers MUST split the first fourteen fields after the initial `/` at `/`
+delimiters; all remaining bytes before `\0\n` form `<filepath>`, including any
+further `/` or `\n` bytes.
 
-| Field          | Description                                                                                                            |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `<slice>`    | Slice number, not zero-padded, 0-based.                                                                                |
-| `<file_num>` | Index within the slice, not zero-padded, 0-based.                                                                      |
-| `<kind>`     | File type: `f` regular, `h` hardlink, `d` directory, `l` symlink, `c` char, `b` block, `p` fifo, `s` socket.        |
-| `<size>`     | Apparent file size in bytes (decimal). Hardlink entries (`<kind> = h`) MUST use `0`.                                 |
-| `<mtime>`    | Modification time as a signed decimal integer containing Unix epoch seconds; fractional seconds are not allowed.       |
-| `<uid>`      | Numeric owner user ID (decimal).`0` when unknown.                                                                    |
-| `<uname>`    | Owner user name as a string (empty when unknown).                                                                      |
-| `<gid>`      | Numeric group ID (decimal).`0` when unknown.                                                                         |
-| `<gname>`    | Group name as a string (empty when unknown).                                                                           |
-| `<filepath>` | Archive path (relative, may include the source-directory prefix, no leading `/`).                                    |
+| # | Field | Description |
+| --- | --- | --- |
+| 1 | `<slice>` | Slice number (`0..2^64-1` decimal, 0-based, no leading zeroes except `0`). |
+| 2 | `<file_num>` | Entry index within `<slice>` (`0..2^64-1` decimal, 0-based, no leading zeroes except `0`). |
+| 3 | `<kind>` | Entry type: `f` regular, `h` hardlink, `d` directory, `l` symlink, `c` char device, `b` block device, `p` FIFO, `s` socket. |
+| 4 | `<ext>` | Sub-entry indicator string (possibly empty `""`): subset of `lfadnx` in strictly canonical order (`l`, `f`, `a`, `d`, `n`, `x`) with no duplicate letters. See [Sub-Entry Records](#sub-entry-records). |
+| 5 | `<mode>` | Permission and special-mode bits (`S_ISUID \| S_ISGID \| S_ISVTX \| 0777`) in octal (`0000`–`7777`). File-type bits (`S_IFMT`) MUST NOT be included. Writers MUST emit 4 octal digits; readers MUST accept 1 to 4 octal digits in `0..07777`. |
+| 6 | `<size>` | Apparent file size in bytes (`0..2^64-1` decimal). MUST be `0` for every `<kind>` other than `f` (including `h`). |
+| 7 | `<mtime>` | Modification time as `<sec>` or `<sec>.<nsec>`, or `""` when unset. `<sec>` is a signed decimal integer in `-2^63..2^63-1`; `.<nsec>` is 9 ASCII digits (`000000000`–`999999999`) representing nanoseconds forward from `<sec>` (writers SHOULD omit `.<nsec>` when `0`). Empty `""` denotes unset and is distinct from Unix epoch `0`. |
+| 8 | `<atime>` | Access time encoded identically to `<mtime>`, or `""` when unset. (`ctime` is intentionally omitted.) |
+| 9 | `<uid>` | Numeric owner user ID (`0..2^32-1` decimal), or `""` when unset. |
+| 10 | `<uname>` | Owner user name without `/` or NUL (`""` when unknown or unset). |
+| 11 | `<gid>` | Numeric group ID (`0..2^32-1` decimal), or `""` when unset. |
+| 12 | `<gname>` | Group name without `/` or NUL (`""` when unknown or unset). |
+| 13 | `<rdev>` | Device numbers `<major>:<minor>` (two `0..2^32-1` decimal integers) when `<kind>` is `c` or `b` (mandatory for `c`/`b`; MUST be `""` for all other `<kind>` values). |
+| 14 | `<blake3>` | Optional full-file BLAKE3 digest as 64 lowercase hex characters (`0-9a-f`) when `<kind> = f`; MUST be `""` when not computed or when `<kind> != f`. |
+| 15 | `<filepath>` | Non-empty relative archive path (opaque bytes, no leading `/`, may include `/` and `\n`). |
 
-Path bytes in `<path>` and `<filepath>` are opaque and MUST NOT be decoded or
-re-encoded; NUL is reserved for record termination and `/` separates components.
+Path bytes in `<path>`, `<filepath>`, and `/link/` targets are opaque and MUST
+NOT be decoded, normalized, or re-encoded.
 
-All fields are mandatory — every entry record carries all 10 fields. Unknown
-or unavailable values use a reasonable zero sentinel (`0` or `""`) rather than
-being omitted. An unavailable `<mtime>` is encoded as `0`; this is intentionally
-indistinguishable from the valid Unix epoch timestamp.
+### Sub-Entry Records
 
-This record doubles as the `ch_metadata` archive catalog. A
-downstream reader can parse the same record format to list archive contents,
-compute expected per-slice progress, or compare the planned file set with
-entries actually observed in the payload. These records contain no per-file
-content digests and cannot by themselves verify file-content integrity.
+Each character in `<ext>` requires exactly one corresponding sub-entry record
+immediately after the main entry record, in the exact order listed in `<ext>`.
+Sub-entry records MUST NOT appear anywhere else in the stream.
 
-## Parsing and Ordering
+| `<ext>` letter | Record syntax | Constraints |
+| --- | --- | --- |
+| `l` | `/link/<target_path>\0\n` | Mandatory when `<kind>` is `h` or `l`; prohibited for all other `<kind>` values. `<target_path>` is non-empty opaque bytes after `/link/` up to `\0\n`. |
+| `f` | `/fflags/<text>\0\n` | Non-empty comma-separated file-flag list (e.g. `nodump,uchg`), containing no `/`, `\n`, or NUL. Prohibited when the entry has no flags. |
+| `a` | `/acl:access/<text>\0\n` | Non-empty single-line compact POSIX.1e access ACL text after `/acl:access/`. Prohibited when only base `<mode>` permissions apply. |
+| `d` | `/acl:default/<text>\0\n` | Non-empty single-line compact POSIX.1e default ACL text after `/acl:default/`. Permitted only when `<kind> = d`. |
+| `n` | `/acl:nfs4/<text>\0\n` | Non-empty single-line compact NFSv4 ACL text after `/acl:nfs4/`. Mutually exclusive with `a` and `d`. |
+| `x` | `/xattr/<k1_hex>:<v1_hex>[/<k2_hex>:<v2_hex>...]\0\n` | One or more `/`-separated extended attributes. `<name_hex>` is non-empty even-length lowercase hex of the raw attribute name bytes; `<value_hex>` is even-length lowercase hex of the raw value bytes (empty `""` for a 0-byte value). Pairs MUST be sorted in strictly increasing unsigned-byte lexicographical order of the decoded raw attribute names, with no duplicate names. |
 
-Parsers MUST split the first nine fields after the initial `/` at `/`
-delimiters; the remaining bytes are `<filepath>`, including any further `/`
-or newline bytes. `<filepath>` MUST be non-empty. `<uname>` and `<gname>`
-MUST NOT contain `/` or NUL; an unavailable or unrepresentable name is empty.
-No escaping or Unicode normalization is applied to path bytes.
+## Slice Self-Containment and Hardlink Scoping
 
-Unsigned numeric fields use ASCII decimal digits without a sign or whitespace.
-`slice`, `file_num`, and `size` are in `0..2^64-1`; `uid` and `gid` are in
-`0..2^32-1`. `mtime` is in `-2^63..2^63-1`, with an optional leading minus
-sign and otherwise decimal digits. Readers MUST reject out-of-range values,
-unknown kinds, incomplete records, and malformed field counts.
+For `<kind> = l`, `<target_path>` in `/link/<target_path>\0\n` is the raw
+symbolic link target (relative or absolute).
 
-In a complete planning stream, slices start at zero, are contiguous, and appear
-in increasing order. Within each slice, `file_num` starts at zero and increases
-by one. Entry records for a slice MUST be contiguous. Catalog records are
-parsed after concatenating the channel payloads; a record may cross frame
-boundaries.
+For `<kind> = h`, `<target_path>` MUST equal the `<filepath>` of an earlier
+entry in the **same `<slice>`** (with a smaller `<file_num>`, and `<kind>`
+neither `h` nor `d`). Cross-slice hardlinks are prohibited:
+
+- A planner SHOULD group hardlinks to the same source inode into the same slice
+  when its memory and slice-size bounds permit.
+- If links to the same source inode land in different slices, the first
+  occurrence in each slice MUST be emitted as a standalone entry (e.g.
+  `<kind> = f` with its full `<size>`), and only subsequent occurrences within
+  that same slice use `<kind> = h`.
+
+Readers MUST reject any `<kind> = h` record whose target has not already
+appeared in the current slice.
+
+## Ordering and Structural Validation
+
+Unsigned integer fields (`slice`, `file_num`, `size`, `uid`, `gid`, device
+`major`/`minor`) use canonical ASCII decimal digits without leading signs or
+whitespace. Readers MUST reject out-of-range numbers, invalid octal `<mode>`
+values, malformed timestamps or digests, unknown `<kind>` or `<ext>` letters,
+out-of-order or duplicate `<ext>` letters, missing or unexpected sub-entry
+records, and records with malformed field counts.
+
+In a complete planning stream:
+
+- Slices start at `0`, are contiguous, and appear in increasing order.
+- Within each slice, `file_num` starts at `0` and increments by `1` for each
+  main entry record (sub-entry records do not increment `file_num`).
+- Entry records for a slice MUST be contiguous.
+
+Catalog records in `ch_metadata` are parsed after concatenating the slice's
+`ch_metadata` payloads; a record may cross NeoTape frame boundaries.
+
+## Authoritative Metadata and Source-Read Semantics
+
+When creating a `payload_pax` archive from a plan:
+
+1. **Metadata construction:** Every pax entry header MUST be populated solely
+   from the plan's main entry and sub-entry fields (distinguishing unset `""`
+   fields from `0` so generated pax extended headers remain deterministic). The
+   archiver MUST NOT consult live filesystem metadata (`lstat`, `readlink`,
+   `llistxattr`, ACL queries, or user/group lookups).
+2. **Regular-file streaming and sparse files:** Only `<kind> = f` entries open
+   the source file on disk. Sparse hole maps are not part of the plan; regular
+   files are streamed sequentially as `<size>` logical bytes.
+3. **Source-file discrepancies during backup:** If a `<kind> = f` file cannot be
+   opened, yields an EOF byte count different from `<size>`, encounters a read
+   error, or fails to match a non-empty `<blake3>`:
+   - **Warning mode (default):** The archiver MUST emit a diagnostic warning and
+     preserve valid 512-byte pax header alignment for the rest of the archive:
+     an unopenable file is skipped before writing its pax header; an oversized
+     file (`actual > <size>`) is truncated to `<size>` bytes; a truncated or
+     mid-read-failed file (`actual < <size>`) is zero-padded (`0x00`) to
+     `<size>` bytes; a `<blake3>` mismatch is reported as a warning.
+   - **Strict mode (optional):** Any open error, read error, byte-count
+     mismatch, or `<blake3>` mismatch MUST immediately abort archiving as a
+     fatal error.
 
 ## Example
 
-```
+```text
 /chdir//home/user\0\n
-/0/0/f/1234/1718400000/1000/neo_chen/1000/neogroup/src/main.c\0\n
-/0/1/h/0/1718400000/1000/neo_chen/1000/neogroup/share/also-main.c\0\n
-/0/2/d/0/1718400000/1000/neo_chen/1000/neogroup/src/\0\n
-/0/3/f/5678/1718400000/0//0//docs/readme.txt\0\n
+/0/0/d//0755/0/1718400000/1718400000/1000/neo_chen/1000/neogroup///src/\0\n
+/0/1/f/x/0644/1234/1718400000.500000000/1718400000/1000/neo_chen/1000/neogroup//e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/src/main.c\0\n
+/xattr/757365722e6d696d65:746578742f782d63\0\n
+/0/2/h/l/0644/0/1718400000.500000000/1718400000/1000/neo_chen/1000/neogroup///share/also-main.c\0\n
+/link/src/main.c\0\n
+/0/3/l/l/0777/0/1718400000//0//0////docs/latest\0\n
+/link/readme.txt\0\n
+/0/4/f//0644/5678/1718400000//0//0////docs/readme.txt\0\n
 ```
 
 ## Catalog Role (`ch_metadata`)
 
 The plan metadata stream serves a dual purpose:
 
-1. **Planning** — the archiver reads entry records to determine slice boundaries
-   and file packing order.
+1. **Planning and deterministic header source** — the archiver reads records to
+   determine slice boundaries, entry order, and exact pax entry metadata.
 2. **Catalog** — a plan-driven archiver writes the plan stream, byte for byte,
    as the leading `ch_metadata` run of slice 0. A reader can list planned
-   files, find the slice holding a file, or display expected progress without
-   inspecting `ch_content`. Verifying that those files were actually archived
-   requires examining the payload.
+   entries, inspect optional `<blake3>` file digests when present, find the
+   slice holding a path, or display expected progress without reading
+   `ch_content`.
 
-The catalog describes the whole archive: each entry record's `<slice>` field
-is the `slice_seq_num` of the slice that carries the entry, independent of the
-slice whose `ch_metadata` stream carries the record. The current archiver
-writes the catalog once, in slice 0.
+The catalog describes the whole archive: each entry record's `<slice>` field is
+the `slice_seq_num` of the slice that carries the entry, independent of the
+slice whose `ch_metadata` stream carries the record. The archiver writes the
+catalog once, in slice 0.
 
 `/chdir/` directives are written with the rest of the plan. They name
 directories on the archiving host and are planning-only instructions; catalog

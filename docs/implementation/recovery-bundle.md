@@ -59,7 +59,6 @@ artifacts, VCS metadata, and local tooling state, mirroring the repository
 `.gitignore`:
 
 - `build/`
-- `build/`
 - `output/`
 - `*.o`
 - `*.a`

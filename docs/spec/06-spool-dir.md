@@ -89,7 +89,7 @@ gaps alone do not establish which frames or payload bytes are missing.
 ## Semantics
 
 - **File boundary** = a filemark. Each regular file corresponds to one NeoTape tape file.
-- **Record order** = the numeric order of `neotape-<file-num>` files, then the byte order within each file.
+- **Record order** = the numeric order of `NT<file-num>.NTS` files, then the byte order within each file.
 
 ## Multiple Archives and Append
 

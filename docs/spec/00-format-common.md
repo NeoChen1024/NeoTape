@@ -17,6 +17,7 @@ All fixed header field tables in this specification use the following datatypes:
 | `uint16`       | Unsigned 16-bit integer, little-endian.                                               |
 | `uint32`       | Unsigned 32-bit integer, little-endian.                                               |
 | `uint64`       | Unsigned 64-bit integer, little-endian.                                               |
+| `int64`        | Signed 64-bit two's-complement integer, little-endian.                                |
 | `char[N]`      | Fixed N-byte character array. NUL-terminated or NUL-padded per field rules.           |
 | `byte[N]`      | Fixed N-byte raw binary array.                                                        |
 | `byte[*]`      | Auto-calculated zero padding. Expands to the number of zero bytes needed to fill the 512-byte fixed header area. Writers MUST write zero; readers MUST include all bytes in `frame_hash`. |
@@ -54,7 +55,7 @@ A parser can always read the first 10 bytes, validate the magic value, determine
 
 ## Repeated Archive Identity Fields
 
-Every frame repeats `archive_uuid`, `archive_label`, `volume_seq_num`, and `volume_block_size_kib`. `archive_uuid` is the authoritative machine identifier. `archive_label` is a human-readable hint and MUST NOT be used as a unique key.
+Every frame repeats `archive_uuid`, `archive_label`, `created_utc`, `payload_kind`, `volume_seq_num`, and `volume_block_size_kib`. `archive_uuid` is the authoritative machine identifier. `archive_label` is a human-readable hint and MUST NOT be used as a unique key. `archive_uuid`, `archive_label`, `created_utc`, `payload_kind`, and `volume_block_size_kib` remain constant across every frame of an archive; `volume_seq_num` is advisory per backend volume.
 
 ## Header Position Rule
 
@@ -80,6 +81,16 @@ where `canonical_image` is the full `volume_block_size_kib * 1024`-byte frame wi
 - `frame_hash` (32 bytes)
 
 All other fixed header fields, payload bytes, and padding bytes are included exactly as stored.
+
+### Logical Frame Hash
+
+Cross-volume retries and lost-acknowledgement replays may reissue the same logical frame on a later volume with a different `volume_seq_num` (and recomputed `signature` and `frame_hash`). The volume-independent digest of a logical frame is:
+
+```text
+logical_frame_hash = BLAKE3(logical_canonical_image)
+```
+
+where `logical_canonical_image` is `canonical_image` with `volume_seq_num` (8 bytes) additionally treated as all-zero bytes. `logical_frame_hash` is used for replay-equivalence verification ([04-validation.md](04-validation.md#replayed-records)) and for the archive-level rolling digest stored in `archive_end` ([02-frame-header.md](02-frame-header.md#sideband_data)).
 
 ## Signing Sequence
 
@@ -144,7 +155,7 @@ For fixed header field tables, `MUST`, `SHOULD`, and `MAY` describe whether a wr
 
 Every fixed field listed in the header table has a stable position and fixed encoded size. Writers MUST NOT omit fields from the encoded header. If a writer does not produce a meaningful value for a `SHOULD` or `MAY` field, it MUST write the field's empty value instead.
 
-Empty fixed-field values are encoded as follows:
+Empty fixed-field values are encoded as follows unless a field definition in [02-frame-header.md](02-frame-header.md) specifies an explicit sentinel (such as `created_utc`):
 
 - Numeric fields: zero.
 - Fixed byte arrays: all zero bytes.

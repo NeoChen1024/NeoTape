@@ -15,16 +15,44 @@ tool's own path-safety options.
 
 ### Catalog as Index
 
-The catalog ([09-plan-metadata.md](09-plan-metadata.md)) is an advisory index,
-not authoritative metadata. Its paths, owners, sizes, and times describe what
-was planned; they never create or modify files. Readers MUST:
+In a plan-driven archive, entry metadata in `ch_content` is constructed from
+the plan ([09-plan-metadata.md](09-plan-metadata.md)), and that plan is stored
+as the slice 0 catalog. On the restore side, however, the catalog remains an
+advisory, untrusted index for listing and partial restore selection — its
+records never directly create or modify host files, and source-file read
+warnings during backup may leave `ch_content` omitting an unopenable file or
+zero-padding a truncated file. Readers MUST:
 
 - Ignore `/chdir/` records, which name directories on the archiving host.
 - Present catalog paths so that control characters or text-direction controls
   cannot make one path appear to be another.
 - Validate path safety before using catalog data for partial restore selection.
-- Treat catalog/payload discrepancies by trusting payload metadata.
+- Treat catalog/payload discrepancies on restore by trusting `ch_content` payload entries.
 - Stay within bounded memory regardless of catalog size or record length.
+
+## Compression and Confidentiality Boundary
+
+NeoTape intentionally omits built-in software compression and payload/metadata
+encryption. Frame headers, `ch_metadata` catalogs, `ch_content` payloads, and
+the socket protocol are plaintext by design, avoiding custom cryptographic
+framing, key-derivation parameters, or stream-cipher state that could hinder
+long-term archival recovery decades later.
+
+Deployments that require compression or confidentiality delegate each layer to
+its native mechanism:
+
+- **LTO tape media:** Use the tape drive's native hardware compression (SLDC)
+  and drive-level encryption (LTO-4+ AES-256-GCM). The drive compresses and
+  then encrypts physical datasets transparently without host CPU overhead while
+  preserving independent NeoTape frame boundaries for scanning and salvage.
+  When full-tape hardware encryption is active, any BOT `RECOVERY.TAR` bundle
+  on that cartridge is also encrypted on media; operators MUST store the media
+  encryption key and unencrypted recovery tooling independently of the
+  encrypted tape.
+- **Spool media:** Use underlying filesystem or block-device encryption and
+  compression (for example ZFS native encryption or LUKS).
+- **Network transport:** Tunnel remote socket connections over an authenticated,
+  encrypted channel (see [Transport Security](#transport-security)).
 
 ## Integrity vs. Authentication
 

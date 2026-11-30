@@ -23,7 +23,7 @@ File 1:   Slice 1 tape file
           +-- ch_content Frame (END, slice=1, channel-frame-seq=0)
           +-- payload bytes
 filemark
-File 2:   Archive End frame (END, CLEAN_END)
+File 2:   Archive End frame (END, SIDEBAND, CLEAN_END)
 filemark
 ```
 
