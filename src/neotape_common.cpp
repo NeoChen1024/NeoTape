@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <clocale>
 #include <cmath>
@@ -172,9 +173,118 @@ string hex_encode(std::span<const uint8_t> bytes) {
     return result;
 }
 
+namespace {
+
+int decode_lower_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    return -1;
+}
+
+// Howard Hinnant's civil-from-days / days-from-civil algorithms over the
+// proleptic Gregorian calendar, keeping timestamp formatting and parsing
+// independent of C locales, TZ, and 32-bit tm_year limits.
+struct CivilDate {
+    int64_t year = 0;
+    unsigned month = 0;
+    unsigned day = 0;
+};
+
+CivilDate civil_from_days(int64_t z) {
+    z += 719468;
+    int64_t const era = (z >= 0 ? z : z - 146096) / 146097;
+    auto const doe = static_cast<uint64_t>(z - era * 146097);
+    auto const yoe =
+        (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t const y = static_cast<int64_t>(yoe) + era * 400;
+    auto const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    auto const mp = (5 * doy + 2) / 153;
+    auto const d = static_cast<unsigned>(doy - (153 * mp + 2) / 5 + 1);
+    auto const m = static_cast<unsigned>(mp < 10 ? mp + 3 : mp - 9);
+    return {y + (m <= 2 ? 1 : 0), m, d};
+}
+
+bool is_leap_year(int64_t y) {
+    return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+}
+
+unsigned days_in_month(int64_t y, unsigned m) {
+    constexpr unsigned table[] = {0,  31, 28, 31, 30, 31, 30,
+                                  31, 31, 30, 31, 30, 31};
+    return m == 2 && is_leap_year(y) ? 29 : table[m];
+}
+
+int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2 ? 1 : 0;
+    int64_t const era = (y >= 0 ? y : y - 399) / 400;
+    auto const yoe = static_cast<unsigned>(y - era * 400);
+    unsigned const mp = m > 2 ? m - 3 : m + 9;
+    unsigned const doy = (153 * mp + 2) / 5 + d - 1;
+    unsigned const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+bool parse_fixed_digits(string_view text, std::size_t pos, std::size_t count,
+                        unsigned &out) {
+    if (pos + count > text.size()) {
+        return false;
+    }
+    unsigned value = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        char const c = text[pos + i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        value = value * 10U + static_cast<unsigned>(c - '0');
+    }
+    out = value;
+    return true;
+}
+
+} // namespace
+
+std::vector<uint8_t> hex_decode_lower(string_view text, string_view name) {
+    if (text.size() % 2 != 0) {
+        throw std::invalid_argument(format("odd hex length for {}", name));
+    }
+    std::vector<uint8_t> out;
+    out.reserve(text.size() / 2);
+    for (std::size_t i = 0; i < text.size(); i += 2) {
+        int const hi = decode_lower_hex_nibble(text[i]);
+        int const lo = decode_lower_hex_nibble(text[i + 1]);
+        if (hi < 0 || lo < 0) {
+            throw std::invalid_argument(format("invalid lowercase hex in {}", name));
+        }
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return out;
+}
+
 uint64_t parse_uint(string_view text, string_view name, uint64_t minimum,
                     uint64_t maximum) {
     uint64_t value = 0;
+    if (text.empty()) {
+        throw std::invalid_argument(format("{} is empty", name));
+    }
+    auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size()) {
+        throw std::invalid_argument(format("invalid {}: {}", name, text));
+    }
+    if (value < minimum || value > maximum) {
+        throw std::out_of_range(
+            format("{} must be from {} to {}", name, minimum, maximum));
+    }
+    return value;
+}
+
+int64_t parse_int64(string_view text, string_view name, int64_t minimum,
+                    int64_t maximum) {
+    int64_t value = 0;
     if (text.empty()) {
         throw std::invalid_argument(format("{} is empty", name));
     }
@@ -240,6 +350,69 @@ string humanize_number(std::size_t number) {
         return format("{:.1f}{}", value, suffixes[suffix_index]);
     }
     return format("{:.0f}{}", std::round(value), suffixes[suffix_index]);
+}
+
+int64_t current_utc_seconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+string format_utc_iso8601(int64_t epoch_seconds) {
+    constexpr int64_t seconds_per_day = 86400;
+    int64_t days = epoch_seconds / seconds_per_day;
+    int64_t rem = epoch_seconds % seconds_per_day;
+    if (rem < 0) {
+        rem += seconds_per_day;
+        --days;
+    }
+    CivilDate const date = civil_from_days(days);
+    auto const hour = static_cast<unsigned>(rem / 3600);
+    auto const minute = static_cast<unsigned>((rem % 3600) / 60);
+    auto const second = static_cast<unsigned>(rem % 60);
+    if (date.year >= 0 && date.year <= 9999) {
+        return format("{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z", date.year,
+                      date.month, date.day, hour, minute, second);
+    }
+    return format("{:+05d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z", date.year,
+                  date.month, date.day, hour, minute, second);
+}
+
+string format_created_utc(int64_t created_utc) {
+    if (created_utc == std::numeric_limits<int64_t>::min()) {
+        return "unspecified";
+    }
+    return format_utc_iso8601(created_utc);
+}
+
+int64_t parse_created_utc_arg(string_view text) {
+    if (text == "none") {
+        return std::numeric_limits<int64_t>::min();
+    }
+    if (text.size() == 20 && text[4] == '-' && text[7] == '-' &&
+        text[10] == 'T' && text[13] == ':' && text[16] == ':' &&
+        text[19] == 'Z') {
+        unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+        if (!parse_fixed_digits(text, 0, 4, year) ||
+            !parse_fixed_digits(text, 5, 2, month) ||
+            !parse_fixed_digits(text, 8, 2, day) ||
+            !parse_fixed_digits(text, 11, 2, hour) ||
+            !parse_fixed_digits(text, 14, 2, minute) ||
+            !parse_fixed_digits(text, 17, 2, second) || month < 1 ||
+            month > 12 || day < 1 ||
+            day > days_in_month(static_cast<int64_t>(year), month) ||
+            hour > 23 || minute > 59 || second > 59) {
+            throw std::invalid_argument(
+                format("invalid UTC ISO-8601 timestamp: {}", text));
+        }
+        int64_t const days = days_from_civil(static_cast<int64_t>(year), month, day);
+        return days * 86400 + static_cast<int64_t>(hour) * 3600 +
+               static_cast<int64_t>(minute) * 60 +
+               static_cast<int64_t>(second);
+    }
+    return parse_int64(text, "created-utc",
+                       std::numeric_limits<int64_t>::min() + 1,
+                       std::numeric_limits<int64_t>::max());
 }
 
 void ensure_utf8_ctype_locale() {

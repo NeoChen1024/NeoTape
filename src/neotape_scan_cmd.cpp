@@ -3,6 +3,7 @@
 #include "neotape/media.hpp"
 #include "neotape/resume.hpp"
 #include "neotape/tape.hpp"
+#include "neotape/validate.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -174,6 +175,89 @@ vector<string> scan_tape_source(const string &path, bool verbose,
     return issues;
 }
 
+// Full-record scan used only when rebuilding a resume file, so cumulative
+// content bytes and the linear archive_digest chain at each slice boundary
+// match what the archiver recorded.
+template <typename Handler>
+vector<string>
+scan_for_resume(const SourceLocator &source, bool verbose,
+                std::optional<FrameHeader> &resume_first,
+                vector<neotape::ResumePoint> &resume_points,
+                std::optional<uint64_t> &resume_archive_end, Handler &&handle) {
+    vector<string> issues;
+    neotape::RecordReader reader(source);
+    neotape::FrameValidator validator;
+    bool saw_frame = false;
+    bool first_in_file = true;
+    std::optional<uint64_t> last_slice;
+    for (;;) {
+        auto record = reader.next();
+        if (record.event == neotape::RecordEvent::end)
+            break;
+        if (record.event == neotape::RecordEvent::filemark) {
+            first_in_file = true;
+            continue;
+        }
+        const auto *data =
+            reinterpret_cast<const uint8_t *>(record.record.data());
+        if (!saw_frame && !neotape::has_frame_magic(data, record.record.size())) {
+            if (verbose && first_in_file)
+                std::cout << format("Tapefile #{}: non-NeoTape prefix\n",
+                                    record.file_num);
+            reader.skip_file();
+            first_in_file = true;
+            continue;
+        }
+        neotape::CheckedFrame checked;
+        try {
+            checked = neotape::check_frame(data, record.record.size());
+        } catch (const std::exception &e) {
+            issues.push_back(format("tapefile #{} ({}): {}", record.file_num,
+                                    record.source_name, e.what()));
+            first_in_file = false;
+            continue;
+        }
+        if (!saw_frame) {
+            validator.seed_for_stream_start(checked.header);
+            saw_frame = true;
+        }
+        if (first_in_file) {
+            handle(FirstFrame{record.file_num, checked.header});
+            first_in_file = false;
+        }
+
+        uint64_t const content_before = validator.observed_content_bytes;
+        neotape::Hash const digest_before = validator.observed_archive_digest;
+        if (auto err = validator.validate(checked, data)) {
+            issues.push_back(format("tapefile #{} ({}): {}", record.file_num,
+                                    record.source_name, *err));
+            continue;
+        }
+        if (validator.last_was_replay)
+            continue;
+
+        const FrameHeader &header = checked.header;
+        if (!resume_first)
+            resume_first = header;
+        if (header.channel_type == neotape::ChannelType::ARCHIVE_END) {
+            resume_archive_end = header.global_frame_seq_num;
+        } else {
+            if (header.slice_seq_num > 0 &&
+                (!last_slice || header.slice_seq_num != *last_slice)) {
+                resume_points.push_back({
+                    .slice = header.slice_seq_num,
+                    .global_seq = header.global_frame_seq_num,
+                    .volume = header.volume_seq_num,
+                    .content_bytes = content_before,
+                    .archive_digest = digest_before,
+                });
+            }
+            last_slice = header.slice_seq_num;
+        }
+    }
+    return issues;
+}
+
 ArchiveEntry *find_archive(vector<ArchiveEntry> &archives,
                            const FrameHeader &header) {
     auto it = std::ranges::find_if(archives, [&](const ArchiveEntry &entry) {
@@ -187,26 +271,32 @@ ArchiveEntry *find_archive(vector<ArchiveEntry> &archives,
 }
 
 void print_new_archive(const FirstFrame &frame) {
-    std::cout << format("Archive first seen at tapefile #{}: archive_uuid={} "
-                        "archive_label=\"{}\"\n",
-                        frame.tapefile_num, frame.header.archive_uuid,
-                        frame.header.archive_label);
+    std::cout << format(
+        "Archive first seen at tapefile #{}: archive_uuid={} "
+        "archive_label=\"{}\" payload_kind={} created_utc={}\n",
+        frame.tapefile_num, frame.header.archive_uuid,
+        frame.header.archive_label,
+        neotape::payload_kind_name(frame.header.payload_kind),
+        neotape::format_created_utc(frame.header.created_utc));
 }
 
 void print_verbose_first_frame(const FirstFrame &frame, bool is_new_archive) {
     std::cout << format(
         "Tapefile #{}: channel={} global_frame_seq_num={} "
         "slice_seq_num={} channel_frame_seq_num={} archive_uuid={} "
-        "archive_label=\"{}\" new_archive={}\n",
+        "archive_label=\"{}\" payload_kind={} created_utc={} new_archive={}\n",
         frame.tapefile_num,
         neotape::channel_type_name(frame.header.channel_type),
         frame.header.global_frame_seq_num, frame.header.slice_seq_num,
         frame.header.channel_frame_seq_num, frame.header.archive_uuid,
-        frame.header.archive_label, is_new_archive ? "yes" : "no");
+        frame.header.archive_label,
+        neotape::payload_kind_name(frame.header.payload_kind),
+        neotape::format_created_utc(frame.header.created_utc),
+        is_new_archive ? "yes" : "no");
 }
 
-// Rebuild a resume file from the first frame of each tape file. The plan
-// hash is not on the media in a form this scan reads, so it is left empty.
+// Rebuild a resume file from the archive frames on the source. The plan hash
+// is not stored separately from the slice 0 catalog, so it is left empty.
 void write_resume_output(const fs::path &path,
                          const std::optional<FrameHeader> &first,
                          const vector<neotape::ResumePoint> &points,
@@ -224,6 +314,7 @@ void write_resume_output(const fs::path &path,
     string text = neotape::encode_resume_header({
         .archive_uuid = first->archive_uuid,
         .block_size_kib = first->volume_block_size_kib,
+        .created_utc = first->created_utc,
         .sign_key_id = key_id,
         .plan_blake3 = {},
         .archive_name = first->archive_label,
@@ -248,20 +339,6 @@ int do_scan(const Options &opts) {
 
     auto handle_first_frame = [&](const FirstFrame &frame) {
         ++tapefiles_scanned;
-        if (opts.resume_output) {
-            const FrameHeader &header = frame.header;
-            if (!resume_first)
-                resume_first = header;
-            // A tape file that opens with a channel's first frame is the
-            // start of its slice; slice 0 is never a resume point.
-            if (header.channel_type == neotape::ChannelType::ARCHIVE_END)
-                resume_archive_end = header.global_frame_seq_num;
-            else if (header.slice_seq_num > 0 &&
-                     header.channel_frame_seq_num == 0)
-                resume_points.push_back({header.slice_seq_num,
-                                         header.global_frame_seq_num,
-                                         header.volume_seq_num});
-        }
         bool const is_new_archive =
             find_archive(archives, frame.header) == nullptr;
         if (is_new_archive) {
@@ -282,7 +359,11 @@ int do_scan(const Options &opts) {
     vector<string> issues;
 
     std::cout << format("Source: {}\n", source_display(opts.source));
-    if (opts.source.kind == SourceLocator::spool) {
+    if (opts.resume_output) {
+        issues = scan_for_resume(opts.source, opts.verbose, resume_first,
+                                 resume_points, resume_archive_end,
+                                 handle_first_frame);
+    } else if (opts.source.kind == SourceLocator::spool) {
         issues =
             scan_spool_source(fs::path(opts.source.path), handle_first_frame);
     } else {
@@ -290,7 +371,7 @@ int do_scan(const Options &opts) {
                                   handle_first_frame);
     }
 
-    if (opts.resume_output)
+    if (opts.resume_output && issues.empty())
         write_resume_output(*opts.resume_output, resume_first, resume_points,
                             resume_archive_end, archives.size());
 

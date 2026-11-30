@@ -29,6 +29,7 @@ struct Options {
     string listen_address;
     std::optional<uint32_t> volume_block_size;
     std::optional<string> archive_name;
+    std::optional<int64_t> created_utc;
     uint64_t retention_frame_count = 256;
     neotape::PaxWriterOptions pax;
     std::optional<bool> write_plan_catalog;
@@ -52,6 +53,7 @@ void usage(const char *prog) {
         "usage:\n"
         "  {} -l|--listen <tcp://host:port|unix://path>\n"
         "       [-b|--volume-block-size <SIZE>] [-n|--archive-name <name>]\n"
+        "       [-T|--created-utc <EPOCH|YYYY-MM-DDTHH:MM:SSZ|none>]\n"
         "       [-C <dir>] [-P <percent>] [-j|--io-thread <N>]\n"
         "       [-B|--output-buffer-size <SIZE>] [-p|--plan <file>]\n"
         "       [-w|--plan-write-mode no|slice0]\n"
@@ -69,6 +71,7 @@ Options parse_args(int argc, char **argv) {
         {"listen", required_argument, nullptr, 'l'},
         {"volume-block-size", required_argument, nullptr, 'b'},
         {"archive-name", required_argument, nullptr, 'n'},
+        {"created-utc", required_argument, nullptr, 'T'},
         {"directory", required_argument, nullptr, 'C'},
         {"buffer-percent", required_argument, nullptr, 'P'},
         {"io-thread", required_argument, nullptr, 'j'},
@@ -87,7 +90,7 @@ Options parse_args(int argc, char **argv) {
 
     Options opts;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "l:b:n:C:P:j:B:p:w:f:r:dk:K:vxh",
+    while ((c = getopt_long(argc, argv, "l:b:n:T:C:P:j:B:p:w:f:r:dk:K:vxh",
                             long_opts, nullptr)) != -1) {
         try {
             switch (c) {
@@ -101,6 +104,9 @@ Options parse_args(int argc, char **argv) {
                 break;
             case 'n':
                 opts.archive_name = optarg;
+                break;
+            case 'T':
+                opts.created_utc = neotape::parse_created_utc_arg(optarg);
                 break;
             case 'C':
                 opts.pax.chdir_dir = optarg;
@@ -137,7 +143,8 @@ Options parse_args(int argc, char **argv) {
             case 'r':
                 opts.retention_frame_count =
                     static_cast<uint64_t>(neotape::parse_uint(
-                        optarg, "retention frame count", 1, 1000000));
+                        optarg, "retention frame count", 1,
+                        neotape::max_replay_window));
                 break;
             case 'd':
                 opts.debug = true;
@@ -213,6 +220,7 @@ setup_resume(const Options &opts, neotape::TcpArchiverOptions &server_opts) {
             path, ResumeHeader{
                       .archive_uuid = *server.archive_uuid,
                       .block_size_kib = server.volume_block_size / 1024,
+                      .created_utc = server.created_utc,
                       .sign_key_id = key_id,
                       .plan_blake3 = plan_hash,
                       .archive_name = server.archive_name,
@@ -242,6 +250,10 @@ setup_resume(const Options &opts, neotape::TcpArchiverOptions &server_opts) {
         throw std::runtime_error(
             format("--archive-name differs from the resumed archive (\"{}\")",
                    neotape::escape_bytes_for_diagnostic(header.archive_name)));
+    if (opts.created_utc && *opts.created_utc != header.created_utc)
+        throw std::runtime_error(format(
+            "--created-utc differs from the resumed archive ({})",
+            neotape::format_created_utc(header.created_utc)));
     if (key_id != header.sign_key_id)
         throw std::runtime_error(format(
             "signing key differs from the resumed archive (was {})",
@@ -259,10 +271,13 @@ setup_resume(const Options &opts, neotape::TcpArchiverOptions &server_opts) {
 
     server.archive_uuid = header.archive_uuid;
     server.archive_name = header.archive_name;
+    server.created_utc = header.created_utc;
     server.volume_block_size = header.block_size_kib * 1024;
     if (point) {
         server.first_global_seq = point->global_seq;
         server.initial_volume_seq_num = point->volume;
+        server_opts.initial_content_bytes = point->content_bytes;
+        server_opts.initial_archive_digest = point->archive_digest;
         server_opts.pax.first_slice = point->slice;
     }
     neotape::write_diagnostic(
@@ -293,6 +308,8 @@ int main(int argc, char **argv) {
         if (opts.volume_block_size)
             server_opts.server.volume_block_size = *opts.volume_block_size;
         server_opts.server.archive_name = opts.archive_name.value_or("archive");
+        server_opts.server.created_utc =
+            opts.created_utc.value_or(neotape::current_utc_seconds());
         server_opts.server.retention_frame_count = opts.retention_frame_count;
         server_opts.pax = opts.pax;
         if (opts.write_plan_catalog)

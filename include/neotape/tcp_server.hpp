@@ -9,9 +9,13 @@
 namespace neotape {
 
 struct TcpArchiverOptions {
-    // log_label and on_ack are owned by run_tcp_archiver. A resumed archive
-    // sets archive_uuid and first_global_seq together with pax.first_slice.
+    // log_label, payload_kind, and on_ack are owned by run_tcp_archiver. A
+    // resumed archive sets archive_uuid, first_global_seq,
+    // initial_content_bytes, and initial_archive_digest together with
+    // pax.first_slice.
     VolumeServerOptions server;
+    uint64_t initial_content_bytes = 0;
+    Hash initial_archive_digest{};
     // Store pax.plan_path as the archive catalog at the start of slice 0.
     bool write_plan_catalog = true;
     // Records slice starts for a later resume; not owned.

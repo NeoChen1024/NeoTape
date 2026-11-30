@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -14,12 +15,12 @@ namespace {
 
 using std::string;
 
-uint16_t le16(const neotape::HeaderBytes &b, std::size_t off) {
+uint16_t le16(const uint8_t *b, std::size_t off) {
     return static_cast<uint16_t>(b[off]) | static_cast<uint16_t>(b[off + 1])
                                                << 8;
 }
 
-uint32_t le32(const neotape::HeaderBytes &b, std::size_t off) {
+uint32_t le32(const uint8_t *b, std::size_t off) {
     uint32_t value = 0;
     for (std::size_t i = 0; i < 4; ++i) {
         value |= static_cast<uint32_t>(b[off + i]) << (8 * i);
@@ -27,12 +28,16 @@ uint32_t le32(const neotape::HeaderBytes &b, std::size_t off) {
     return value;
 }
 
-uint64_t le64(const neotape::HeaderBytes &b, std::size_t off) {
+uint64_t le64(const uint8_t *b, std::size_t off) {
     uint64_t value = 0;
     for (std::size_t i = 0; i < 8; ++i) {
         value |= static_cast<uint64_t>(b[off + i]) << (8 * i);
     }
     return value;
+}
+
+int64_t lei64(const uint8_t *b, std::size_t off) {
+    return static_cast<int64_t>(le64(b, off));
 }
 
 // Reference BLAKE3 digest, independent of the frame codec.
@@ -51,6 +56,8 @@ neotape::FrameHeader make_content_header() {
     header.volume_block_size_kib = 4;
     header.archive_uuid = "00000000-0000-4000-8000-000000000123";
     header.archive_label = "unit-test";
+    header.created_utc = 1796070600;
+    header.payload_kind = neotape::PayloadKind::PAX;
     header.volume_seq_num = 7;
     header.global_frame_seq_num = 9;
     header.slice_seq_num = 2;
@@ -68,36 +75,58 @@ neotape::FrameHeader make_archive_end_header() {
     header.volume_block_size_kib = 4;
     header.archive_uuid = "00000000-0000-4000-8000-000000000123";
     header.archive_label = "unit-test";
+    header.created_utc = 1796070600;
+    header.payload_kind = neotape::PayloadKind::PAX;
     header.volume_seq_num = 1;
     header.global_frame_seq_num = 10;
     header.slice_seq_num = 0;
     header.channel_frame_seq_num = 0;
     header.frame_payload_size = 0;
-    header.flags = neotape::frame_flag_end | neotape::frame_flag_clean_end;
+    header.flags = neotape::frame_flag_end | neotape::frame_flag_sideband |
+                   neotape::frame_flag_clean_end;
+    neotape::ArchiveEndSummary summary;
+    summary.total_slices = 3;
+    summary.total_content_bytes = 987654;
+    summary.archive_digest[0] = 0x11;
+    summary.archive_digest[31] = 0xee;
+    header.sideband_data = neotape::encode_archive_end_sideband(summary);
     return header;
 }
 
-TEST_CASE("format: channel type values", "[unit][format]") {
+TEST_CASE("format: channel type and payload kind values", "[unit][format]") {
     neotape::FrameHeader header = make_content_header();
 
     header.channel_type = neotape::ChannelType::CH_CONTENT;
+    header.payload_kind = neotape::PayloadKind::RAW;
     neotape::HeaderBytes bytes = neotape::serialize_frame_header(header);
     REQUIRE(bytes[9] == 1);
-    REQUIRE(
-        neotape::parse_fixed_header(bytes.data(), bytes.size()).channel_type ==
-        neotape::ChannelType::CH_CONTENT);
+    REQUIRE(bytes[122] == 1);
+    auto parsed = neotape::parse_fixed_header(bytes.data(), bytes.size());
+    REQUIRE(parsed.channel_type == neotape::ChannelType::CH_CONTENT);
+    REQUIRE(parsed.payload_kind == neotape::PayloadKind::RAW);
 
     header.channel_type = neotape::ChannelType::CH_METADATA;
+    header.payload_kind = neotape::PayloadKind::PAX;
     bytes = neotape::serialize_frame_header(header);
     REQUIRE(bytes[9] == 2);
-    REQUIRE(
-        neotape::parse_fixed_header(bytes.data(), bytes.size()).channel_type ==
-        neotape::ChannelType::CH_METADATA);
+    REQUIRE(bytes[122] == 2);
+    parsed = neotape::parse_fixed_header(bytes.data(), bytes.size());
+    REQUIRE(parsed.channel_type == neotape::ChannelType::CH_METADATA);
+    REQUIRE(parsed.payload_kind == neotape::PayloadKind::PAX);
 
     // Value 3 belonged to the retired ch_fec channel and is reserved again.
     bytes[9] = 3;
     REQUIRE_THROWS_AS(neotape::parse_fixed_header(bytes.data(), bytes.size()),
                       std::exception);
+
+    // Payload kind 0 and 3+ are reserved.
+    bytes = neotape::serialize_frame_header(header);
+    for (uint8_t const bad_kind : {uint8_t{0}, uint8_t{3}, uint8_t{255}}) {
+        bytes[122] = bad_kind;
+        REQUIRE_THROWS_AS(
+            neotape::parse_fixed_header(bytes.data(), bytes.size()),
+            std::exception);
+    }
 
     header = make_archive_end_header();
     bytes = neotape::serialize_frame_header(header);
@@ -109,8 +138,6 @@ TEST_CASE("format: channel type values", "[unit][format]") {
 
 TEST_CASE("format: frame magic separates a non-NeoTape prefix",
           "[unit][format]") {
-    // Independent wire bytes: the spec's eight-byte magic, and the start of
-    // a ustar header as written for a BOT recovery bundle.
     std::vector<uint8_t> frame(512);
     std::memcpy(frame.data(), "NeoTape\0", 8);
     REQUIRE(neotape::has_frame_magic(frame.data(), frame.size()));
@@ -126,7 +153,8 @@ TEST_CASE("format: frame magic separates a non-NeoTape prefix",
     REQUIRE_FALSE(neotape::has_frame_magic(frame.data(), frame.size()));
 }
 
-TEST_CASE("format: layout round trip", "[unit][format]") {
+TEST_CASE("format: layout round trip and exact byte offsets",
+          "[unit][format]") {
     neotape::FrameHeader const header = make_content_header();
     neotape::HeaderBytes bytes = neotape::serialize_frame_header(header);
 
@@ -134,13 +162,19 @@ TEST_CASE("format: layout round trip", "[unit][format]") {
     REQUIRE(std::memcmp(bytes.data(), "NeoTape\0", 8) == 0);
     REQUIRE(bytes[8] == 1);
     REQUIRE(bytes[9] == 1);
-    REQUIRE(le16(bytes, 10) == 4);
-    REQUIRE(le64(bytes, 114) == 7);
-    REQUIRE(le64(bytes, 122) == 9);
-    REQUIRE(le64(bytes, 130) == 2);
-    REQUIRE(le64(bytes, 138) == 0);
-    REQUIRE(le32(bytes, 146) == 123);
-    REQUIRE(le64(bytes, 150) == neotape::frame_flag_end);
+    REQUIRE(le16(bytes.data(), 10) == 4);
+    REQUIRE(lei64(bytes.data(), 114) == 1796070600);
+    REQUIRE(bytes[122] == 2);
+    REQUIRE(le64(bytes.data(), 123) == 7);
+    REQUIRE(le64(bytes.data(), 131) == 9);
+    REQUIRE(le64(bytes.data(), 139) == 2);
+    REQUIRE(le64(bytes.data(), 147) == 0);
+    REQUIRE(le32(bytes.data(), 155) == 123);
+    REQUIRE(le64(bytes.data(), 159) == neotape::frame_flag_end);
+    REQUIRE(bytes[167] == 0);
+    REQUIRE(bytes[279] == 0);
+    REQUIRE(bytes[280] == 0);
+    REQUIRE(bytes[407] == 0);
     REQUIRE(bytes[408] == 0);
     REQUIRE(bytes[479] == 0);
     REQUIRE(bytes[480] == 0xcc);
@@ -152,6 +186,9 @@ TEST_CASE("format: layout round trip", "[unit][format]") {
     REQUIRE(parsed.volume_block_size_kib == 4);
     REQUIRE(parsed.archive_uuid == header.archive_uuid);
     REQUIRE(parsed.archive_label == header.archive_label);
+    REQUIRE(parsed.created_utc == 1796070600);
+    REQUIRE(parsed.payload_kind == neotape::PayloadKind::PAX);
+    REQUIRE(parsed.volume_seq_num == 7);
     REQUIRE(parsed.global_frame_seq_num == 9);
     REQUIRE(parsed.slice_seq_num == 2);
     REQUIRE(parsed.channel_frame_seq_num == 0);
@@ -159,6 +196,53 @@ TEST_CASE("format: layout round trip", "[unit][format]") {
     REQUIRE((parsed.signature[0] == 0 && parsed.signature[71] == 0));
     REQUIRE((parsed.frame_hash[0] == 0xcc && parsed.frame_hash[31] == 0xdd));
     REQUIRE(neotape::decoded_block_size(parsed) == 4096);
+
+    // Unspecified created_utc is INT64_MIN (00 00 00 00 00 00 00 80 LE),
+    // distinct from Unix epoch 0.
+    neotape::FrameHeader undated = header;
+    undated.created_utc = neotape::created_utc_unspecified;
+    auto const undated_bytes = neotape::serialize_frame_header(undated);
+    for (std::size_t i = 0; i < 7; ++i)
+        REQUIRE(undated_bytes[114 + i] == 0x00);
+    REQUIRE(undated_bytes[121] == 0x80);
+    REQUIRE(neotape::parse_fixed_header(undated_bytes.data(),
+                                        undated_bytes.size())
+                .created_utc == neotape::created_utc_unspecified);
+}
+
+TEST_CASE("format: archive_end sideband layout and digest chain",
+          "[unit][format]") {
+    neotape::FrameHeader const end_header = make_archive_end_header();
+    neotape::HeaderBytes const bytes =
+        neotape::serialize_frame_header(end_header);
+
+    REQUIRE(le64(bytes.data(), 159) ==
+            (neotape::frame_flag_end | neotape::frame_flag_sideband |
+             neotape::frame_flag_clean_end));
+    REQUIRE(le64(bytes.data(), 280) == 3);
+    REQUIRE(le64(bytes.data(), 288) == 987654);
+    REQUIRE(bytes[296] == 0x11);
+    REQUIRE(bytes[327] == 0xee);
+    REQUIRE(std::all_of(bytes.begin() + 328, bytes.begin() + 408,
+                        [](uint8_t b) { return b == 0; }));
+
+    auto const parsed = neotape::parse_fixed_header(bytes.data(), bytes.size());
+    auto const decoded =
+        neotape::decode_archive_end_sideband(parsed.sideband_data);
+    REQUIRE(decoded.total_slices == 3);
+    REQUIRE(decoded.total_content_bytes == 987654);
+    REQUIRE(decoded.archive_digest[0] == 0x11);
+    REQUIRE(decoded.archive_digest[31] == 0xee);
+
+    // Independent check of the 64-byte linear digest chain step.
+    neotape::Hash chain{};
+    neotape::Hash frame0{};
+    frame0[0] = 0xaa;
+    frame0[31] = 0x55;
+    std::vector<uint8_t> concat(64, 0);
+    std::copy(frame0.begin(), frame0.end(), concat.begin() + 32);
+    neotape::Hash const expected_step1 = blake3_of(concat);
+    REQUIRE(neotape::advance_archive_digest(chain, frame0) == expected_step1);
 }
 
 TEST_CASE("format: signed frame signature round trip", "[unit][format]") {
@@ -209,24 +293,25 @@ TEST_CASE("format: validation", "[unit][format]") {
     neotape::FrameHeader const header = make_content_header();
     neotape::HeaderBytes bytes = neotape::serialize_frame_header(header);
 
-    auto reserved = bytes;
-    reserved[158] = 1;
-    REQUIRE_THROWS_AS(
-        neotape::parse_fixed_header(reserved.data(), reserved.size()),
-        std::exception);
+    // _reserved covers offsets 167..279.
+    for (std::size_t const off : {std::size_t{167}, std::size_t{279}}) {
+        auto reserved = bytes;
+        reserved[off] = 1;
+        REQUIRE_THROWS_AS(
+            neotape::parse_fixed_header(reserved.data(), reserved.size()),
+            std::exception);
+    }
 
-    // Bit 2 is SIDEBAND, which no header-version-1 channel may set; bit 3 is
-    // the retired FEC_PROTECTED flag.
-    for (uint8_t const flag : {0x04u, 0x08u}) {
+    // Bit 2 is SIDEBAND (prohibited on slice channels); bit 3 is retired
+    // FEC_PROTECTED. Flags start at offset 159.
+    for (uint8_t const flag : {uint8_t{0x04}, uint8_t{0x08}}) {
         auto reserved_flag = bytes;
-        reserved_flag[150] = static_cast<uint8_t>(reserved_flag[150] | flag);
+        reserved_flag[159] = static_cast<uint8_t>(reserved_flag[159] | flag);
         REQUIRE_THROWS_AS(neotape::parse_fixed_header(reserved_flag.data(),
                                                       reserved_flag.size()),
                           std::exception);
     }
 
-    // archive_label "unit-test" ends with its NUL at offset 58; the rest of
-    // the 65-byte field is hashed, so it must not be free space either.
     auto after_nul = bytes;
     after_nul[60] = 1;
     REQUIRE_THROWS_AS(
@@ -241,8 +326,8 @@ TEST_CASE("format: validation", "[unit][format]") {
 
     auto content_clean_end =
         neotape::serialize_frame_header(make_content_header());
-    content_clean_end[157] =
-        static_cast<uint8_t>(content_clean_end[157] | 0x80u);
+    content_clean_end[166] =
+        static_cast<uint8_t>(content_clean_end[166] | 0x80u);
     REQUIRE_THROWS_AS(neotape::parse_fixed_header(content_clean_end.data(),
                                                   content_clean_end.size()),
                       std::exception);
@@ -252,27 +337,39 @@ TEST_CASE("format: validation", "[unit][format]") {
         neotape::parse_fixed_header(bytes.data(), bytes.size());
     REQUIRE(parsed.channel_type == neotape::ChannelType::ARCHIVE_END);
 
-    bytes[157] = static_cast<uint8_t>(bytes[157] & 0x7fu);
+    // archive_end requires CLEAN_END (bit 63), END (bit 0), and SIDEBAND (bit 2).
+    bytes[166] = static_cast<uint8_t>(bytes[166] & 0x7fu);
     REQUIRE_THROWS_AS(neotape::parse_fixed_header(bytes.data(), bytes.size()),
                       std::exception);
 
     bytes = neotape::serialize_frame_header(make_archive_end_header());
-    bytes[150] = static_cast<uint8_t>(bytes[150] & ~0x01u);
+    bytes[159] = static_cast<uint8_t>(bytes[159] & ~0x01u);
     REQUIRE_THROWS_AS(neotape::parse_fixed_header(bytes.data(), bytes.size()),
                       std::exception);
 
     bytes = neotape::serialize_frame_header(make_archive_end_header());
-    bytes[130] = 1;
+    bytes[159] = static_cast<uint8_t>(bytes[159] & ~0x04u);
+    REQUIRE_THROWS_AS(neotape::parse_fixed_header(bytes.data(), bytes.size()),
+                      std::exception);
+
+    // _sideband_reserved (frame offsets 328..407) must be zero on archive_end.
+    bytes = neotape::serialize_frame_header(make_archive_end_header());
+    bytes[328] = 1;
     REQUIRE_THROWS_AS(neotape::parse_fixed_header(bytes.data(), bytes.size()),
                       std::exception);
 
     bytes = neotape::serialize_frame_header(make_archive_end_header());
-    bytes[138] = 1;
+    bytes[139] = 1;
     REQUIRE_THROWS_AS(neotape::parse_fixed_header(bytes.data(), bytes.size()),
                       std::exception);
 
     bytes = neotape::serialize_frame_header(make_archive_end_header());
-    bytes[146] = 1;
+    bytes[147] = 1;
+    REQUIRE_THROWS_AS(neotape::parse_fixed_header(bytes.data(), bytes.size()),
+                      std::exception);
+
+    bytes = neotape::serialize_frame_header(make_archive_end_header());
+    bytes[155] = 1;
     REQUIRE_THROWS_AS(neotape::parse_fixed_header(bytes.data(), bytes.size()),
                       std::exception);
 }
@@ -324,8 +421,6 @@ TEST_CASE("format: record check reports size and hash independently",
     REQUIRE(frame.hash_ok);
     REQUIRE(frame.padding_ok);
 
-    // Padding is covered by the hash, so a writer could fill it freely and
-    // still produce a valid hash; the check is independent of the hash.
     std::vector<uint8_t> padded = record;
     padded[512 + header.frame_payload_size] = 1;
     header.frame_hash =
@@ -336,7 +431,6 @@ TEST_CASE("format: record check reports size and hash independently",
     REQUIRE(frame.hash_ok);
     REQUIRE_FALSE(frame.padding_ok);
 
-    // A longer physical record is a framing error, not a hash comparison.
     std::vector<uint8_t> longer = record;
     longer.push_back(0);
     frame = neotape::check_frame(longer.data(), longer.size());
@@ -358,12 +452,11 @@ TEST_CASE("format: replay identity ignores only the volume ordinal",
     std::copy(bytes.begin(), bytes.end(), record.begin());
     record[512] = 0x5a;
 
-    // Independent canonical image: volume_seq_num (offset 114) rewritten to
-    // 7, signature and frame_hash (offsets 408..511) zeroed.
+    // Independent canonical image: volume_seq_num (offset 123) rewritten to
+    // 0, signature and frame_hash (offsets 408..511) zeroed.
     std::vector<uint8_t> canonical = record;
-    for (std::size_t i = 0; i < 8; ++i)
-        canonical[114 + i] = i == 0 ? 7 : 0;
+    std::fill(canonical.begin() + 123, canonical.begin() + 131, 0);
     std::fill(canonical.begin() + 408, canonical.begin() + 512, 0);
-    REQUIRE(neotape::frame_hash_with_volume_seq(record.data(), record.size(),
-                                                7) == blake3_of(canonical));
+    REQUIRE(neotape::compute_logical_frame_hash(record.data(), record.size()) ==
+            blake3_of(canonical));
 }

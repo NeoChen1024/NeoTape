@@ -43,11 +43,11 @@ inline unsigned first_channel_type(const std::filesystem::path &path) {
     return static_cast<unsigned char>(input.get());
 }
 
-// slice_seq_num of a spool file's first frame header (offset 130, LE64).
+// slice_seq_num of a spool file's first frame header (offset 139, LE64).
 inline uint64_t first_slice_seq_num(const std::filesystem::path &path) {
     std::ifstream input(path, std::ios::binary);
     REQUIRE(input.is_open());
-    input.seekg(130);
+    input.seekg(139);
     uint64_t value = 0;
     for (unsigned i = 0; i < 8; ++i)
         value |= static_cast<uint64_t>(static_cast<unsigned char>(input.get()))

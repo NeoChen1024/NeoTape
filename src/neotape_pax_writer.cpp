@@ -334,16 +334,10 @@ string entry_group_name(archive_entry *entry) {
 }
 
 string entry_timestamp(archive_entry *entry) {
-    std::time_t t = archive_entry_mtime(entry);
-    std::tm lt{};
-    if (localtime_r(&t, &lt) == nullptr) {
-        return "00000000T000000+0000";
+    if (!archive_entry_mtime_is_set(entry)) {
+        return "unspecified";
     }
-    std::array<char, 32> buf{};
-    if (std::strftime(buf.data(), buf.size(), "%Y%m%dT%H%M%S%z", &lt) == 0) {
-        return "00000000T000000+0000";
-    }
-    return {buf.data()};
+    return format_utc_iso8601(archive_entry_mtime(entry));
 }
 
 string entry_display_path(archive_entry *entry) {

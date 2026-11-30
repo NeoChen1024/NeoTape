@@ -6,7 +6,6 @@
 #include "neotape/validate.hpp"
 
 #include <cstdlib>
-#include <ctime>
 #include <format>
 #include <fstream>
 #include <getopt.h>
@@ -205,13 +204,7 @@ class CatalogStreambuf : public std::streambuf {
 };
 
 string format_mtime(int64_t mtime) {
-    std::time_t const time = static_cast<std::time_t>(mtime);
-    std::tm local{};
-    char text[32];
-    if (localtime_r(&time, &local) == nullptr ||
-        std::strftime(text, sizeof text, "%Y-%m-%d %H:%M", &local) == 0)
-        return std::to_string(mtime);
-    return text;
+    return neotape::format_utc_iso8601(mtime);
 }
 
 string owner_name(const string &name, uint32_t id) {

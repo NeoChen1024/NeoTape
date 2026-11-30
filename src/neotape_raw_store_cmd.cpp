@@ -32,6 +32,7 @@ struct Options {
     string input_name = "-";
     uint32_t volume_block_size = 4 * 1024 * 1024;
     string archive_name = "raw";
+    std::optional<int64_t> created_utc;
     uint64_t retention_frame_count = 256;
     std::optional<string> sign_secret_key_file;
     std::optional<string> sign_passphrase_file;
@@ -42,7 +43,9 @@ void usage(const char *prog) {
     std::cerr << format(
         "usage: {} -l|--listen <tcp://host:port|unix://path>\n"
         "       [-i|--input <file|->] [-b|--volume-block-size <SIZE>]\n"
-        "       [-n|--archive-name <name>] [-r|--retention-frame-count <N>]\n"
+        "       [-n|--archive-name <name>]\n"
+        "       [-T|--created-utc <EPOCH|YYYY-MM-DDTHH:MM:SSZ|none>]\n"
+        "       [-r|--retention-frame-count <N>]\n"
         "       [-k|--sign-secret-key <file.sec>]\n"
         "       [-K|--sign-passphrase-file <path>]\n"
         "       [-d|--debug] [-h]\n"
@@ -56,6 +59,7 @@ Options parse_args(int argc, char **argv) {
         {"input", required_argument, nullptr, 'i'},
         {"volume-block-size", required_argument, nullptr, 'b'},
         {"archive-name", required_argument, nullptr, 'n'},
+        {"created-utc", required_argument, nullptr, 'T'},
         {"retention-frame-count", required_argument, nullptr, 'r'},
         {"debug", no_argument, nullptr, 'd'},
         {"sign-secret-key", required_argument, nullptr, 'k'},
@@ -66,7 +70,7 @@ Options parse_args(int argc, char **argv) {
     Options opts;
     int c = 0;
     try {
-        while ((c = getopt_long(argc, argv, "l:i:b:n:r:dk:K:h", long_opts,
+        while ((c = getopt_long(argc, argv, "l:i:b:n:T:r:dk:K:h", long_opts,
                                 nullptr)) != -1) {
             switch (c) {
             case 'l':
@@ -83,10 +87,14 @@ Options parse_args(int argc, char **argv) {
             case 'n':
                 opts.archive_name = optarg;
                 break;
+            case 'T':
+                opts.created_utc = neotape::parse_created_utc_arg(optarg);
+                break;
             case 'r':
                 opts.retention_frame_count =
                     static_cast<uint64_t>(neotape::parse_uint(
-                        optarg, "retention frame count", 1, 1000000));
+                        optarg, "retention frame count", 1,
+                        neotape::max_replay_window));
                 break;
             case 'd':
                 opts.debug = true;
@@ -135,10 +143,13 @@ Options parse_args(int argc, char **argv) {
 }
 
 void produce_raw_frames(FILE *input, const string &archive_uuid,
-                        const Options &opts,
+                        const Options &opts, int64_t created_utc,
+                        bool signed_frames,
                         neotape::VolumeRecordQueue &queue) {
     neotape::FrameBuilder builder(opts.volume_block_size, archive_uuid,
-                                  opts.archive_name);
+                                  opts.archive_name, created_utc,
+                                  neotape::PayloadKind::RAW, 0, 0, {},
+                                  signed_frames);
     std::vector<std::byte> buf(1024ULL * 1024ULL);
     for (;;) {
         size_t const n = std::fread(buf.data(), 1, buf.size(), input);
@@ -166,14 +177,19 @@ void produce_raw_frames(FILE *input, const string &archive_uuid,
                              .global_seq_num = builder.next_global_seq_num(),
                              .tape_eof = false,
                              .done = true,
+                             .end_summary = builder.end_summary(),
                          });
 }
 
 neotape::VolumeServerSummary run_raw_store(FILE *input, const Options &opts) {
+    int64_t const created_utc =
+        opts.created_utc.value_or(neotape::current_utc_seconds());
     neotape::VolumeServerOptions server_opts;
     server_opts.listen_address = opts.listen_address;
     server_opts.volume_block_size = opts.volume_block_size;
     server_opts.archive_name = opts.archive_name;
+    server_opts.created_utc = created_utc;
+    server_opts.payload_kind = neotape::PayloadKind::RAW;
     server_opts.retention_frame_count = opts.retention_frame_count;
     server_opts.log_label = "neotape-raw-store";
     if (opts.sign_secret_key_file.has_value()) {
@@ -188,7 +204,8 @@ neotape::VolumeServerSummary run_raw_store(FILE *input, const Options &opts) {
     return neotape::run_volume_server(
         server_opts,
         [&](const string &archive_uuid, neotape::VolumeRecordQueue &queue) {
-            produce_raw_frames(input, archive_uuid, opts, queue);
+            produce_raw_frames(input, archive_uuid, opts, created_utc,
+                               server_opts.frame_signer.has_value(), queue);
         });
 }
 

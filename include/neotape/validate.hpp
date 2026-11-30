@@ -19,15 +19,15 @@ struct RestoreFrameValidation {
 
 // Archive-level frame sequence validator.
 //
-// Feed frames in archival order via validate().  The validator tracks
+// Feed frames in archival order via validate(). The validator tracks
 // continuity invariants across the entire archive:
 //
 //   - global_frame_seq_num   monotonically increasing by 1
 //   - volume_block_size      constant across all frames
-//   - archive_uuid/label     constant across all frames
+//   - archive identity       uuid/label/created_utc/payload_kind constant
 //   - slice_seq_num          starts at 0, increments by at most 1
 //   - channel_frame_seq_num  contiguous per (slice, channel) group
-//   - archive_end            must be the final frame, carries CLEAN_END
+//   - archive_end            final frame, carries CLEAN_END and valid summary
 //
 // Thread-compatible: single-threaded use only.
 struct FrameValidator {
@@ -35,11 +35,19 @@ struct FrameValidator {
     void begin_connection();
 
     // --- public state (read-only after feeding) ---
+    bool has_identity = false;
     std::string archive_uuid;
     std::string archive_label;
+    int64_t created_utc = created_utc_unspecified;
+    PayloadKind payload_kind = PayloadKind::RAW;
     uint64_t expected_global_frame_seq = 0;
     uint64_t current_slice_seq_num = 0;
     uint32_t volume_block_size = 0; // decoded bytes
+    uint64_t observed_total_slices = 0;
+    uint64_t observed_content_bytes = 0;
+    Hash observed_archive_digest{};
+    std::optional<ArchiveEndSummary> archive_end_summary;
+    bool had_advisory_metadata_hash_failure = false;
     bool saw_any_frame = false;
     bool saw_archive_end = false;
 
@@ -60,19 +68,17 @@ struct FrameValidator {
     // Validate one frame's place in the archive. Returns an error
     // description or std::nullopt.
     //
-    // `frame` comes from check_frame(data, size); `data` is only re-read to
-    // compare a replayed record. allow_bad_hash admits a frame whose hash
-    // failed for state tracking only (restore-mode advisory metadata).
-    //
-    // last_was_replay identifies an equivalent physical retry; callers must
-    // still apply signature policy, then suppress repeated output. After
-    // archive_end, only equivalent replays are accepted within this context.
+    // `frame` comes from check_frame(data, size); `data` is hashed into
+    // `logical_frame_hash` for replay comparison and `archive_digest`.
+    // `allow_bad_hash` admits a metadata frame whose hash failed for state
+    // tracking only (restore-mode advisory metadata).
     std::optional<std::string> validate(const CheckedFrame &frame,
                                         const uint8_t *data,
                                         bool allow_bad_hash = false);
 
-    // Restore-mode policy: a metadata-only frame_hash mismatch is downgraded
-    // to a warning. Callers enforce signature policy before relying on it.
+    // Restore-mode policy: a metadata-only frame_hash mismatch (and any
+    // resulting archive_digest mismatch at archive_end) is downgraded to a
+    // warning. Callers enforce signature policy before relying on it.
     RestoreFrameValidation validate_restore_frame(const CheckedFrame &frame,
                                                   const uint8_t *data);
 
@@ -86,18 +92,20 @@ struct FrameValidator {
     void reset();
 
   private:
-    // Keep retry memory bounded even for multi-day archives. Older retries
-    // fail explicitly instead of being silently treated as equivalent.
     struct ReplayIdentity {
         uint64_t global_seq;
-        uint64_t volume_seq;
-        Hash frame_hash;
+        Hash logical_hash;
     };
     std::deque<ReplayIdentity> replay_history_;
     std::optional<uint64_t> replay_next_;
+    bool archive_digest_warned_ = false;
+    std::optional<std::string> validate_impl(const CheckedFrame &frame,
+                                             const uint8_t *data,
+                                             bool allow_bad_hash,
+                                             bool allow_advisory_digest_warn);
     std::optional<std::string> check_replay(const CheckedFrame &frame,
                                             const uint8_t *data);
-    void remember_record(const CheckedFrame &frame);
+    void remember_record(uint64_t global_seq, const Hash &logical_hash);
 };
 
 } // namespace neotape

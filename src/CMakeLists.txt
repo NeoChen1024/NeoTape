@@ -160,6 +160,7 @@ neotape_executable(neotape_scan neotape-scan neotape_scan_cmd.cpp
     neotape_format
     neotape_resume
     neotape_tape
+    neotape_validation
 )
 neotape_executable(neotape_dump neotape-dump neotape_dump_cmd.cpp
     neotape_common

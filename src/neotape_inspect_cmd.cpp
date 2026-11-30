@@ -34,6 +34,7 @@ using neotape::FrameHeader;
 using neotape::FrameValidator;
 using neotape::has_frame_flag_clean_end;
 using neotape::has_frame_flag_end;
+using neotape::has_frame_flag_sideband;
 using neotape::has_frame_flag_signed;
 using neotape::Hash;
 using std::format;
@@ -113,6 +114,8 @@ string flags_str(uint64_t flags) {
     string s;
     if (has_frame_flag_end(flags))
         s += 'E';
+    if (has_frame_flag_sideband(flags))
+        s += 'B';
     if (has_frame_flag_clean_end(flags))
         s += 'C';
     if (has_frame_flag_signed(flags))
@@ -300,10 +303,14 @@ int do_inspect(const Options &opts) {
     std::cout << format("  Signatures valid: {}\n", stats.signatures_verified);
     std::cout << format("  Signature errors: {}\n", stats.signature_errors);
 
-    if (validator.saw_any_frame && !validator.archive_uuid.empty()) {
+    if (validator.has_identity && !validator.archive_uuid.empty()) {
         std::cout << format("  Archive UUID:     {}\n", validator.archive_uuid);
         std::cout << format("  Archive label:    \"{}\"\n",
                             validator.archive_label);
+        std::cout << format("  Created UTC:      {}\n",
+                            neotape::format_created_utc(validator.created_utc));
+        std::cout << format("  Payload kind:     {}\n",
+                            neotape::payload_kind_name(validator.payload_kind));
     }
     if (validator.volume_block_size > 0) {
         std::cout << format("  Volume block:     {} bytes\n",
@@ -311,6 +318,14 @@ int do_inspect(const Options &opts) {
     }
     std::cout << format("  Total payload:    {} bytes\n",
                         stats.total_payload_bytes);
+    if (validator.archive_end_summary.has_value()) {
+        const auto &end = *validator.archive_end_summary;
+        std::cout << format("  End total slices: {}\n", end.total_slices);
+        std::cout << format("  End content size: {} bytes\n",
+                            end.total_content_bytes);
+        std::cout << format("  Archive digest:   {}\n",
+                            neotape::hex_encode(end.archive_digest));
+    }
 
     std::cout << format("  Replayed frames:  {}\n", replayed_frames);
     std::cout << format("  Archive completeness: {}\n",

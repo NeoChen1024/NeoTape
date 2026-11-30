@@ -26,33 +26,44 @@ constexpr size_t off_channel_type = 9;
 constexpr size_t off_volume_block_size_kib = 10;
 constexpr size_t off_archive_uuid = 12;
 constexpr size_t off_archive_label = 49;
-constexpr size_t off_volume_seq_num = 114;
-constexpr size_t off_global_frame_seq_num = 122;
-constexpr size_t off_slice_seq_num = 130;
-constexpr size_t off_channel_frame_seq_num = 138;
-constexpr size_t off_frame_payload_size = 146;
-constexpr size_t off_flags = 150;
-constexpr size_t off_reserved = 158;
-constexpr size_t reserved_size = 122;
+constexpr size_t off_created_utc = 114;
+constexpr size_t off_payload_kind = 122;
+constexpr size_t off_volume_seq_num = 123;
+constexpr size_t off_global_frame_seq_num = 131;
+constexpr size_t off_slice_seq_num = 139;
+constexpr size_t off_channel_frame_seq_num = 147;
+constexpr size_t off_frame_payload_size = 155;
+constexpr size_t off_flags = 159;
+constexpr size_t off_reserved = 167;
+constexpr size_t reserved_size = 113;
 constexpr size_t off_sideband = 280;
 constexpr size_t off_signature = 408;
 constexpr size_t off_frame_hash = 480;
 
-void put_u16(HeaderBytes &bytes, size_t offset, uint16_t value) {
+constexpr size_t sb_off_total_slices = 0;
+constexpr size_t sb_off_total_content_bytes = 8;
+constexpr size_t sb_off_archive_digest = 16;
+constexpr size_t sb_off_reserved = 48;
+
+void put_u16(uint8_t *bytes, size_t offset, uint16_t value) {
     bytes[offset] = static_cast<uint8_t>(value & 0xffU);
     bytes[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xffU);
 }
 
-void put_u32(HeaderBytes &bytes, size_t offset, uint32_t value) {
+void put_u32(uint8_t *bytes, size_t offset, uint32_t value) {
     for (size_t i = 0; i < 4; ++i) {
         bytes[offset + i] = static_cast<uint8_t>((value >> (i * 8)) & 0xffU);
     }
 }
 
-void put_u64(HeaderBytes &bytes, size_t offset, uint64_t value) {
+void put_u64(uint8_t *bytes, size_t offset, uint64_t value) {
     for (size_t i = 0; i < 8; ++i) {
         bytes[offset + i] = static_cast<uint8_t>((value >> (i * 8)) & 0xffU);
     }
+}
+
+void put_i64(uint8_t *bytes, size_t offset, int64_t value) {
+    put_u64(bytes, offset, static_cast<uint64_t>(value));
 }
 
 uint16_t get_u16(const uint8_t *bytes, size_t offset) {
@@ -74,6 +85,10 @@ uint64_t get_u64(const uint8_t *bytes, size_t offset) {
         value |= static_cast<uint64_t>(bytes[offset + i]) << (i * 8);
     }
     return value;
+}
+
+int64_t get_i64(const uint8_t *bytes, size_t offset) {
+    return static_cast<int64_t>(get_u64(bytes, offset));
 }
 
 void validate_fixed_string(string_view value, size_t field_size,
@@ -120,6 +135,17 @@ ChannelType get_channel_type(uint8_t value) {
     }
 }
 
+PayloadKind get_payload_kind(uint8_t value) {
+    switch (value) {
+    case static_cast<uint8_t>(PayloadKind::RAW):
+        return PayloadKind::RAW;
+    case static_cast<uint8_t>(PayloadKind::PAX):
+        return PayloadKind::PAX;
+    default:
+        throw std::runtime_error("unsupported payload kind");
+    }
+}
+
 void validate_reserved(const uint8_t *data) {
     for (size_t i = off_reserved; i < off_reserved + reserved_size; ++i) {
         if (data[i] != 0) {
@@ -141,6 +167,31 @@ void validate_serialized_signature(const FrameHeader &header) {
 }
 
 } // namespace
+
+SidebandBytes encode_archive_end_sideband(const ArchiveEndSummary &summary) {
+    SidebandBytes sideband{};
+    put_u64(sideband.data(), sb_off_total_slices, summary.total_slices);
+    put_u64(sideband.data(), sb_off_total_content_bytes,
+            summary.total_content_bytes);
+    std::copy(summary.archive_digest.begin(), summary.archive_digest.end(),
+              sideband.begin() + sb_off_archive_digest);
+    return sideband;
+}
+
+ArchiveEndSummary decode_archive_end_sideband(const SidebandBytes &sideband) {
+    if (std::any_of(sideband.begin() + sb_off_reserved, sideband.end(),
+                    [](uint8_t byte) { return byte != 0; })) {
+        throw std::runtime_error(
+            "reserved archive-end sideband bytes must be zero");
+    }
+    ArchiveEndSummary summary;
+    summary.total_slices = get_u64(sideband.data(), sb_off_total_slices);
+    summary.total_content_bytes =
+        get_u64(sideband.data(), sb_off_total_content_bytes);
+    std::copy_n(sideband.begin() + sb_off_archive_digest,
+                summary.archive_digest.size(), summary.archive_digest.begin());
+    return summary;
+}
 
 uint32_t decoded_block_size(const FrameHeader &header) {
     return static_cast<uint32_t>(header.volume_block_size_kib) * 1024U;
@@ -171,17 +222,9 @@ void validate_header(const FrameHeader &header) {
         throw std::runtime_error("reserved frame flag bits set");
     }
 
-    bool const has_sideband_data = std::ranges::any_of(
-        header.sideband_data, [](uint8_t byte) { return byte != 0; });
-    // No header-version-1 channel defines sideband data; the area stays
-    // reserved for a future channel_type.
-    if (has_frame_flag_sideband(header.flags) || has_sideband_data) {
-        throw std::runtime_error(
-            "no channel uses sideband data in header version 1");
-    }
-
     if (header.channel_type == ChannelType::ARCHIVE_END) {
         if (!has_frame_flag_end(header.flags) ||
+            !has_frame_flag_sideband(header.flags) ||
             !has_frame_flag_clean_end(header.flags)) {
             throw std::runtime_error(
                 "archive-end frame missing required flags");
@@ -197,10 +240,17 @@ void validate_header(const FrameHeader &header) {
         if (header.frame_payload_size != 0) {
             throw std::runtime_error("archive-end frame carries a payload");
         }
+        (void)decode_archive_end_sideband(header.sideband_data);
     } else {
         if (has_frame_flag_clean_end(header.flags)) {
             throw std::runtime_error(
                 "CLEAN_END is only valid on archive-end frames");
+        }
+        bool const has_sideband_data = std::ranges::any_of(
+            header.sideband_data, [](uint8_t byte) { return byte != 0; });
+        if (has_frame_flag_sideband(header.flags) || has_sideband_data) {
+            throw std::runtime_error(
+                "slice channel frames must not use sideband data");
         }
         if (!has_frame_flag_end(header.flags) &&
             header.frame_payload_size != block_size - fixed_header_size) {
@@ -214,6 +264,7 @@ void validate_header(const FrameHeader &header) {
 
 HeaderBytes serialize_frame_header(const FrameHeader &header) {
     get_channel_type(static_cast<uint8_t>(header.channel_type));
+    get_payload_kind(static_cast<uint8_t>(header.payload_kind));
     validate_fixed_string(header.archive_uuid, nt_uuid_size, "archive UUID");
     validate_fixed_string(header.archive_label, archive_label_size,
                           "archive label");
@@ -226,17 +277,22 @@ HeaderBytes serialize_frame_header(const FrameHeader &header) {
                    [](char c) { return static_cast<uint8_t>(c); });
     bytes[off_header_version] = header_version;
     bytes[off_channel_type] = static_cast<uint8_t>(header.channel_type);
-    put_u16(bytes, off_volume_block_size_kib, header.volume_block_size_kib);
+    put_u16(bytes.data(), off_volume_block_size_kib,
+            header.volume_block_size_kib);
     put_fixed_string(bytes, off_archive_uuid, nt_uuid_size,
                      header.archive_uuid);
     put_fixed_string(bytes, off_archive_label, archive_label_size,
                      header.archive_label);
-    put_u64(bytes, off_volume_seq_num, header.volume_seq_num);
-    put_u64(bytes, off_global_frame_seq_num, header.global_frame_seq_num);
-    put_u64(bytes, off_slice_seq_num, header.slice_seq_num);
-    put_u64(bytes, off_channel_frame_seq_num, header.channel_frame_seq_num);
-    put_u32(bytes, off_frame_payload_size, header.frame_payload_size);
-    put_u64(bytes, off_flags, header.flags);
+    put_i64(bytes.data(), off_created_utc, header.created_utc);
+    bytes[off_payload_kind] = static_cast<uint8_t>(header.payload_kind);
+    put_u64(bytes.data(), off_volume_seq_num, header.volume_seq_num);
+    put_u64(bytes.data(), off_global_frame_seq_num,
+            header.global_frame_seq_num);
+    put_u64(bytes.data(), off_slice_seq_num, header.slice_seq_num);
+    put_u64(bytes.data(), off_channel_frame_seq_num,
+            header.channel_frame_seq_num);
+    put_u32(bytes.data(), off_frame_payload_size, header.frame_payload_size);
+    put_u64(bytes.data(), off_flags, header.flags);
     std::copy(header.sideband_data.begin(), header.sideband_data.end(),
               bytes.begin() + static_cast<std::ptrdiff_t>(off_sideband));
     std::copy(header.signature.begin(), header.signature.end(),
@@ -273,6 +329,8 @@ FrameHeader parse_fixed_header(const uint8_t *data, std::size_t size) {
         get_fixed_string(data, off_archive_uuid, nt_uuid_size);
     header.archive_label =
         get_fixed_string(data, off_archive_label, archive_label_size);
+    header.created_utc = get_i64(data, off_created_utc);
+    header.payload_kind = get_payload_kind(data[off_payload_kind]);
     header.volume_seq_num = get_u64(data, off_volume_seq_num);
     header.global_frame_seq_num = get_u64(data, off_global_frame_seq_num);
     header.slice_seq_num = get_u64(data, off_slice_seq_num);
@@ -303,13 +361,23 @@ std::string channel_type_name(ChannelType type) {
     return "unknown";
 }
 
+std::string payload_kind_name(PayloadKind kind) {
+    switch (kind) {
+    case PayloadKind::RAW:
+        return "raw";
+    case PayloadKind::PAX:
+        return "pax";
+    }
+    return "unknown";
+}
+
 Hash frame_hash_with_volume_seq(const uint8_t *data, std::size_t size,
                                 uint64_t volume_seq_num) {
     if (size < fixed_header_size)
         throw std::runtime_error("record shorter than the fixed header");
     HeaderBytes canonical;
     std::copy_n(data, fixed_header_size, canonical.begin());
-    put_u64(canonical, off_volume_seq_num, volume_seq_num);
+    put_u64(canonical.data(), off_volume_seq_num, volume_seq_num);
     std::fill(canonical.begin() + off_signature, canonical.end(), 0);
 
     Hash hash{};
@@ -322,9 +390,24 @@ Hash frame_hash_with_volume_seq(const uint8_t *data, std::size_t size,
     return hash;
 }
 
+Hash compute_logical_frame_hash(const uint8_t *data, std::size_t size) {
+    return frame_hash_with_volume_seq(data, size, 0);
+}
+
 Hash compute_frame_hash(const uint8_t *data, std::size_t size) {
     return frame_hash_with_volume_seq(data, size,
                                       get_u64(data, off_volume_seq_num));
+}
+
+Hash advance_archive_digest(const Hash &chain, const Hash &logical_frame_hash) {
+    Hash out{};
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    blake3_hasher_update(&hasher, chain.data(), chain.size());
+    blake3_hasher_update(&hasher, logical_frame_hash.data(),
+                         logical_frame_hash.size());
+    blake3_hasher_finalize(&hasher, out.data(), out.size());
+    return out;
 }
 
 CheckedFrame check_frame(const uint8_t *data, std::size_t size) {

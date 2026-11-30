@@ -227,7 +227,8 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
                         uint64_t const ae_seq = next->global_seq_num;
                         auto ae_record = build_archive_end_record(
                             opts.volume_block_size, state.next_volume_seq_num,
-                            archive_uuid, opts.archive_name, ae_seq,
+                            archive_uuid, opts.archive_name, opts.created_utc,
+                            opts.payload_kind, ae_seq, next->end_summary,
                             opts.frame_signer ? &*opts.frame_signer : nullptr);
                         retention.add(ae_seq, ae_record);
                         archive_end_seq = ae_seq;
@@ -307,6 +308,11 @@ VolumeServerSummary run_volume_server(const VolumeServerOptions &opts,
                                       VolumeProducer producer) {
     if (!valid_block_size(opts.volume_block_size)) {
         throw std::runtime_error("invalid volume block size");
+    }
+    if (opts.retention_frame_count == 0 ||
+        opts.retention_frame_count > max_replay_window) {
+        throw std::runtime_error(format(
+            "retention frame count must be from 1 to {}", max_replay_window));
     }
 
     int const listener = create_listener(opts.listen_address);

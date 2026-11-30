@@ -18,6 +18,7 @@ struct VolumeRecord {
     uint64_t global_seq_num = 0;
     bool tape_eof = false;
     bool done = false;
+    ArchiveEndSummary end_summary{};
 };
 
 using VolumeRecordQueue = ClosableQueue<VolumeRecord>;
@@ -63,6 +64,8 @@ struct VolumeServerOptions {
     std::string listen_address;
     uint32_t volume_block_size = 4 * 1024 * 1024;
     std::string archive_name;
+    int64_t created_utc = created_utc_unspecified;
+    PayloadKind payload_kind = PayloadKind::RAW;
     uint64_t initial_volume_seq_num = 1;
     uint64_t retention_frame_count = 256;
     std::string log_label;

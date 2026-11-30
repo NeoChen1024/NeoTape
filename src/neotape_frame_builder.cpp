@@ -60,18 +60,22 @@ void patch_volume_seq_num(std::vector<std::byte> &record,
 std::vector<std::byte> build_archive_end_record(
     uint32_t block_size, uint64_t volume_seq_num,
     const std::string &archive_uuid, const std::string &archive_name,
-    uint64_t global_seq_num, const SignifySecretKey *signer) {
+    int64_t created_utc, PayloadKind payload_kind, uint64_t global_seq_num,
+    const ArchiveEndSummary &summary, const SignifySecretKey *signer) {
     FrameHeader h;
     h.channel_type = ChannelType::ARCHIVE_END;
     h.volume_block_size_kib = static_cast<uint16_t>(block_size / 1024U);
     h.archive_uuid = archive_uuid;
     h.archive_label = archive_name;
+    h.created_utc = created_utc;
+    h.payload_kind = payload_kind;
     h.volume_seq_num = volume_seq_num;
     h.global_frame_seq_num = global_seq_num;
     h.slice_seq_num = 0;
     h.channel_frame_seq_num = 0;
     h.frame_payload_size = 0;
-    h.flags = frame_flag_end | frame_flag_clean_end;
+    h.flags = frame_flag_end | frame_flag_sideband | frame_flag_clean_end;
+    h.sideband_data = encode_archive_end_sideband(summary);
 
     std::vector<std::byte> record(block_size, std::byte{0});
     finalize_record(h, record, signer);
@@ -79,10 +83,15 @@ std::vector<std::byte> build_archive_end_record(
 }
 
 FrameBuilder::FrameBuilder(uint32_t block_size, std::string archive_uuid,
-                           std::string archive_name, uint64_t first_global_seq)
+                           std::string archive_name, int64_t created_utc,
+                           PayloadKind payload_kind, uint64_t first_global_seq,
+                           uint64_t initial_content_bytes,
+                           Hash initial_archive_digest, bool signed_frames)
     : block_size_(block_size), archive_uuid_(std::move(archive_uuid)),
-      archive_name_(std::move(archive_name)),
-      global_frame_seq_num_(first_global_seq) {}
+      archive_name_(std::move(archive_name)), created_utc_(created_utc),
+      payload_kind_(payload_kind), global_frame_seq_num_(first_global_seq),
+      total_content_bytes_(initial_content_bytes),
+      archive_digest_(initial_archive_digest), signed_frames_(signed_frames) {}
 
 uint32_t FrameBuilder::payload_capacity() const {
     return block_size_ - fixed_header_size;
@@ -125,13 +134,16 @@ BuiltFrame FrameBuilder::build_frame(std::span<const std::byte> payload,
                                      bool is_final) {
     assert(payload.size() <= payload_capacity());
 
-    uint64_t const flags = is_final ? frame_flag_end : 0;
+    uint64_t const flags = (is_final ? frame_flag_end : 0ULL) |
+                           (signed_frames_ ? frame_flag_signed : 0ULL);
 
     FrameHeader fh;
     fh.channel_type = channel_;
     fh.volume_block_size_kib = static_cast<uint16_t>(block_size_ / 1024U);
     fh.archive_uuid = archive_uuid_;
     fh.archive_label = archive_name_;
+    fh.created_utc = created_utc_;
+    fh.payload_kind = payload_kind_;
     fh.volume_seq_num = 0;
     fh.global_frame_seq_num = global_frame_seq_num_++;
     fh.slice_seq_num = current_slice_;
@@ -144,6 +156,15 @@ BuiltFrame FrameBuilder::build_frame(std::span<const std::byte> payload,
     copy_header_to_record(header, record);
     std::copy(payload.begin(), payload.end(),
               record.begin() + static_cast<std::ptrdiff_t>(fixed_header_size));
+
+    total_slices_ = std::max(total_slices_, current_slice_ + 1);
+    if (channel_ == ChannelType::CH_CONTENT) {
+        total_content_bytes_ += fh.frame_payload_size;
+    }
+    Hash const logical_hash = compute_logical_frame_hash(
+        reinterpret_cast<const uint8_t *>(record.data()), record.size());
+    archive_digest_ = advance_archive_digest(archive_digest_, logical_hash);
+
     return BuiltFrame{std::move(record), fh.global_frame_seq_num};
 }
 

@@ -35,7 +35,7 @@ for volume in range(1, volume_count + 1):
                 image = bytearray(stream.read(size))
             if len(image) != size:
                 raise RuntimeError("truncated captured retry")
-            for start, count in ((114, 8), (408, 72), (480, 32)):
+            for start, count in ((123, 8), (408, 72), (480, 32)):
                 image[start:start+count] = bytes(count)
             retry_images[sequence].append(bytes(image))
         offsets[file_number] = offset + size

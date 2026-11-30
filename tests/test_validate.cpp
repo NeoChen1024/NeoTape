@@ -6,21 +6,27 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
+#include <initializer_list>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 
+using neotape::ArchiveEndSummary;
 using neotape::ChannelType;
 using neotape::FrameHeader;
 using neotape::FrameValidator;
+using neotape::PayloadKind;
 using neotape::RestoreFrameValidation;
 using neotape::RestoreFrameValidationStatus;
 using std::string;
 using std::string_view;
 using std::vector;
+
+constexpr int64_t test_created_utc = 1796070600;
 
 FrameHeader make_header(ChannelType type, uint64_t global_seq_num,
                         uint64_t slice_seq_num, uint64_t channel_frame_seq_num,
@@ -30,6 +36,8 @@ FrameHeader make_header(ChannelType type, uint64_t global_seq_num,
     header.volume_block_size_kib = 4;
     header.archive_uuid = "00000000-0000-4000-8000-000000000123";
     header.archive_label = "validate-test";
+    header.created_utc = test_created_utc;
+    header.payload_kind = PayloadKind::PAX;
     header.volume_seq_num = 1;
     header.global_frame_seq_num = global_seq_num;
     header.slice_seq_num = slice_seq_num;
@@ -54,9 +62,14 @@ FrameHeader make_metadata_header(uint64_t global_seq_num,
                        channel_frame_seq_num, payload_size, flags);
 }
 
-FrameHeader make_archive_end_header(uint64_t global_seq_num) {
-    return make_header(ChannelType::ARCHIVE_END, global_seq_num, 0, 0, 0,
-                       neotape::frame_flag_end | neotape::frame_flag_clean_end);
+FrameHeader make_archive_end_header(uint64_t global_seq_num,
+                                    const ArchiveEndSummary &summary = {}) {
+    FrameHeader header = make_header(
+        ChannelType::ARCHIVE_END, global_seq_num, 0, 0, 0,
+        neotape::frame_flag_end | neotape::frame_flag_sideband |
+            neotape::frame_flag_clean_end);
+    header.sideband_data = neotape::encode_archive_end_sideband(summary);
+    return header;
 }
 
 vector<std::byte> build_record(FrameHeader header,
@@ -74,6 +87,29 @@ const uint8_t *bytes(const vector<std::byte> &record) {
 
 neotape::CheckedFrame check(const vector<std::byte> &record) {
     return neotape::check_frame(bytes(record), record.size());
+}
+
+ArchiveEndSummary
+summarize_records(std::span<const vector<std::byte>> logical_records) {
+    ArchiveEndSummary summary;
+    for (const auto &rec : logical_records) {
+        FrameHeader const hdr = check(rec).header;
+        summary.total_slices =
+            std::max(summary.total_slices, hdr.slice_seq_num + 1);
+        if (hdr.channel_type == ChannelType::CH_CONTENT)
+            summary.total_content_bytes += hdr.frame_payload_size;
+        summary.archive_digest = neotape::advance_archive_digest(
+            summary.archive_digest,
+            neotape::compute_logical_frame_hash(bytes(rec), rec.size()));
+    }
+    return summary;
+}
+
+vector<std::byte>
+build_archive_end_for(uint64_t global_seq_num,
+                      std::span<const vector<std::byte>> logical_records) {
+    return build_record(make_archive_end_header(
+        global_seq_num, summarize_records(logical_records)));
 }
 
 std::optional<string> feed(FrameValidator &validator,
@@ -97,10 +133,20 @@ TEST_CASE("validate: restore mode metadata hash warning",
 
     vector<std::byte> const metadata_payload = {std::byte{'m'}, std::byte{'e'},
                                                 std::byte{'t'}, std::byte{'a'}};
-    auto metadata_record =
+    auto clean_metadata_record =
         build_record(make_metadata_header(0, 0, 0, metadata_payload.size(),
                                           neotape::frame_flag_end),
                      metadata_payload);
+    vector<std::byte> const content_payload = {std::byte{'o'}, std::byte{'k'}};
+    auto content_record =
+        build_record(make_content_header(1, 0, 0, content_payload.size(),
+                                         neotape::frame_flag_end),
+                     content_payload);
+    vector<vector<std::byte>> const original_stream = {clean_metadata_record,
+                                                       content_record};
+    auto archive_end_record = build_archive_end_for(2, original_stream);
+
+    auto metadata_record = clean_metadata_record;
     metadata_record[neotape::fixed_header_size] ^= std::byte{0x01};
 
     RestoreFrameValidation const metadata_result =
@@ -110,20 +156,95 @@ TEST_CASE("validate: restore mode metadata hash warning",
                                               "metadata frame hash mismatch"));
     REQUIRE(validator.expected_global_frame_seq == 1);
 
-    vector<std::byte> const content_payload = {std::byte{'o'}, std::byte{'k'}};
-    auto content_record =
-        build_record(make_content_header(1, 0, 0, content_payload.size(),
-                                         neotape::frame_flag_end),
-                     content_payload);
     RestoreFrameValidation const content_result =
         restore(validator, content_record);
     REQUIRE(content_result.status == RestoreFrameValidationStatus::ok);
 
-    auto archive_end_record = build_record(make_archive_end_header(2));
+    // archive_digest reflects the undamaged metadata, so restore mode warns
+    // while still checking total_slices and total_content_bytes.
     RestoreFrameValidation const archive_end_result =
         restore(validator, archive_end_record);
-    REQUIRE(archive_end_result.status == RestoreFrameValidationStatus::ok);
+    REQUIRE(archive_end_result.status == RestoreFrameValidationStatus::warning);
     REQUIRE(validator.saw_archive_end);
+}
+
+TEST_CASE("validate: archive_end summary mismatches are rejected",
+          "[unit][validation]") {
+    vector<std::byte> const payload = {std::byte{'a'}, std::byte{'b'}};
+    auto content = build_record(
+        make_content_header(0, 0, 0, payload.size(), neotape::frame_flag_end),
+        payload);
+    vector<vector<std::byte>> const stream = {content};
+    ArchiveEndSummary const valid_summary = summarize_records(stream);
+
+    SECTION("wrong total_slices") {
+        FrameValidator validator;
+        REQUIRE_FALSE(feed(validator, content));
+        ArchiveEndSummary bad = valid_summary;
+        bad.total_slices = 2;
+        auto end = build_record(make_archive_end_header(1, bad));
+        auto const err = feed(validator, end);
+        REQUIRE(err.has_value());
+        REQUIRE_THAT(*err, Catch::Matchers::ContainsSubstring("total_slices"));
+    }
+    SECTION("wrong total_content_bytes") {
+        FrameValidator validator;
+        REQUIRE_FALSE(feed(validator, content));
+        ArchiveEndSummary bad = valid_summary;
+        bad.total_content_bytes = 999;
+        auto end = build_record(make_archive_end_header(1, bad));
+        auto const err = feed(validator, end);
+        REQUIRE(err.has_value());
+        REQUIRE_THAT(*err,
+                     Catch::Matchers::ContainsSubstring("total_content_bytes"));
+    }
+    SECTION("wrong archive_digest is fatal in both full and restore modes") {
+        ArchiveEndSummary bad = valid_summary;
+        bad.archive_digest[0] ^= 0xff;
+        auto end = build_record(make_archive_end_header(1, bad));
+
+        FrameValidator full;
+        REQUIRE_FALSE(feed(full, content));
+        auto const err = feed(full, end);
+        REQUIRE(err.has_value());
+        REQUIRE_THAT(*err,
+                     Catch::Matchers::ContainsSubstring("archive_digest"));
+
+        FrameValidator restoring;
+        REQUIRE(restore(restoring, content).status ==
+                RestoreFrameValidationStatus::ok);
+        REQUIRE(restore(restoring, end).status ==
+                RestoreFrameValidationStatus::fatal);
+    }
+}
+
+TEST_CASE("validate: created_utc and payload_kind must stay constant",
+          "[unit][validation]") {
+    auto first =
+        build_record(make_content_header(0, 0, 0, 0, neotape::frame_flag_end));
+
+    SECTION("created_utc change is rejected") {
+        FrameValidator validator;
+        REQUIRE_FALSE(feed(validator, first));
+        FrameHeader second_hdr =
+            make_content_header(1, 1, 0, 0, neotape::frame_flag_end);
+        second_hdr.created_utc = test_created_utc + 1;
+        auto const err = feed(validator, build_record(second_hdr));
+        REQUIRE(err.has_value());
+        REQUIRE_THAT(*err,
+                     Catch::Matchers::ContainsSubstring("created_utc mismatch"));
+    }
+    SECTION("payload_kind change is rejected") {
+        FrameValidator validator;
+        REQUIRE_FALSE(feed(validator, first));
+        FrameHeader second_hdr =
+            make_content_header(1, 1, 0, 0, neotape::frame_flag_end);
+        second_hdr.payload_kind = PayloadKind::RAW;
+        auto const err = feed(validator, build_record(second_hdr));
+        REQUIRE(err.has_value());
+        REQUIRE_THAT(*err, Catch::Matchers::ContainsSubstring(
+                               "payload_kind mismatch"));
+    }
 }
 
 TEST_CASE("validate: restore mode metadata structural failure is fatal",
@@ -252,7 +373,6 @@ TEST_CASE("validate: non-zero payload padding is rejected in both modes",
         make_content_header(0, 0, 0, payload.size(), neotape::frame_flag_end);
     vector<std::byte> record(neotape::decoded_block_size(header), std::byte{0});
     std::ranges::copy(payload, record.begin() + neotape::fixed_header_size);
-    // Filled before finalization, so the hash and signature are valid.
     record.back() = std::byte{0x5a};
     FrameHeader finalized = header;
     neotape::finalize_record(finalized, record);
@@ -298,7 +418,8 @@ TEST_CASE("validate: replayed end marker does not reopen archive",
     FrameValidator validator;
     auto content =
         build_record(make_content_header(0, 0, 0, 0, neotape::frame_flag_end));
-    auto ending = build_record(make_archive_end_header(1));
+    vector<vector<std::byte>> const stream = {content};
+    auto ending = build_archive_end_for(1, stream);
     for (auto const &record : {content, ending, content, ending}) {
         REQUIRE_FALSE(feed(validator, record));
     }
@@ -308,6 +429,35 @@ TEST_CASE("validate: replayed end marker does not reopen archive",
     auto appended =
         build_record(make_content_header(2, 1, 0, 0, neotape::frame_flag_end));
     REQUIRE(feed(validator, appended).has_value());
+}
+
+TEST_CASE("validate: replay window enforces 1024-frame bound",
+          "[unit][validation][replay]") {
+    FrameValidator validator;
+    uint32_t const full = 4096 - neotape::fixed_header_size;
+    vector<std::byte> const payload(full, std::byte{0x33});
+    vector<vector<std::byte>> frames;
+    frames.reserve(neotape::max_replay_window + 1);
+    for (std::size_t i = 0; i <= neotape::max_replay_window; ++i) {
+        frames.push_back(build_record(make_content_header(i, 0, i, full, 0),
+                                      payload));
+    }
+    for (std::size_t i = 0; i < neotape::max_replay_window; ++i) {
+        REQUIRE_FALSE(feed(validator, frames[i]));
+    }
+    // Exactly 1024 frames back is still retained.
+    validator.begin_connection();
+    REQUIRE_FALSE(feed(validator, frames[0]));
+    REQUIRE(validator.last_was_replay);
+    validator.begin_connection();
+
+    // Advancing one more logical frame evicts frame 0 from the 1024-entry window.
+    REQUIRE_FALSE(feed(validator, frames[neotape::max_replay_window]));
+    validator.begin_connection();
+    auto const evicted = feed(validator, frames[0]);
+    REQUIRE(evicted.has_value());
+    REQUIRE_THAT(*evicted, Catch::Matchers::ContainsSubstring(
+                               "prior comparison state unavailable"));
 }
 
 TEST_CASE("validate: block size cannot change on a new volume",
@@ -327,7 +477,8 @@ TEST_CASE("validate: volume can begin at every content position",
           "[unit][validation]") {
     constexpr uint32_t block_size = 4096, capacity = block_size - 512;
     auto identity = make_content_header(0, 0, 0, 0, 0);
-    neotape::FrameBuilder builder(block_size, identity.archive_uuid, "seed");
+    neotape::FrameBuilder builder(block_size, identity.archive_uuid, "seed",
+                                  test_created_utc, PayloadKind::PAX);
     std::vector<std::byte> source(capacity * 70 + 123, std::byte{0x5a});
     auto records = builder.feed(source);
     auto tail = builder.flush();
@@ -338,9 +489,9 @@ TEST_CASE("validate: volume can begin at every content position",
         neotape::finalize_record(header, frame.record);
     }
     auto ending = neotape::build_archive_end_record(
-        block_size, 1, identity.archive_uuid, "seed",
-        builder.next_global_seq_num());
-    for (size_t begin = 1; begin < records.size(); ++begin) {
+        block_size, 1, identity.archive_uuid, "seed", test_created_utc,
+        PayloadKind::PAX, builder.next_global_seq_num(), builder.end_summary());
+    for (size_t begin = 0; begin < records.size(); ++begin) {
         CAPTURE(begin);
         FrameValidator validator;
         validator.seed_for_stream_start(check(records[begin].record).header);
@@ -359,7 +510,8 @@ TEST_CASE("validate: built metadata stream followed by content in slice 0",
           "[unit][validation]") {
     constexpr uint32_t block_size = 4096, capacity = block_size - 512;
     auto identity = make_content_header(0, 0, 0, 0, 0);
-    neotape::FrameBuilder builder(block_size, identity.archive_uuid, "seed");
+    neotape::FrameBuilder builder(block_size, identity.archive_uuid, "seed",
+                                  test_created_utc, PayloadKind::PAX);
 
     vector<std::byte> catalog(capacity * 2 + 7, std::byte{0x6d});
     vector<std::byte> content(capacity + 3, std::byte{0x63});
@@ -374,8 +526,8 @@ TEST_CASE("validate: built metadata stream followed by content in slice 0",
         records.push_back(std::move(frame));
     REQUIRE(records.size() == 5);
 
-    // channel_type is byte 9, channel_frame_seq_num a LE u64 at 138, and
-    // END is bit 0 of the flags at 150.
+    // channel_type is byte 9, channel_frame_seq_num a LE u64 at 147, and
+    // END is bit 0 of the flags at 159.
     struct Expected {
         uint8_t channel, channel_seq, end;
     };
@@ -389,8 +541,8 @@ TEST_CASE("validate: built metadata stream followed by content in slice 0",
         auto header = check(record).header;
         neotape::finalize_record(header, record);
         REQUIRE(bytes(record)[9] == expected[index].channel);
-        REQUIRE(bytes(record)[138] == expected[index].channel_seq);
-        REQUIRE((bytes(record)[150] & 1) == expected[index].end);
+        REQUIRE(bytes(record)[147] == expected[index].channel_seq);
+        REQUIRE((bytes(record)[159] & 1) == expected[index].end);
         REQUIRE_FALSE(feed(validator, record));
         if (expected[index].channel == 2)
             seen_catalog.insert(seen_catalog.end(), record.begin() + 512,
@@ -404,9 +556,7 @@ TEST_CASE("validate: slice channels may interleave in any order",
           "[unit][validation]") {
     constexpr uint32_t full = 4096 - 512;
     constexpr uint64_t end = neotape::frame_flag_end;
-    // content, metadata, content, metadata(END), content(END), then a slice
-    // whose metadata follows its only content frame.
-    vector<vector<std::byte>> const records = {
+    vector<vector<std::byte>> records = {
         build_record(make_content_header(0, 0, 0, full, 0),
                      vector<std::byte>(full)),
         build_record(make_metadata_header(1, 0, 0, full, 0),
@@ -417,8 +567,8 @@ TEST_CASE("validate: slice channels may interleave in any order",
         build_record(make_content_header(4, 0, 2, 0, end)),
         build_record(make_content_header(5, 1, 0, 0, end)),
         build_record(make_metadata_header(6, 1, 0, 0, end)),
-        build_record(make_archive_end_header(7)),
     };
+    records.push_back(build_archive_end_for(7, records));
 
     SECTION("whole stream") {
         FrameValidator validator;
@@ -442,7 +592,6 @@ TEST_CASE("validate: slice channels may interleave in any order",
         FrameValidator validator;
         for (size_t index = 0; index < 4; ++index)
             REQUIRE_FALSE(feed(validator, records[index]));
-        // Metadata reached END at global 3.
         REQUIRE(feed(validator,
                      build_record(make_metadata_header(4, 0, 2, 0, end))));
         FrameValidator skipping;
@@ -453,7 +602,6 @@ TEST_CASE("validate: slice channels may interleave in any order",
         FrameValidator unfinished;
         for (size_t index = 0; index < 3; ++index)
             REQUIRE_FALSE(feed(unfinished, records[index]));
-        // Slice 1 may not start while slice 0 metadata is still open.
         REQUIRE(feed(unfinished,
                      build_record(make_content_header(3, 1, 0, 0, end))));
     }

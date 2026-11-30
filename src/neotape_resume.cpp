@@ -38,16 +38,30 @@ bool is_lower_hex(string_view text, size_t size) {
 }
 
 ResumePoint parse_point(string_view value, const string &where) {
-    size_t const first = value.find('/');
-    size_t const second =
-        first == string_view::npos ? first : value.find('/', first + 1);
-    if (second == string_view::npos)
-        throw std::runtime_error(where + ": invalid slice record");
+    std::array<string_view, 5> fields{};
+    string_view rest = value;
+    for (size_t i = 0; i < 4; ++i) {
+        size_t const slash = rest.find('/');
+        if (slash == string_view::npos)
+            throw std::runtime_error(where + ": invalid slice record");
+        fields[i] = rest.substr(0, slash);
+        rest.remove_prefix(slash + 1);
+    }
+    fields[4] = rest;
+    if (fields[4].size() != 64)
+        throw std::runtime_error(where + ": invalid slice archive digest");
+
+    std::vector<uint8_t> const digest_bytes =
+        hex_decode_lower(fields[4], where + " slice archive digest");
+    Hash digest{};
+    std::copy(digest_bytes.begin(), digest_bytes.end(), digest.begin());
+
     return ResumePoint{
-        .slice = parse_uint(value.substr(0, first), where + " slice", 1),
-        .global_seq = parse_uint(value.substr(first + 1, second - first - 1),
-                                 where + " global sequence number"),
-        .volume = parse_uint(value.substr(second + 1), where + " volume"),
+        .slice = parse_uint(fields[0], where + " slice", 1),
+        .global_seq = parse_uint(fields[1], where + " global sequence number"),
+        .volume = parse_uint(fields[2], where + " volume"),
+        .content_bytes = parse_uint(fields[3], where + " content bytes"),
+        .archive_digest = digest,
     };
 }
 
@@ -57,8 +71,10 @@ void add_point(std::vector<ResumePoint> &points, const ResumePoint &point,
         throw std::runtime_error(where + ": slice number skips a slice");
     while (!points.empty() && points.back().slice >= point.slice)
         points.pop_back();
-    if (!points.empty() && (point.global_seq <= points.back().global_seq ||
-                            point.volume < points.back().volume))
+    if (!points.empty() &&
+        (point.global_seq <= points.back().global_seq ||
+         point.volume < points.back().volume ||
+         point.content_bytes < points.back().content_bytes))
         throw std::runtime_error(
             where + ": slice start does not follow the previous slice");
     points.push_back(point);
@@ -76,6 +92,7 @@ string encode_resume_header(const ResumeHeader &header) {
     text.append("\0\n", 2);
     add("archive_uuid", header.archive_uuid);
     add("block_size_kib", std::to_string(header.block_size_kib));
+    add("created_utc", std::to_string(header.created_utc));
     add("sign_key_id", header.sign_key_id);
     add("plan_blake3", header.plan_blake3);
     add("archive_name", header.archive_name);
@@ -83,8 +100,9 @@ string encode_resume_header(const ResumeHeader &header) {
 }
 
 string encode_resume_point(const ResumePoint &point) {
-    string text =
-        format("/slice/{}/{}/{}", point.slice, point.global_seq, point.volume);
+    string text = format("/slice/{}/{}/{}/{}/{}", point.slice, point.global_seq,
+                         point.volume, point.content_bytes,
+                         hex_encode(point.archive_digest));
     text.append("\0\n", 2);
     return text;
 }
@@ -102,7 +120,7 @@ ResumeState read_resume_file(const fs::path &path) {
 
     ResumeState state;
     // One flag per header record, in encode_resume_header order.
-    std::array<bool, 5> seen{};
+    std::array<bool, 6> seen{};
     uint64_t record_num = 0;
     string record;
     for (;;) {
@@ -164,18 +182,22 @@ ResumeState read_resume_file(const fs::path &path) {
             index = 1;
             state.header.block_size_kib = static_cast<uint32_t>(
                 parse_uint(value, where + " block size", 1, UINT16_MAX));
-        } else if (key == "sign_key_id") {
+        } else if (key == "created_utc") {
             index = 2;
+            state.header.created_utc =
+                parse_int64(value, where + " created_utc");
+        } else if (key == "sign_key_id") {
+            index = 3;
             if (!value.empty() && !is_lower_hex(value, 16))
                 throw std::runtime_error(where + ": invalid signing key ID");
             state.header.sign_key_id = value;
         } else if (key == "plan_blake3") {
-            index = 3;
+            index = 4;
             if (!value.empty() && !is_lower_hex(value, 64))
                 throw std::runtime_error(where + ": invalid plan hash");
             state.header.plan_blake3 = value;
         } else if (key == "archive_name") {
-            index = 4;
+            index = 5;
             state.header.archive_name = value;
         } else {
             throw std::runtime_error(format("{}: unknown record type '{}'",
@@ -282,9 +304,11 @@ void ResumeLog::append(const string &records) {
     }
 }
 
-void ResumeLog::slice_started(uint64_t slice, uint64_t global_seq) {
+void ResumeLog::slice_started(uint64_t slice, uint64_t global_seq,
+                              uint64_t content_bytes,
+                              const Hash &archive_digest) {
     std::scoped_lock const lock(mutex_);
-    pending_.push_back({slice, global_seq});
+    pending_.push_back({slice, global_seq, content_bytes, archive_digest});
 }
 
 void ResumeLog::archive_completed() {
@@ -300,8 +324,13 @@ void ResumeLog::frame_acked(uint64_t global_seq, uint64_t volume) {
         pending_.pop_front();
         if (last_recorded_slice_ && started.slice <= *last_recorded_slice_)
             continue;
-        append(
-            encode_resume_point({started.slice, started.global_seq, volume}));
+        append(encode_resume_point({
+            .slice = started.slice,
+            .global_seq = started.global_seq,
+            .volume = volume,
+            .content_bytes = started.content_bytes,
+            .archive_digest = started.archive_digest,
+        }));
         last_recorded_slice_ = started.slice;
     }
 }

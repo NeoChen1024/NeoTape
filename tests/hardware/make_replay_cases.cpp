@@ -47,10 +47,21 @@ int main(int argc, char **argv) {
         if (!fs::create_directory(root))
             throw std::runtime_error("case directory exists");
         auto const &last = headers.back();
+        neotape::ArchiveEndSummary summary;
+        summary.total_slices = last.slice_seq_num + 1;
+        for (size_t i = 0; i < records.size(); ++i) {
+            if (headers[i].channel_type == neotape::ChannelType::CH_CONTENT)
+                summary.total_content_bytes += headers[i].frame_payload_size;
+            summary.archive_digest = neotape::advance_archive_digest(
+                summary.archive_digest,
+                neotape::compute_logical_frame_hash(
+                    reinterpret_cast<const uint8_t *>(records[i].data()),
+                    records[i].size()));
+        }
         auto end = neotape::build_archive_end_record(
             neotape::decoded_block_size(last), last.volume_seq_num,
-            last.archive_uuid, last.archive_label,
-            last.global_frame_seq_num + 1, &signer);
+            last.archive_uuid, last.archive_label, last.created_utc,
+            last.payload_kind, last.global_frame_seq_num + 1, summary, &signer);
         std::ofstream expected(root / "expected.pax", std::ios::binary);
         for (auto index : content)
             expected.write(

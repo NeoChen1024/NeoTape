@@ -28,7 +28,9 @@ PaxWriterCallbacks make_server_callbacks(FrameBuilder &builder,
                 // Slice 0 is the start of the archive, not a resume point.
                 if (resume_log != nullptr && slice_num > 0)
                     resume_log->slice_started(slice_num,
-                                              builder.next_global_seq_num());
+                                              builder.next_global_seq_num(),
+                                              builder.total_content_bytes(),
+                                              builder.archive_digest());
             },
         .write_chunk =
             [&](PaxChunk chunk) {
@@ -78,6 +80,7 @@ void write_catalog(const std::filesystem::path &plan_path,
 VolumeServerSummary run_tcp_archiver(const TcpArchiverOptions &opts) {
     VolumeServerOptions server_opts = opts.server;
     server_opts.log_label = "neotape-archiver";
+    server_opts.payload_kind = PayloadKind::PAX;
     if (opts.resume_log != nullptr)
         server_opts.on_ack = [log = opts.resume_log](uint64_t seq,
                                                      uint64_t volume) {
@@ -87,8 +90,11 @@ VolumeServerSummary run_tcp_archiver(const TcpArchiverOptions &opts) {
     return run_volume_server(server_opts, [&](const string &archive_uuid,
                                               VolumeRecordQueue &frame_queue) {
         FrameBuilder builder(opts.server.volume_block_size, archive_uuid,
-                             opts.server.archive_name,
-                             opts.server.first_global_seq);
+                             opts.server.archive_name, opts.server.created_utc,
+                             PayloadKind::PAX, opts.server.first_global_seq,
+                             opts.initial_content_bytes,
+                             opts.initial_archive_digest,
+                             opts.server.frame_signer.has_value());
         // A resumed run starts after slice 0, which holds the catalog.
         if (opts.pax.plan_path && opts.write_plan_catalog &&
             opts.pax.first_slice == 0)
@@ -97,11 +103,13 @@ VolumeServerSummary run_tcp_archiver(const TcpArchiverOptions &opts) {
             make_server_callbacks(builder, frame_queue, opts.resume_log);
         write_pax(opts.pax, std::move(callbacks));
         push_frames(frame_queue, builder.flush());
-        push_record(frame_queue, VolumeRecord{.record = {},
-                                              .global_seq_num =
-                                                  builder.next_global_seq_num(),
-                                              .tape_eof = false,
-                                              .done = true});
+        push_record(frame_queue,
+                    VolumeRecord{.record = {},
+                                 .global_seq_num =
+                                     builder.next_global_seq_num(),
+                                 .tape_eof = false,
+                                 .done = true,
+                                 .end_summary = builder.end_summary()});
     });
 }
 

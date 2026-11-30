@@ -37,7 +37,7 @@ async def proxy(listen_path, source_path, log_path, ready_path):
                         if seq == 255:
                             continue
                     elif kind == 2:
-                        seq = struct.unpack_from("<Q", payload, 122)[0]
+                        seq = struct.unpack_from("<Q", payload, 131)[0]
                         log.write(f"frame\t{seq}\t{payload[9]}\n")
                     out.write(header + payload)
                     await out.drain()

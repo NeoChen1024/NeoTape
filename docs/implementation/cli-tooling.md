@@ -11,6 +11,11 @@ Numeric arguments use unsigned decimal digits without signs or whitespace.
 Byte sizes must be positive; each option checks its range before narrowing or
 allocating. Invalid numeric arguments exit with usage status 2.
 
+Human-readable timestamps emitted by CLI tools use locale-independent UTC
+ISO-8601 format `YYYY-MM-DDTHH:MM:SSZ` (`%FT%TZ`), independent of `LC_TIME` or
+the host time zone; an unspecified `created_utc` (`-2^63`) is formatted as
+`unspecified`.
+
 ## TCP archive pipeline
 
 The archiver and writer are a long-running server / short-lived client pair that
@@ -36,8 +41,10 @@ build/dev/bin/neotape-write --source tcp://tapehost:9000 \
   --target null --max-volume-bytes 1T
 ```
 
-`--listen` is required. Use the standalone `mt-pax` command below when a plain
-pax archive file is needed.
+`--listen` is required. `-T, --created-utc <EPOCH|YYYY-MM-DDTHH:MM:SSZ|none>`
+sets the archive's `created_utc` header timestamp (defaulting to the current
+UTC time; `none` encodes `-2^63` for reproducible or undated archives). Use the
+standalone `mt-pax` command below when a plain pax archive file is needed.
 
 `neotape-write` exits with status `3` when the current volume is full and the
 archive requires another writer invocation. Status `0` means the complete
@@ -129,13 +136,14 @@ escaped.
 | `/neotape-resume/1` | Format and version; always the first record. |
 | `/archive_uuid/<uuid>` | Archive UUID to reuse. |
 | `/block_size_kib/<n>` | Record size in KiB, as in the frame header. |
+| `/created_utc/<sec>` | Archive creation time in UTC epoch seconds (`-9223372036854775808` when unspecified). |
 | `/sign_key_id/<hex>` | 16 hex digits of the signing key ID; empty when unsigned. |
 | `/plan_blake3/<hex>` | 64 hex digits; empty when unknown, which skips the plan check with a warning. |
 | `/archive_name/<bytes>` | Archive label bytes, which may include `/` and newline. |
-| `/slice/<slice>/<global_seq>/<volume>` | Slice `<slice>` starts at global frame sequence `<global_seq>` on volume `<volume>`. |
+| `/slice/<slice>/<global_seq>/<volume>/<content_bytes>/<chain_blake3>` | Slice `<slice>` starts at `<global_seq>` on volume `<volume>` after `<content_bytes>` content bytes and linear digest state `<chain_blake3>`. |
 | `/archive_end/<global_seq>` | The `archive_end` frame with this sequence number was acknowledged. Always the last record. |
 
-The five header records appear once each, before any `/slice/` record. A
+The six header records appear once each, before any `/slice/` record. A
 `/slice/` record is appended, and synced, when the writer acknowledges the
 first frame of that slice; the previous slice and its filemark are then on
 the medium. Slice 0 is not recorded. The number of `/slice/` records with the
@@ -216,8 +224,8 @@ that has not been archived yet. The catalog must fit on that volume; one
 that continues onto a second volume is not supported.
 
 The default output is the catalog bytes, which `neotape-archiver --plan`
-accepts again. `--list` prints slice, kind, size, modification time (local
-time), owner/group, and path for each entry; `--summary` prints entry and
+accepts again. `--list` prints slice, kind, size, modification time (UTC
+ISO-8601 `%FT%TZ`), owner/group, and path for each entry; `--summary` prints entry and
 byte totals per slice. `/chdir/` records are not shown.
 
 The tape is left where reading stopped. Foreign tape files ahead of

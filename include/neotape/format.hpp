@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace neotape {
@@ -17,6 +18,9 @@ inline constexpr std::size_t nt_uuid_size = 37;
 inline constexpr std::size_t archive_label_size = 65;
 inline constexpr std::size_t signature_size = 72;
 inline constexpr std::size_t sideband_size = 128;
+inline constexpr int64_t created_utc_unspecified =
+    std::numeric_limits<int64_t>::min();
+inline constexpr std::size_t max_replay_window = 1024;
 
 using HeaderBytes = std::array<uint8_t, fixed_header_size>;
 using Hash = std::array<uint8_t, 32>;
@@ -27,6 +31,11 @@ enum class ChannelType : uint8_t {
     CH_CONTENT = 1,
     CH_METADATA = 2,
     ARCHIVE_END = 255,
+};
+
+enum class PayloadKind : uint8_t {
+    RAW = 1,
+    PAX = 2,
 };
 
 inline constexpr uint64_t frame_flag_end = 1ULL << 0;
@@ -47,11 +56,19 @@ constexpr bool has_frame_flag_clean_end(uint64_t flags) {
     return (flags & frame_flag_clean_end) != 0;
 }
 
+struct ArchiveEndSummary {
+    uint64_t total_slices = 0;
+    uint64_t total_content_bytes = 0;
+    Hash archive_digest{};
+};
+
 struct FrameHeader {
     ChannelType channel_type{ChannelType::CH_CONTENT};
     uint16_t volume_block_size_kib{0};
     std::string archive_uuid;
     std::string archive_label;
+    int64_t created_utc{created_utc_unspecified};
+    PayloadKind payload_kind{PayloadKind::RAW};
     uint64_t volume_seq_num{0};
     uint64_t global_frame_seq_num{0};
     uint64_t slice_seq_num{0};
@@ -68,19 +85,25 @@ struct FrameHeader {
 // terminating NUL; they are never truncated.
 HeaderBytes serialize_frame_header(const FrameHeader &header);
 FrameHeader parse_fixed_header(const uint8_t *data, std::size_t size);
+SidebandBytes encode_archive_end_sideband(const ArchiveEndSummary &summary);
+ArchiveEndSummary decode_archive_end_sideband(const SidebandBytes &sideband);
 // Whether a record begins with the NeoTape magic. Records before the first
 // such record on a medium are a non-NeoTape prefix, such as a BOT recovery
 // bundle, which readers skip instead of treating as damaged frames.
 bool has_frame_magic(const void *data, std::size_t size);
 
 std::string channel_type_name(ChannelType type);
+std::string payload_kind_name(PayloadKind kind);
 // BLAKE3 over the canonical image of a complete record.
 Hash compute_frame_hash(const uint8_t *data, std::size_t size);
-// The frame_hash the record would carry on volume `volume_seq_num`. A replay
-// is equivalent to an accepted frame exactly when this matches the accepted
-// frame's hash under its own volume ordinal.
+// Volume-independent logical frame hash (`volume_seq_num` zeroed in addition
+// to `signature` and `frame_hash`), used for replay equivalence and
+// `archive_digest`.
+Hash compute_logical_frame_hash(const uint8_t *data, std::size_t size);
 Hash frame_hash_with_volume_seq(const uint8_t *data, std::size_t size,
                                 uint64_t volume_seq_num);
+// `BLAKE3(chain || logical_frame_hash)` step of the archive digest chain.
+Hash advance_archive_digest(const Hash &chain, const Hash &logical_frame_hash);
 uint32_t decoded_block_size(const FrameHeader &header);
 bool valid_block_size(uint32_t block_size);
 

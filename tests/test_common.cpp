@@ -40,6 +40,42 @@ TEST_CASE("hex encoding preserves zero and high bytes", "[unit][common]") {
     std::array<uint8_t, 5> bytes{0, 1, 15, 128, 255};
     REQUIRE(neotape::hex_encode(bytes) == "00010f80ff");
     REQUIRE(neotape::hex_encode({}).empty());
+    REQUIRE(neotape::hex_decode_lower("00010f80ff", "sample") ==
+            std::vector<uint8_t>{0, 1, 15, 128, 255});
+    REQUIRE(neotape::hex_decode_lower("", "empty").empty());
+    for (const char *bad : {"0", "00010F", "0g", " 00"}) {
+        CAPTURE(bad);
+        REQUIRE_THROWS_AS(neotape::hex_decode_lower(bad, "sample"),
+                          std::invalid_argument);
+    }
+}
+
+TEST_CASE("UTC ISO-8601 formatting and parsing stay independent of locale",
+          "[unit][common]") {
+    REQUIRE(neotape::format_utc_iso8601(0) == "1970-01-01T00:00:00Z");
+    REQUIRE(neotape::format_utc_iso8601(-1) == "1969-12-31T23:59:59Z");
+    REQUIRE(neotape::format_utc_iso8601(951782400) == "2000-02-29T00:00:00Z");
+    REQUIRE(neotape::format_utc_iso8601(1796070600) == "2026-11-30T20:30:00Z");
+    REQUIRE(neotape::format_created_utc(std::numeric_limits<int64_t>::min()) ==
+            "unspecified");
+    REQUIRE(neotape::format_created_utc(0) == "1970-01-01T00:00:00Z");
+
+    REQUIRE(neotape::parse_created_utc_arg("none") ==
+            std::numeric_limits<int64_t>::min());
+    REQUIRE(neotape::parse_created_utc_arg("0") == 0);
+    REQUIRE(neotape::parse_created_utc_arg("-86400") == -86400);
+    REQUIRE(neotape::parse_created_utc_arg("2026-11-30T20:30:00Z") ==
+            1796070600);
+    REQUIRE(neotape::parse_created_utc_arg("2000-02-29T00:00:00Z") ==
+            951782400);
+
+    // INT64_MIN as a numeric string is reserved for the `none` sentinel.
+    REQUIRE_THROWS(neotape::parse_created_utc_arg("-9223372036854775808"));
+    for (const char *bad : {"2025-02-29T00:00:00Z", "2026-13-01T00:00:00Z",
+                            "2026-11-30 20:30:00Z", "2026-11-30T24:00:00Z"}) {
+        CAPTURE(bad);
+        REQUIRE_THROWS(neotape::parse_created_utc_arg(bad));
+    }
 }
 
 TEST_CASE("display escaping keeps UTF-8 text and escapes unsafe bytes",

@@ -21,7 +21,8 @@ std::vector<uint8_t> record(uint32_t size, bool end = false) {
     header.flags = neotape::frame_flag_end;
     if (end) {
         header.channel_type = neotape::ChannelType::ARCHIVE_END;
-        header.flags |= neotape::frame_flag_clean_end;
+        header.flags |=
+            neotape::frame_flag_sideband | neotape::frame_flag_clean_end;
     }
     std::vector<uint8_t> bytes(size);
     auto encoded = neotape::serialize_frame_header(header);

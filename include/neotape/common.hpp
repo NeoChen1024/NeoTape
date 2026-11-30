@@ -12,6 +12,8 @@
 #include <string_view>
 #include <utility>
 
+#include <vector>
+
 namespace neotape {
 
 extern bool g_debug;
@@ -43,10 +45,21 @@ std::string escape_bytes_for_diagnostic(std::string_view bytes);
 uint64_t parse_uint(std::string_view text, std::string_view name,
                     uint64_t minimum = 0,
                     uint64_t maximum = std::numeric_limits<uint64_t>::max());
+int64_t parse_int64(std::string_view text, std::string_view name,
+                    int64_t minimum = std::numeric_limits<int64_t>::min(),
+                    int64_t maximum = std::numeric_limits<int64_t>::max());
 uint64_t parse_size(std::string_view text, std::string_view name,
                     uint64_t maximum = std::numeric_limits<uint64_t>::max());
 std::string hex_encode(std::span<const uint8_t> bytes);
+std::vector<uint8_t> hex_decode_lower(std::string_view text,
+                                      std::string_view name);
 std::string humanize_number(std::size_t number);
+int64_t current_utc_seconds();
+// Locale-independent UTC ISO-8601 (`%FT%TZ`). `format_created_utc` renders
+// INT64_MIN as "unspecified".
+std::string format_utc_iso8601(int64_t epoch_seconds);
+std::string format_created_utc(int64_t created_utc);
+int64_t parse_created_utc_arg(std::string_view text);
 void ensure_utf8_ctype_locale();
 
 struct SourceSpec {
