@@ -113,6 +113,34 @@ void write_message(int fd, const Message &msg) {
     }
 }
 
+Message next_frame_message(uint32_t credit) {
+    if (credit == 0) {
+        throw std::invalid_argument("next_frame credit must be non-zero");
+    }
+    std::vector<std::byte> payload(4);
+    for (std::size_t i = 0; i < 4; ++i) {
+        payload[i] =
+            static_cast<std::byte>(static_cast<uint8_t>((credit >> (8 * i)) & 0xffU));
+    }
+    return Message{MessageType::next_frame, std::move(payload)};
+}
+
+std::optional<uint32_t>
+parse_next_frame_credit(const std::vector<std::byte> &payload) {
+    if (payload.size() != 4) {
+        return std::nullopt;
+    }
+    uint32_t credit = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        credit |= static_cast<uint32_t>(static_cast<uint8_t>(payload[i]))
+                  << (8 * i);
+    }
+    if (credit == 0) {
+        return std::nullopt;
+    }
+    return credit;
+}
+
 std::string message_type_name(MessageType type) {
     switch (type) {
     case MessageType::next_frame:

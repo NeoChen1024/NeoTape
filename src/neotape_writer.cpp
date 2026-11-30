@@ -5,6 +5,7 @@
 #include "neotape/validate.hpp"
 #include "neotape/writer.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <condition_variable>
 #include <deque>
@@ -54,11 +55,18 @@ struct Pending {
     bool filemark = false;
 };
 enum class SessionStatus { running, complete, volume_full, failed };
+
+// Lock ordering: `socket_mutex` is always acquired before `mutex` when both
+// are needed, so `write_message` never runs while `mutex` is held.
 struct Session {
     std::mutex mutex, socket_mutex;
     std::condition_variable cv;
     std::deque<Pending> queue;
     size_t queued_bytes = 0;
+    size_t slot_limit = 1;
+    uint64_t granted_credits = 0;
+    uint64_t in_flight_frames = 0;
+    bool stop_credits = false;
     bool input_closed = false;
     SessionStatus status = SessionStatus::running;
     std::exception_ptr error;
@@ -66,9 +74,29 @@ struct Session {
     FrameHeader last;
 };
 
-void send(int fd, Session &state, Message message) {
-    std::scoped_lock lock(state.socket_mutex);
-    tcp::write_message(fd, message);
+uint32_t reserve_credit_delta(Session &state) {
+    if (state.status != SessionStatus::running || state.stop_credits)
+        return 0;
+    uint64_t const active = state.in_flight_frames + state.granted_credits;
+    if (active >= state.slot_limit)
+        return 0;
+    uint64_t const available = state.slot_limit - active;
+    auto const delta =
+        static_cast<uint32_t>(std::min<uint64_t>(available, UINT32_MAX));
+    state.granted_credits += delta;
+    return delta;
+}
+
+void replenish_credits(int fd, Session &state) {
+    std::scoped_lock sock_lock(state.socket_mutex);
+    uint32_t delta = 0;
+    {
+        std::scoped_lock lock(state.mutex);
+        delta = reserve_credit_delta(state);
+    }
+    if (delta > 0) {
+        tcp::write_message(fd, tcp::next_frame_message(delta));
+    }
 }
 
 void output_records(int fd, RecordSink &sink, Session &state) {
@@ -92,16 +120,31 @@ void output_records(int fd, RecordSink &sink, Session &state) {
                 continue;
             }
 
-            bool at_end = sink.write(item.bytes);
+            bool const at_end = sink.write(item.bytes);
+            bool const stop_after =
+                at_end || item.header.channel_type == ChannelType::ARCHIVE_END;
             {
-                std::scoped_lock stats_lock(state.mutex);
-                state.output_bytes += item.bytes.size();
-                ++state.frames;
-                state.last = item.header;
+                std::scoped_lock sock_lock(state.socket_mutex);
+                uint32_t delta = 0;
+                {
+                    std::scoped_lock stats_lock(state.mutex);
+                    state.output_bytes += item.bytes.size();
+                    ++state.frames;
+                    state.last = item.header;
+                    if (state.in_flight_frames > 0)
+                        --state.in_flight_frames;
+                    if (stop_after)
+                        state.stop_credits = true;
+                    else
+                        delta = reserve_credit_delta(state);
+                }
+                tcp::write_message(
+                    fd, {MessageType::ack_frame,
+                         uint64_to_le_bytes(item.header.global_frame_seq_num)});
+                if (delta > 0) {
+                    tcp::write_message(fd, tcp::next_frame_message(delta));
+                }
             }
-            send(fd, state,
-                 {MessageType::ack_frame,
-                  uint64_to_le_bytes(item.header.global_frame_seq_num)});
             if (item.header.channel_type == ChannelType::ARCHIVE_END) {
                 // ACK certifies the record. Finalization errors must still
                 // reach the caller instead of disappearing in a destructor.
@@ -125,6 +168,7 @@ void output_records(int fd, RecordSink &sink, Session &state) {
     }
     {
         std::scoped_lock lock(state.mutex);
+        state.stop_credits = true;
         state.status = result;
         state.error = error;
     }
@@ -177,14 +221,14 @@ WriteResult write_volume(int fd, RecordSink &sink,
                 std::unique_lock lock(state.mutex);
                 state.cv.wait(lock, [&] {
                     return state.status != SessionStatus::running ||
-                           state.queued_bytes < capacity;
+                           state.queue.size() < state.slot_limit * 2 + 2;
                 });
                 if (state.status != SessionStatus::running)
                     break;
             }
             std::optional<Message> message;
             try {
-                send(fd, state, {MessageType::next_frame});
+                replenish_credits(fd, state);
                 message = tcp::read_message(fd);
             } catch (...) {
                 std::scoped_lock lock(state.mutex);
@@ -200,9 +244,9 @@ WriteResult write_volume(int fd, RecordSink &sink,
             if (!message)
                 throw std::runtime_error("unexpected disconnect");
             Pending item;
-            if (message->type == MessageType::tape_eof)
+            if (message->type == MessageType::tape_eof) {
                 item.filemark = true;
-            else if (message->type == MessageType::frame_record) {
+            } else if (message->type == MessageType::frame_record) {
                 item.bytes = std::move(message->payload);
                 auto data =
                     reinterpret_cast<const uint8_t *>(item.bytes.data());
@@ -242,20 +286,41 @@ WriteResult write_volume(int fd, RecordSink &sink,
                     std::string(
                         reinterpret_cast<const char *>(message->payload.data()),
                         message->payload.size()));
-            } else
+            } else {
                 throw std::runtime_error("unexpected writer response");
-            bool complete = !item.filemark && item.header.channel_type ==
-                                                  ChannelType::ARCHIVE_END;
+            }
+
+            bool reached_archive_end = false;
             {
                 std::scoped_lock lock(state.mutex);
                 if (state.status != SessionStatus::running)
                     break;
+                if (state.granted_credits == 0) {
+                    throw std::runtime_error(
+                        "received unrequested item from source");
+                }
+                --state.granted_credits;
+                if (!item.filemark) {
+                    if (state.slot_limit == 1 &&
+                        item.header.channel_type != ChannelType::ARCHIVE_END) {
+                        uint32_t const block_size =
+                            decoded_block_size(item.header);
+                        state.slot_limit = std::clamp<size_t>(
+                            capacity / block_size, 1, max_replay_window);
+                    }
+                    ++state.in_flight_frames;
+                    if (item.header.channel_type == ChannelType::ARCHIVE_END) {
+                        state.stop_credits = true;
+                        state.input_closed = true;
+                        reached_archive_end = true;
+                    }
+                }
                 state.input_bytes += item.bytes.size();
                 state.queued_bytes += item.bytes.size();
                 state.queue.push_back(std::move(item));
             }
             state.cv.notify_all();
-            if (complete)
+            if (reached_archive_end)
                 break;
         }
     } catch (...) {
@@ -263,6 +328,7 @@ WriteResult write_volume(int fd, RecordSink &sink,
     }
     {
         std::scoped_lock lock(state.mutex);
+        state.stop_credits = true;
         state.input_closed = true;
     }
     state.cv.notify_all();
@@ -280,4 +346,5 @@ WriteResult write_volume(int fd, RecordSink &sink,
     return {WriteStatus::complete, state.frames,
             state.last.global_frame_seq_num};
 }
+
 } // namespace neotape

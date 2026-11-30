@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <poll.h>
 #include <unistd.h>
 #include <vector>
 
@@ -83,6 +85,16 @@ Options parse_args(int argc, char **argv) {
     return opts;
 }
 
+bool socket_readable(int fd) {
+    pollfd pfd{fd, POLLIN, 0};
+    for (;;) {
+        int const ready = ::poll(&pfd, 1, 0);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        return ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -100,97 +112,149 @@ int main(int argc, char **argv) {
         uint64_t record_count = 0;
         uint64_t filemark_count = 0;
         uint64_t skipped_prefix_records = 0;
+        uint64_t credits = 0;
+        std::deque<uint64_t> pending_acks;
         bool saw_neotape_frame = false;
-        bool archive_end_acked = false;
+        bool stop_reading_media = false;
+        bool sent_archive_end = false;
 
-        for (;;) {
-            auto msg = neotape::tcp::read_message(fd);
-            if (!msg) {
-                if (!archive_end_acked)
-                    fail("unexpected disconnect before archive_end "
-                         "acknowledgement");
+        auto handle_message = [&](const Message &msg) {
+            switch (msg.type) {
+            case MessageType::next_frame: {
+                auto const credit =
+                    neotape::tcp::parse_next_frame_credit(msg.payload);
+                if (!credit.has_value())
+                    fail("invalid next_frame credit payload");
+                if (!stop_reading_media) {
+                    if (*credit > UINT64_MAX - credits)
+                        fail("next_frame credit overflow");
+                    credits += *credit;
+                }
                 break;
             }
-
-            switch (msg->type) {
-            case MessageType::next_frame: {
-                neotape::MediaRecord event;
-                neotape::FrameHeader sent_header;
-                for (;;) {
-                    event = reader.next();
-                    if (event.event == neotape::RecordEvent::end)
-                        break;
-                    if (event.event == neotape::RecordEvent::filemark) {
-                        ++filemark_count;
-                        continue;
-                    }
-                    if (!saw_neotape_frame &&
-                        !neotape::has_frame_magic(event.record.data(),
-                                                  event.record.size())) {
-                        ++skipped_prefix_records;
-                        continue;
-                    }
-                    // The first frame must parse; later unreadable records
-                    // are skipped and the extractor decides about the gap.
-                    try {
-                        sent_header = neotape::parse_fixed_header(
-                            reinterpret_cast<const uint8_t *>(
-                                event.record.data()),
-                            event.record.size());
-                    } catch (const std::exception &error) {
-                        if (!saw_neotape_frame)
-                            throw;
-                        std::cerr
-                            << format("neotape-read: unavailable record: {}\n",
-                                      error.what());
-                        continue;
-                    }
-                    saw_neotape_frame = true;
-                    break;
-                }
-                if (event.event == neotape::RecordEvent::end) {
-                    neotape::tcp::write_message(
-                        fd, Message{MessageType::tape_eof, {}});
-                    std::cerr << format("neotape-read: volume complete: "
-                                        "forwarded_frames={} filemarks={}\n",
-                                        record_count, filemark_count);
-                    return 0;
-                }
-
-                if (skipped_prefix_records != 0 && record_count == 0) {
-                    std::cerr << format(
-                        "neotape-read: skipped {} non-NeoTape BOT records\n",
-                        skipped_prefix_records);
-                }
-
-                neotape::tcp::write_message(fd,
-                                            Message{MessageType::frame_record,
-                                                    std::move(event.record)});
-                ++record_count;
-
-                auto ack = neotape::tcp::read_message(fd);
-                if (!ack) {
-                    fail("unexpected disconnect after frame_record");
-                }
-                if (ack->type != MessageType::ack_frame) {
-                    fail(format("expected ack_frame, got message type {}",
-                                static_cast<int>(ack->type)));
-                }
-                if (ack->payload.size() != 8 ||
-                    neotape::le64_from_bytes(ack->payload) !=
-                        sent_header.global_frame_seq_num)
+            case MessageType::ack_frame: {
+                if (msg.payload.size() != 8 || pending_acks.empty() ||
+                    neotape::le64_from_bytes(msg.payload) !=
+                        pending_acks.front()) {
                     fail("ack_frame does not match the sent record");
-                archive_end_acked = sent_header.channel_type ==
-                                    neotape::ChannelType::ARCHIVE_END;
+                }
+                pending_acks.pop_front();
                 break;
             }
             case MessageType::error:
-                fail(neotape::error_payload_text(msg->payload,
+                fail(neotape::error_payload_text(msg.payload,
                                                  "extractor reported error"));
             default:
                 fail(format("unexpected message type {}",
-                            static_cast<int>(msg->type)));
+                            static_cast<int>(msg.type)));
             }
+        };
+
+        auto fail_on_disconnect = [&] {
+            if (!pending_acks.empty())
+                fail("unexpected disconnect after frame_record");
+            fail("unexpected disconnect before archive_end acknowledgement");
+        };
+
+        for (;;) {
+            bool finished = false;
+            while (socket_readable(fd)) {
+                auto msg = neotape::tcp::read_message(fd);
+                if (!msg) {
+                    if (sent_archive_end && pending_acks.empty()) {
+                        finished = true;
+                        break;
+                    }
+                    fail_on_disconnect();
+                }
+                handle_message(*msg);
+            }
+            if (finished)
+                break;
+
+            if (stop_reading_media) {
+                if (!sent_archive_end && pending_acks.empty())
+                    break;
+                auto msg = neotape::tcp::read_message(fd);
+                if (!msg) {
+                    if (sent_archive_end && pending_acks.empty())
+                        break;
+                    fail_on_disconnect();
+                }
+                handle_message(*msg);
+                continue;
+            }
+
+            if (credits == 0 ||
+                pending_acks.size() >= neotape::max_replay_window) {
+                auto msg = neotape::tcp::read_message(fd);
+                if (!msg)
+                    fail_on_disconnect();
+                handle_message(*msg);
+                continue;
+            }
+
+            neotape::MediaRecord event;
+            neotape::FrameHeader sent_header;
+            for (;;) {
+                event = reader.next();
+                if (event.event == neotape::RecordEvent::end)
+                    break;
+                if (event.event == neotape::RecordEvent::filemark) {
+                    ++filemark_count;
+                    continue;
+                }
+                if (!saw_neotape_frame &&
+                    !neotape::has_frame_magic(event.record.data(),
+                                              event.record.size())) {
+                    ++skipped_prefix_records;
+                    continue;
+                }
+                // The first frame must parse; later unreadable records
+                // are skipped and the extractor decides about the gap.
+                try {
+                    sent_header = neotape::parse_fixed_header(
+                        reinterpret_cast<const uint8_t *>(event.record.data()),
+                        event.record.size());
+                } catch (const std::exception &error) {
+                    if (!saw_neotape_frame)
+                        throw;
+                    std::cerr << format("neotape-read: unavailable record: {}\n",
+                                        error.what());
+                    continue;
+                }
+                saw_neotape_frame = true;
+                break;
+            }
+
+            if (event.event == neotape::RecordEvent::end) {
+                stop_reading_media = true;
+                credits = 0;
+                neotape::tcp::write_message(fd,
+                                            Message{MessageType::tape_eof, {}});
+                continue;
+            }
+
+            if (skipped_prefix_records != 0 && record_count == 0) {
+                std::cerr << format(
+                    "neotape-read: skipped {} non-NeoTape BOT records\n",
+                    skipped_prefix_records);
+            }
+
+            --credits;
+            pending_acks.push_back(sent_header.global_frame_seq_num);
+            // Stop reading the medium immediately on archive_end so pipelined
+            // credits cannot advance past a trailing filemark into a second
+            // archive on the same tape.
+            if (sent_header.channel_type == neotape::ChannelType::ARCHIVE_END) {
+                sent_archive_end = true;
+                stop_reading_media = true;
+                credits = 0;
+            }
+
+            neotape::tcp::write_message(
+                fd, Message{MessageType::frame_record, std::move(event.record)});
+            ++record_count;
         }
 
         std::cerr << format(

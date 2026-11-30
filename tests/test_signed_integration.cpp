@@ -59,7 +59,9 @@ int serve_corrupt_record(const fs::path &socket_path, std::vector<char> record,
                          sizeof(timeout)))
             return 1;
         auto request = neotape::tcp::read_message(client.fd);
-        if (!request || request->type != neotape::tcp::MessageType::next_frame)
+        if (!request ||
+            request->type != neotape::tcp::MessageType::next_frame ||
+            !neotape::tcp::parse_next_frame_credit(request->payload))
             return 1;
         std::vector<std::byte> payload;
         payload.reserve(record.size());

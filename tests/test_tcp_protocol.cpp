@@ -107,6 +107,7 @@ TEST_CASE("protocol preserves consecutive ACK and authentication payloads",
           "[unit][protocol]") {
     Pipe pipe;
     std::array messages{
+        neotape::tcp::next_frame_message(0x12345678U),
         Message{MessageType::ack_frame,
                 {std::byte{0xf0}, std::byte{0xde}, std::byte{0xbc},
                  std::byte{0x9a}, std::byte{0x78}, std::byte{0x56},
@@ -125,6 +126,31 @@ TEST_CASE("protocol preserves consecutive ACK and authentication payloads",
         REQUIRE(actual->payload == expected.payload);
     }
     REQUIRE_FALSE(neotape::tcp::read_message(pipe.fds[0]).has_value());
+}
+
+TEST_CASE("next_frame credit codec matches fixed wire bytes and rejects zero",
+          "[unit][protocol]") {
+    Pipe pipe;
+    neotape::tcp::write_message(pipe.fds[1],
+                                neotape::tcp::next_frame_message(16));
+    pipe.finish();
+    std::array<uint8_t, 14> actual{};
+    std::array<uint8_t, 13> const expected{0x01, 4,  0, 0, 0, 0, 0,
+                                           0,    0, 16, 0, 0, 0};
+    REQUIRE(::read(pipe.fds[0], actual.data(), actual.size()) == 13);
+    REQUIRE(std::ranges::equal(std::span(actual).first(13), expected));
+
+    REQUIRE_THROWS_AS(neotape::tcp::next_frame_message(0),
+                      std::invalid_argument);
+    REQUIRE(neotape::tcp::parse_next_frame_credit(
+                neotape::tcp::next_frame_message(16).payload) == 16U);
+    REQUIRE_FALSE(neotape::tcp::parse_next_frame_credit({}).has_value());
+    REQUIRE_FALSE(neotape::tcp::parse_next_frame_credit(
+                      std::vector<std::byte>(4, std::byte{0}))
+                      .has_value());
+    REQUIRE_FALSE(neotape::tcp::parse_next_frame_credit(
+                      std::vector<std::byte>(8, std::byte{1}))
+                      .has_value());
 }
 
 TEST_CASE("protocol distinguishes clean EOF from a truncated header",

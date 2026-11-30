@@ -42,6 +42,7 @@ std::vector<std::byte> build_archive_end_record(
 struct RetainedFrame {
     uint64_t global_seq_num = 0;
     std::vector<std::byte> record;
+    bool trailing_tape_eof = false;
 };
 
 class FrameRetentionBuffer {
@@ -50,8 +51,10 @@ class FrameRetentionBuffer {
 
     void add(uint64_t global_seq_num, std::vector<std::byte> record);
     void ack(uint64_t global_seq_num);
+    void mark_trailing_tape_eof(uint64_t global_seq_num);
     [[nodiscard]] const std::vector<std::byte> *
     get(uint64_t global_seq_num) const;
+    [[nodiscard]] const RetainedFrame *find(uint64_t global_seq_num) const;
 
   private:
     size_t max_frames_;

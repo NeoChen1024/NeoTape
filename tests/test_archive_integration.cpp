@@ -133,10 +133,12 @@ TEST_CASE("unacknowledged archive end is retained after a protocol error",
         REQUIRE(::setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                              sizeof(timeout)) == 0);
         using neotape::tcp::MessageType;
-        neotape::tcp::write_message(client.fd, {MessageType::next_frame});
+        neotape::tcp::write_message(client.fd,
+                                    neotape::tcp::next_frame_message(1));
         auto response = neotape::tcp::read_message(client.fd);
         if (response.has_value() && response->type == MessageType::tape_eof) {
-            neotape::tcp::write_message(client.fd, {MessageType::next_frame});
+            neotape::tcp::write_message(client.fd,
+                                        neotape::tcp::next_frame_message(1));
             response = neotape::tcp::read_message(client.fd);
         }
         REQUIRE(response.has_value());
@@ -153,7 +155,8 @@ TEST_CASE("unacknowledged archive end is retained after a protocol error",
                  neotape::uint64_to_le_bytes(header.global_frame_seq_num)});
         } else {
             archive_end = response->payload;
-            neotape::tcp::write_message(client.fd, {MessageType::next_frame});
+            neotape::tcp::write_message(
+                client.fd, neotape::tcp::Message{MessageType::tape_eof, {}});
             response = neotape::tcp::read_message(client.fd);
             REQUIRE(response.has_value());
             REQUIRE(response->type == MessageType::error);
@@ -234,4 +237,52 @@ TEST_CASE("raw spool passes inspect and scan reporting",
                                      "spool:" + spool.string(), "--verbose"}},
                      30s);
     require_success(verbose_scan);
+}
+
+TEST_CASE("pipelined reader stops at archive_end when a second archive follows "
+          "on the same spool",
+          "[integration][protocol][reader][socket]") {
+    TemporaryDirectory temporary;
+    fs::path const first_in = temporary.path() / "first.bin";
+    fs::path const second_in = temporary.path() / "second.bin";
+    fs::path const first_out = temporary.path() / "first.out";
+    fs::path const spool = temporary.path() / "spool";
+    write_pattern(first_in, 6000);
+    write_pattern(second_in, 9000);
+
+    auto write_archive = [&](const fs::path &in, bool append) {
+        fs::path const sock = temporary.path() / "store.sock";
+        fs::remove(sock);
+        Process store(ProcessOptions{
+            {NEOTAPE_RAW_STORE, "--listen", "unix://" + sock.string(),
+             "--input", in.string(), "-b", "4K"}});
+        REQUIRE(wait_for_unix_socket(sock, store, 5s));
+        std::vector<std::string> writer_args{
+            NEOTAPE_WRITE, "--source", "unix://" + sock.string(), "--target",
+            "spool:" + spool.string()};
+        writer_args.push_back(append ? "--append" : "--erase");
+        require_success(Process::run(ProcessOptions{writer_args}, 30s));
+        require_success(store.wait(30s));
+    };
+
+    write_archive(first_in, false);
+    write_archive(second_in, true);
+    REQUIRE(spool_files(spool).size() == 4);
+
+    // Extractor grants 16 pipelined credits up front, while the first archive
+    // only has 3 frames (2 content + 1 archive_end). Reader must stop at
+    // archive_end without reading into the second archive's spool files.
+    fs::path const extract_sock = temporary.path() / "extract.sock";
+    Process extractor(ProcessOptions{
+        {NEOTAPE_EXTRACTOR, "--listen", "unix://" + extract_sock.string(), "-o",
+         first_out.string()}});
+    REQUIRE(wait_for_unix_socket(extract_sock, extractor, 5s));
+    ProcessResult const read_res = Process::run(
+        ProcessOptions{{NEOTAPE_READ, "--source", "spool:" + spool.string(),
+                        "--connect", "unix://" + extract_sock.string()}},
+        30s);
+    require_success(read_res);
+    require_success(extractor.wait(30s));
+    require_contains(read_res, "forwarded_frames=3 ");
+    REQUIRE(read_bytes(first_out) == read_bytes(first_in));
 }

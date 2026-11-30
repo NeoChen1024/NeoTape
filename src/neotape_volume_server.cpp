@@ -13,6 +13,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
@@ -54,6 +55,7 @@ int process_ack_payload(int client, const VolumeServerOptions &opts,
                         VolumeServeState &state,
                         FrameRetentionBuffer &retention, bool &volume_committed,
                         std::optional<uint64_t> archive_end_seq,
+                        uint64_t next_send_seq,
                         const std::vector<std::byte> &payload) {
     if (payload.size() != 8) {
         send_error(client, "ack_frame payload must be 8 bytes");
@@ -62,7 +64,7 @@ int process_ack_payload(int client, const VolumeServerOptions &opts,
 
     uint64_t const g = le64_from_bytes(payload);
     uint64_t const expected = state.next_unacked_global_frame();
-    if (g != expected) {
+    if (g != expected || g >= next_send_seq) {
         send_error(
             client,
             format("ack {} out of order; expected {}", g, expected).c_str());
@@ -114,7 +116,9 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
     bool volume_committed = false;
     uint64_t frames_served = 0;
     uint64_t next_send_seq = state.next_unacked_global_frame();
+    uint64_t peer_credits = 0;
     std::optional<uint64_t> archive_end_seq;
+    bool pending_replay_tape_eof = false;
     auto disconnected = [&](std::string reason = {}) {
         return VolumeServeResult{false, volume_committed, frames_served,
                                  std::move(reason)};
@@ -128,172 +132,197 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
         return next_send_seq - acked_count;
     };
 
-    auto drain_acks_until = [&](uint64_t limit) {
-        while (outstanding_frames() >= limit) {
-            auto ack = neotape::tcp::read_message(client);
-            if (!ack.has_value()) {
-                return -1;
-            }
-            if (ack->type != MessageType::ack_frame) {
-                send_error(client, "send window full; expected ack_frame");
-                return -1;
-            }
-            int const ack_result = process_ack_payload(
-                client, opts, state, retention, volume_committed,
-                archive_end_seq, ack->payload);
-            if (ack_result != 0) {
-                return ack_result;
-            }
+    // Process one client control message: -1 = error/disconnect, 0 = continue,
+    // 1 = archive_end acknowledged.
+    auto handle_request = [&](const Message &req) -> int {
+        if (archive_end_seq.has_value() &&
+            req.type != MessageType::ack_frame &&
+            req.type != MessageType::next_frame) {
+            send_error(client, "unexpected request after archive end");
+            return -1;
         }
-        return 0;
+        switch (req.type) {
+        case MessageType::next_frame: {
+            auto const credit =
+                neotape::tcp::parse_next_frame_credit(req.payload);
+            if (!credit.has_value()) {
+                send_error(client,
+                           "next_frame payload must be 4-byte non-zero credit");
+                return -1;
+            }
+            if (archive_end_seq.has_value()) {
+                return 0;
+            }
+            if (*credit > UINT64_MAX - peer_credits) {
+                send_error(client, "next_frame credit overflow");
+                return -1;
+            }
+            peer_credits += *credit;
+            return 0;
+        }
+        case MessageType::ack_frame:
+            return process_ack_payload(client, opts, state, retention,
+                                       volume_committed, archive_end_seq,
+                                       next_send_seq, req.payload);
+        case MessageType::tape_eof:
+            send_error(client, "unexpected tape_eof request");
+            return -1;
+        case MessageType::auth_challenge:
+            send_error(client, "auth_challenge must be the first request");
+            return -1;
+        case MessageType::auth_response:
+            send_error(client, "unexpected auth_response request");
+            return -1;
+        default:
+            send_error(client, "unexpected request type");
+            return -1;
+        }
+    };
+
+    auto socket_readable = [&]() -> bool {
+        pollfd pfd{client, POLLIN, 0};
+        for (;;) {
+            int const ready = ::poll(&pfd, 1, 0);
+            if (ready < 0 && errno == EINTR)
+                continue;
+            return ready > 0 &&
+                   (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+        }
     };
 
     try {
-        std::optional<Message> pending_request =
+        std::optional<Message> first_request =
             neotape::tcp::read_message(client);
-        if (pending_request.has_value() &&
-            pending_request->type == MessageType::auth_challenge) {
-            if (!handle_auth_challenge(client, opts,
-                                       pending_request->payload)) {
+        if (!first_request.has_value()) {
+            return disconnected();
+        }
+        if (first_request->type == MessageType::auth_challenge) {
+            if (!handle_auth_challenge(client, opts, first_request->payload)) {
                 return disconnected();
             }
-            pending_request = neotape::tcp::read_message(client);
+        } else {
+            int const status = handle_request(*first_request);
+            if (status < 0)
+                return disconnected();
+            if (status > 0)
+                return completed();
         }
 
         for (;;) {
-            auto req = pending_request.has_value()
-                           ? std::move(pending_request)
-                           : neotape::tcp::read_message(client);
-            pending_request.reset();
-            if (!req.has_value()) {
-                break;
-            }
-
-            if (archive_end_seq.has_value() &&
-                req->type != MessageType::ack_frame) {
-                send_error(client, "unexpected request after archive end");
-                return disconnected();
-            }
-
-            switch (req->type) {
-            case MessageType::next_frame: {
-                int const window_result =
-                    drain_acks_until(opts.retention_frame_count);
-                if (window_result < 0) {
+            while (socket_readable()) {
+                auto req = neotape::tcp::read_message(client);
+                if (!req.has_value()) {
                     return disconnected();
                 }
-                if (window_result > 0) {
+                int const status = handle_request(*req);
+                if (status < 0)
+                    return disconnected();
+                if (status > 0)
                     return completed();
-                }
+            }
 
-                const std::vector<std::byte> *record_ptr =
-                    retention.get(next_send_seq);
-                uint64_t seq = 0;
-                std::vector<std::byte> record;
-                if (record_ptr != nullptr) {
-                    record = *record_ptr;
-                    seq = next_send_seq;
-                    FrameHeader const hdr = parse_fixed_header(
-                        reinterpret_cast<const uint8_t *>(record.data()),
-                        record.size());
-                    if (hdr.channel_type == ChannelType::ARCHIVE_END) {
-                        archive_end_seq = seq;
-                    }
+            if (archive_end_seq.has_value() || peer_credits == 0 ||
+                outstanding_frames() >= opts.retention_frame_count) {
+                auto req = neotape::tcp::read_message(client);
+                if (!req.has_value()) {
+                    return disconnected();
+                }
+                int const status = handle_request(*req);
+                if (status < 0)
+                    return disconnected();
+                if (status > 0)
+                    return completed();
+                continue;
+            }
+
+            if (pending_replay_tape_eof) {
+                pending_replay_tape_eof = false;
+                --peer_credits;
+                NEOTAPE_DEBUG("{}: replaying tape_eof\n", opts.log_label);
+                neotape::tcp::write_message(client,
+                                            Message{MessageType::tape_eof, {}});
+                continue;
+            }
+
+            const RetainedFrame *retained = retention.find(next_send_seq);
+            uint64_t seq = 0;
+            std::vector<std::byte> record;
+            if (retained != nullptr) {
+                record = retained->record;
+                seq = next_send_seq;
+                FrameHeader const hdr = parse_fixed_header(
+                    reinterpret_cast<const uint8_t *>(record.data()),
+                    record.size());
+                if (hdr.channel_type == ChannelType::ARCHIVE_END) {
+                    archive_end_seq = seq;
+                    peer_credits = 0;
                 } else {
-                    auto next = frame_queue.pop();
-                    if (!next.has_value()) {
-                        string reason = get_error_text();
-                        if (reason.empty()) {
-                            reason = "frame queue closed";
-                        }
-                        send_error(client, reason.c_str());
-                        return disconnected();
+                    --peer_credits;
+                    if (retained->trailing_tape_eof) {
+                        pending_replay_tape_eof = true;
                     }
-                    if (next->tape_eof) {
-                        NEOTAPE_DEBUG("{}: sending tape_eof\n", opts.log_label);
-                        neotape::tcp::write_message(
-                            client, Message{MessageType::tape_eof, {}});
-                        break;
-                    }
-                    if (next->done) {
-                        int const ack_result = drain_acks_until(1);
-                        if (ack_result < 0) {
-                            return disconnected();
-                        }
-                        if (ack_result > 0) {
-                            return completed();
-                        }
-
-                        uint64_t const ae_seq = next->global_seq_num;
-                        auto ae_record = build_archive_end_record(
-                            opts.volume_block_size, state.next_volume_seq_num,
-                            archive_uuid, opts.archive_name, opts.created_utc,
-                            opts.payload_kind, ae_seq, next->end_summary,
-                            opts.frame_signer ? &*opts.frame_signer : nullptr);
-                        retention.add(ae_seq, ae_record);
-                        archive_end_seq = ae_seq;
-                        neotape::tcp::write_message(
-                            client, Message{MessageType::frame_record,
-                                            std::move(ae_record)});
-                        ++frames_served;
-                        ++next_send_seq;
-                        break;
-                    }
-
-                    seq = next->global_seq_num;
-                    if (seq != next_send_seq) {
-                        send_error(client,
-                                   "requested frame is no longer retained");
-                        return disconnected();
-                    }
-                    record = std::move(next->record);
-                    retention.add(seq, record);
                 }
-
-                if (record.size() != opts.volume_block_size) {
-                    send_error(client, "frame size mismatch");
+            } else {
+                auto next = frame_queue.pop();
+                if (!next.has_value()) {
+                    string reason = get_error_text();
+                    if (reason.empty()) {
+                        reason = "frame queue closed";
+                    }
+                    send_error(client, reason.c_str());
                     return disconnected();
                 }
-                patch_volume_seq_num(record, state.next_volume_seq_num,
-                                     opts.frame_signer ? &*opts.frame_signer
-                                                       : nullptr);
-                NEOTAPE_DEBUG("{}: sending frame global_seq={}\n",
-                              opts.log_label, seq);
-                neotape::tcp::write_message(
-                    client,
-                    Message{MessageType::frame_record, std::move(record)});
-                ++frames_served;
-                ++next_send_seq;
-                break;
-            }
+                if (next->tape_eof) {
+                    if (next_send_seq > state.first_global_seq) {
+                        retention.mark_trailing_tape_eof(next_send_seq - 1);
+                    }
+                    --peer_credits;
+                    NEOTAPE_DEBUG("{}: sending tape_eof\n", opts.log_label);
+                    neotape::tcp::write_message(
+                        client, Message{MessageType::tape_eof, {}});
+                    continue;
+                }
+                if (next->done) {
+                    uint64_t const ae_seq = next->global_seq_num;
+                    auto ae_record = build_archive_end_record(
+                        opts.volume_block_size, state.next_volume_seq_num,
+                        archive_uuid, opts.archive_name, opts.created_utc,
+                        opts.payload_kind, ae_seq, next->end_summary,
+                        opts.frame_signer ? &*opts.frame_signer : nullptr);
+                    retention.add(ae_seq, ae_record);
+                    archive_end_seq = ae_seq;
+                    peer_credits = 0;
+                    neotape::tcp::write_message(
+                        client, Message{MessageType::frame_record,
+                                        std::move(ae_record)});
+                    ++frames_served;
+                    ++next_send_seq;
+                    continue;
+                }
 
-            case MessageType::ack_frame: {
-                int const ack_result = process_ack_payload(
-                    client, opts, state, retention, volume_committed,
-                    archive_end_seq, req->payload);
-                if (ack_result < 0) {
+                seq = next->global_seq_num;
+                if (seq != next_send_seq) {
+                    send_error(client, "requested frame is no longer retained");
                     return disconnected();
                 }
-                if (ack_result > 0) {
-                    return completed();
-                }
-                break;
+                --peer_credits;
+                record = std::move(next->record);
+                retention.add(seq, record);
             }
 
-            case MessageType::tape_eof:
-                send_error(client, "unexpected tape_eof request");
-                return disconnected();
-            case MessageType::auth_challenge:
-                send_error(client, "auth_challenge must be the first request");
-                return disconnected();
-            case MessageType::auth_response:
-                send_error(client, "unexpected auth_response request");
-                return disconnected();
-
-            default:
-                send_error(client, "unexpected request type");
+            if (record.size() != opts.volume_block_size) {
+                send_error(client, "frame size mismatch");
                 return disconnected();
             }
+            patch_volume_seq_num(
+                record, state.next_volume_seq_num,
+                opts.frame_signer ? &*opts.frame_signer : nullptr);
+            NEOTAPE_DEBUG("{}: sending frame global_seq={}\n", opts.log_label,
+                          seq);
+            neotape::tcp::write_message(
+                client, Message{MessageType::frame_record, std::move(record)});
+            ++frames_served;
+            ++next_send_seq;
         }
     } catch (const neotape::tcp::ConnectionError &e) {
         NEOTAPE_DEBUG("{}: client connection failed: {}\n", opts.log_label,

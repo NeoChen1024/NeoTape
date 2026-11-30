@@ -178,7 +178,7 @@ void FrameRetentionBuffer::add(uint64_t global_seq_num,
     if (frames_.size() == max_frames_) {
         frames_.pop_front();
     }
-    frames_.push_back(RetainedFrame{global_seq_num, std::move(record)});
+    frames_.push_back(RetainedFrame{global_seq_num, std::move(record), false});
 }
 
 void FrameRetentionBuffer::ack(uint64_t global_seq_num) {
@@ -190,11 +190,26 @@ void FrameRetentionBuffer::ack(uint64_t global_seq_num) {
     }
 }
 
+void FrameRetentionBuffer::mark_trailing_tape_eof(uint64_t global_seq_num) {
+    for (auto &f : frames_) {
+        if (f.global_seq_num == global_seq_num) {
+            f.trailing_tape_eof = true;
+            return;
+        }
+    }
+}
+
 const std::vector<std::byte> *
 FrameRetentionBuffer::get(uint64_t global_seq_num) const {
+    const RetainedFrame *f = find(global_seq_num);
+    return f != nullptr ? &f->record : nullptr;
+}
+
+const RetainedFrame *
+FrameRetentionBuffer::find(uint64_t global_seq_num) const {
     for (const auto &f : frames_) {
         if (f.global_seq_num == global_seq_num) {
-            return &f.record;
+            return &f;
         }
     }
     return nullptr;

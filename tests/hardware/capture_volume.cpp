@@ -83,7 +83,8 @@ int main(int argc, char **argv) {
             if (!frames)
                 throw std::runtime_error("capture record write failed");
             auto request = neotape::tcp::read_message(socket.fd);
-            if (!request || request->type != MessageType::next_frame)
+            if (!request || request->type != MessageType::next_frame ||
+                !neotape::tcp::parse_next_frame_credit(request->payload))
                 throw std::runtime_error(
                     "extractor did not request next record");
             neotape::tcp::write_message(
@@ -113,7 +114,8 @@ int main(int argc, char **argv) {
         }
         if (!ended) {
             auto request = neotape::tcp::read_message(socket.fd);
-            if (!request || request->type != MessageType::next_frame)
+            if (!request || request->type != MessageType::next_frame ||
+                !neotape::tcp::parse_next_frame_credit(request->payload))
                 throw std::runtime_error(
                     "extractor did not request volume continuation");
             neotape::tcp::write_message(socket.fd, {MessageType::tape_eof, {}});

@@ -167,17 +167,20 @@ struct ExtractorState {
     return true;
 }
 
-// Serve one reader connection.  Returns true iff the archive was fully
+// Serve one reader connection. Returns true iff the archive was fully
 // extracted (archive_end received and acked).
 [[nodiscard]] bool serve_client(int client, ExtractorState &state,
                                 FILE *output) {
+    constexpr uint32_t initial_credits = 16;
     state.validator.begin_connection();
     try {
-        for (;;) {
-            NEOTAPE_DEBUG("extractor: requesting next frame\n");
-            neotape::tcp::write_message(client,
-                                        Message{MessageType::next_frame, {}});
+        uint64_t outstanding_credits = initial_credits;
+        NEOTAPE_DEBUG("extractor: granting initial credits={}\n",
+                      initial_credits);
+        neotape::tcp::write_message(
+            client, neotape::tcp::next_frame_message(initial_credits));
 
+        for (;;) {
             auto resp = neotape::tcp::read_message(client);
             if (!resp.has_value()) {
                 NEOTAPE_DEBUG("extractor: client disconnected\n");
@@ -186,6 +189,13 @@ struct ExtractorState {
 
             switch (resp->type) {
             case MessageType::frame_record: {
+                if (outstanding_credits == 0) {
+                    state.fatal_error = true;
+                    send_error(client,
+                               "frame_record exceeded granted credits");
+                    return false;
+                }
+                --outstanding_credits;
                 NEOTAPE_DEBUG("extractor: received frame_record\n");
                 const auto *data =
                     reinterpret_cast<const uint8_t *>(resp->payload.data());
@@ -219,6 +229,9 @@ struct ExtractorState {
                 neotape::tcp::write_message(
                     client,
                     Message{MessageType::ack_frame, uint64_to_le_bytes(gseq)});
+                neotape::tcp::write_message(
+                    client, neotape::tcp::next_frame_message(1));
+                ++outstanding_credits;
                 break;
             }
             case MessageType::tape_eof: {

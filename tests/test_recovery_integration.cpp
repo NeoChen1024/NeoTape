@@ -248,6 +248,8 @@ TEST_CASE("reconnected readers replay a suffix without duplicating output",
             auto request = neotape::tcp::read_message(connection.fd);
             REQUIRE(request.has_value());
             REQUIRE(request->type == MessageType::next_frame);
+            REQUIRE(
+                neotape::tcp::parse_next_frame_credit(request->payload).has_value());
             auto const *data = reinterpret_cast<const std::byte *>(
                 records.data() + index * 4096);
             neotape::tcp::write_message(
@@ -314,7 +316,7 @@ TEST_CASE("reader rejects a truncated or mismatched record ACK",
     REQUIRE(::setsockopt(client.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
                          sizeof(timeout)) == 0);
     neotape::tcp::write_message(client.fd,
-                                {neotape::tcp::MessageType::next_frame, {}});
+                                neotape::tcp::next_frame_message(1));
     auto frame = neotape::tcp::read_message(client.fd);
     REQUIRE(frame.has_value());
     REQUIRE(frame->type == neotape::tcp::MessageType::frame_record);

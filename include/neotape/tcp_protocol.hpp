@@ -13,13 +13,13 @@ namespace neotape::tcp {
 // Message roles — direction depends on the pipeline:
 //
 //   Writing pipeline (Archiver = Server, Writer = Client):
-//     next_frame   — Writer requests next frame            (Client → Server)
+//     next_frame   — Writer grants item credits (u32 LE)   (Client → Server)
 //     frame_record — Archiver sends frame bytes            (Server → Client)
 //     tape_eof     — Archiver signals slice boundary       (Server → Client)
 //     ack_frame    — Writer confirms frame was written     (Client → Server)
 //
 //   Reading pipeline (Extractor = Server, Reader = Client):
-//     next_frame   — Extractor requests next frame         (Server → Client)
+//     next_frame   — Extractor grants frame credits        (Server → Client)
 //     frame_record — Reader sends frame bytes              (Client → Server)
 //     tape_eof     — Reader signals physical EOT           (Client → Server)
 //     ack_frame    — Extractor confirms frame validated    (Server → Client)
@@ -71,6 +71,14 @@ std::optional<Message> read_message(int fd);
 
 // Throws ConnectionError on I/O errors.
 void write_message(int fd, const Message &msg);
+
+// Build a `next_frame` message granting `credit` (`>= 1`) items.
+Message next_frame_message(uint32_t credit = 1);
+
+// Parse the 4-byte little-endian `credit` payload of a `next_frame` message.
+// Returns std::nullopt when payload size != 4 or credit == 0.
+std::optional<uint32_t>
+parse_next_frame_credit(const std::vector<std::byte> &payload);
 
 std::string message_type_name(MessageType type);
 
