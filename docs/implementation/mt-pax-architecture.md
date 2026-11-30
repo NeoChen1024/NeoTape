@@ -13,15 +13,18 @@ The implementation lives in `src/neotape_pax_writer.cpp` and is exposed through
 command-line output modes onto library callbacks.
 
 The library emits slice lifecycle events and pax byte chunks. Unplanned source
-walking emits one logical slice. Planned mode consumes `neotape-plan` metadata
-incrementally through the shared `PlanReader` codec,
-honors `/chdir/<path>` directives, and opens/closes slices according to the
-plan's slice numbers. The debug slice files written by the CLI contain raw pax
-payload bytes; only the final slice includes the pax End-of-Archive marker.
+walking emits one logical slice via `archive_read_disk` and resolves hardlinks
+across the walk with `archive_entry_linkresolver`. Planned mode consumes
+`neotape-plan` metadata incrementally through the shared `PlanReader` codec,
+honors `/chdir/<path>` directives, constructs every `archive_entry` directly
+from the frozen plan attributes without querying live filesystem metadata, and
+opens/closes slices according to the plan's slice numbers. The debug slice files
+written by the CLI contain raw pax payload bytes; only the final slice includes
+the pax End-of-Archive marker.
 
-Both input modes use the same archive session and `SlicePipeline` owner for
-hardlink resolution, ordered emission, cancellation, hashing and end markers.
-See [streaming boundaries](streaming-boundaries.md) for the shared I/O boundaries.
+Both input modes share the same `SlicePipeline` owner for ordered emission,
+cancellation, hashing and end markers. See [streaming
+boundaries](streaming-boundaries.md) for the shared I/O boundaries.
 
 ## Thread types
 

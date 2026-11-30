@@ -1,86 +1,412 @@
 #include "neotape/common.hpp"
 #include "neotape/plan.hpp"
-#include <charconv>
+
+#include <algorithm>
+#include <cstdint>
 #include <format>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace neotape {
 namespace {
-namespace fs = std::filesystem;
+
 using std::format;
 using std::string;
 using std::string_view;
 using std::vector;
-int64_t parse_mtime(const string &field) {
-    int64_t value = 0;
-    auto [end, error] =
-        std::from_chars(field.data(), field.data() + field.size(), value);
-    if (error != std::errc{} || end != field.data() + field.size())
-        throw std::runtime_error("invalid mtime");
+
+uint64_t parse_canonical_uint(string_view field, string_view name,
+                              uint64_t maximum = std::numeric_limits<uint64_t>::max()) {
+    if (field.empty()) {
+        throw std::runtime_error(format("empty {}", name));
+    }
+    if (field.size() > 1 && field.front() == '0') {
+        throw std::runtime_error(format("invalid {} (leading zero)", name));
+    }
+    for (char const c : field) {
+        if (c < '0' || c > '9') {
+            throw std::runtime_error(format("invalid {}", name));
+        }
+    }
+    return parse_uint(field, name, 0, maximum);
+}
+
+uint16_t parse_mode(string_view field) {
+    if (field.empty() || field.size() > 4) {
+        throw std::runtime_error("invalid mode");
+    }
+    uint16_t value = 0;
+    for (char const c : field) {
+        if (c < '0' || c > '7') {
+            throw std::runtime_error("invalid mode");
+        }
+        value = static_cast<uint16_t>((value << 3) | static_cast<uint16_t>(c - '0'));
+    }
     return value;
 }
 
+std::optional<PlanTimestamp> parse_timestamp(string_view field, string_view name) {
+    if (field.empty()) {
+        return std::nullopt;
+    }
+    size_t const dot = field.find('.');
+    string_view const sec_part = dot == string_view::npos ? field : field.substr(0, dot);
+    uint32_t nsec = 0;
+    if (dot != string_view::npos) {
+        string_view const nsec_part = field.substr(dot + 1);
+        if (nsec_part.size() != 9 || nsec_part.find('.') != string_view::npos) {
+            throw std::runtime_error(format("invalid {} nanoseconds", name));
+        }
+        for (char const c : nsec_part) {
+            if (c < '0' || c > '9') {
+                throw std::runtime_error(format("invalid {} nanoseconds", name));
+            }
+            nsec = nsec * 10U + static_cast<uint32_t>(c - '0');
+        }
+    }
+    if (sec_part.empty() || sec_part == "-0" || sec_part == "-") {
+        throw std::runtime_error(format("invalid {}", name));
+    }
+    size_t const digit_start = sec_part.front() == '-' ? 1 : 0;
+    string_view const digits = sec_part.substr(digit_start);
+    if (digits.empty() || (digits.size() > 1 && digits.front() == '0')) {
+        throw std::runtime_error(format("invalid {}", name));
+    }
+    for (char const c : digits) {
+        if (c < '0' || c > '9') {
+            throw std::runtime_error(format("invalid {}", name));
+        }
+    }
+    return PlanTimestamp{parse_int64(sec_part, name), nsec};
+}
+
+std::optional<uint32_t> parse_optional_id(string_view field, string_view name) {
+    if (field.empty()) {
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>(
+        parse_canonical_uint(field, name, std::numeric_limits<uint32_t>::max()));
+}
+
+std::optional<PlanDeviceNumber> parse_rdev(string_view field, char kind) {
+    bool const needs_rdev = (kind == 'c' || kind == 'b');
+    if (!needs_rdev) {
+        if (!field.empty()) {
+            throw std::runtime_error("unexpected rdev for entry kind");
+        }
+        return std::nullopt;
+    }
+    size_t const colon = field.find(':');
+    if (colon == string_view::npos || field.find(':', colon + 1) != string_view::npos) {
+        throw std::runtime_error("invalid rdev");
+    }
+    constexpr uint64_t max_id = std::numeric_limits<uint32_t>::max();
+    return PlanDeviceNumber{
+        .major = static_cast<uint32_t>(
+            parse_canonical_uint(field.substr(0, colon), "device major", max_id)),
+        .minor = static_cast<uint32_t>(
+            parse_canonical_uint(field.substr(colon + 1), "device minor", max_id)),
+    };
+}
+
+void validate_blake3_field(string_view field, char kind) {
+    if (field.empty()) {
+        return;
+    }
+    if (kind != 'f') {
+        throw std::runtime_error("unexpected blake3 digest for non-regular file");
+    }
+    if (field.size() != 64) {
+        throw std::runtime_error("invalid blake3 digest length");
+    }
+    for (char const c : field) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            throw std::runtime_error("invalid blake3 digest character");
+        }
+    }
+}
+
+void validate_ext_field(string_view ext, char kind) {
+    constexpr string_view canonical_order = "lfadnx";
+    size_t prev_pos = 0;
+    bool has_l = false, has_a = false, has_d = false, has_n = false;
+    for (size_t i = 0; i < ext.size(); ++i) {
+        char const flag = ext[i];
+        size_t const pos = canonical_order.find(flag);
+        if (pos == string_view::npos) {
+            throw std::runtime_error("unknown ext flag");
+        }
+        if (i > 0 && pos <= prev_pos) {
+            throw std::runtime_error("out-of-order or duplicate ext flag");
+        }
+        prev_pos = pos;
+        has_l = has_l || flag == 'l';
+        has_a = has_a || flag == 'a';
+        has_d = has_d || flag == 'd';
+        has_n = has_n || flag == 'n';
+    }
+    if (has_l != (kind == 'h' || kind == 'l')) {
+        throw std::runtime_error("ext 'l' flag mismatches entry kind");
+    }
+    if (has_d && kind != 'd') {
+        throw std::runtime_error("ext 'd' flag only permitted for directories");
+    }
+    if (has_n && (has_a || has_d)) {
+        throw std::runtime_error("ext 'n' flag is mutually exclusive with 'a' and 'd'");
+    }
+}
+
+struct ParsedMainRecord {
+    PlanRecord record;
+    string ext;
+};
+
 // Errors name the offending field; the caller prefixes the record location.
-PlanRecord parse_plan_record(string_view text) {
+ParsedMainRecord parse_main_record(string_view text) {
     if (text.starts_with("/chdir/")) {
-        return PlanRecord{
-            .chdir_dir = string(text.substr(7)),
-            .entry = std::nullopt,
+        return ParsedMainRecord{
+            .record = PlanRecord{.chdir_dir = string(text.substr(7)),
+                                 .entry = std::nullopt},
+            .ext = {},
         };
     }
     if (text.empty() || text.front() != '/') {
         throw std::runtime_error("invalid plan record");
     }
 
-    // 9 slash-delimited fields: slice/file_num/kind/size/mtime/uid/
-    // uname/gid/gname — then the remainder is the path.
-    vector<string> fields;
+    // 14 slash-delimited fields:
+    // slice/file_num/kind/ext/mode/size/mtime/atime/uid/uname/gid/gname/rdev/blake3
+    // — then the remainder is filepath.
+    vector<string_view> fields;
+    fields.reserve(14);
     size_t start = 1;
-    for (size_t i = 1; i <= text.size() && fields.size() < 9; ++i) {
+    for (size_t i = 1; i <= text.size() && fields.size() < 14; ++i) {
         if (i == text.size() || text[i] == '/') {
             fields.emplace_back(text.substr(start, i - start));
             start = i + 1;
         }
     }
-    if (fields.size() != 9 || start > text.size()) {
+    if (fields.size() != 14 || start > text.size()) {
         throw std::runtime_error("invalid entry record");
     }
 
-    string entry_path(text.substr(start));
-    if (entry_path.empty() || fields[2].size() != 1) {
-        throw std::runtime_error("invalid entry record");
+    string_view const entry_path = text.substr(start);
+    if (entry_path.empty() || entry_path.front() == '/' || fields[2].size() != 1) {
+        throw std::runtime_error("invalid entry kind or path");
     }
 
     char const kind = fields[2][0];
-    if (string_view("fhdlcbps").find(kind) == string_view::npos ||
-        entry_path.front() == '/')
+    if (string_view("fhdlcbps").find(kind) == string_view::npos) {
         throw std::runtime_error("invalid entry kind or path");
-    uint64_t const size = parse_uint(fields[3], "size");
-    if (kind == 'h' && size != 0)
-        throw std::runtime_error("hardlink entry size must be zero");
-    constexpr uint64_t max_id = std::numeric_limits<uint32_t>::max();
+    }
+    string_view const ext = fields[3];
+    validate_ext_field(ext, kind);
 
-    return PlanRecord{
-        .chdir_dir = std::nullopt,
-        .entry =
-            PlannedEntry{
-                .slice = parse_uint(fields[0], "slice"),
-                .file_num = parse_uint(fields[1], "file number"),
-                .kind = kind,
-                .size = size,
-                .mtime = parse_mtime(fields[4]),
-                .uid = static_cast<uint32_t>(
-                    parse_uint(fields[5], "owner ID", 0, max_id)),
-                .uname = fields[6],
-                .gid = static_cast<uint32_t>(
-                    parse_uint(fields[7], "group ID", 0, max_id)),
-                .gname = fields[8],
-                .path = std::move(entry_path),
+    uint16_t const mode = parse_mode(fields[4]);
+    uint64_t const size = parse_canonical_uint(fields[5], "size");
+    if (kind != 'f' && size != 0) {
+        throw std::runtime_error("non-regular entry size must be zero");
+    }
+
+    validate_blake3_field(fields[13], kind);
+
+    PlannedEntry entry;
+    entry.slice = parse_canonical_uint(fields[0], "slice");
+    entry.file_num = parse_canonical_uint(fields[1], "file number");
+    entry.kind = kind;
+    entry.mode = mode;
+    entry.size = size;
+    entry.mtime = parse_timestamp(fields[6], "mtime");
+    entry.atime = parse_timestamp(fields[7], "atime");
+    entry.uid = parse_optional_id(fields[8], "owner ID");
+    entry.uname = string(fields[9]);
+    entry.gid = parse_optional_id(fields[10], "group ID");
+    entry.gname = string(fields[11]);
+    entry.rdev = parse_rdev(fields[12], kind);
+    entry.blake3_hex = string(fields[13]);
+    entry.path = string(entry_path);
+
+    return ParsedMainRecord{
+        .record =
+            PlanRecord{
+                .chdir_dir = std::nullopt,
+                .entry = std::move(entry),
             },
+        .ext = string(ext),
     };
+}
+
+bool unsigned_bytes_less(string_view a, string_view b) {
+    return std::lexicographical_compare(
+        reinterpret_cast<const unsigned char *>(a.data()),
+        reinterpret_cast<const unsigned char *>(a.data() + a.size()),
+        reinterpret_cast<const unsigned char *>(b.data()),
+        reinterpret_cast<const unsigned char *>(b.data() + b.size()));
+}
+
+string decode_hex_string(string_view hex, string_view name) {
+    vector<uint8_t> const bytes = hex_decode_lower(hex, name);
+    return string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+}
+
+vector<PlanXattr> parse_xattr_subrecord(string_view payload) {
+    if (payload.empty()) {
+        throw std::runtime_error("empty xattr sub-entry record");
+    }
+    vector<PlanXattr> out;
+    size_t pos = 0;
+    while (pos <= payload.size()) {
+        size_t const slash = payload.find('/', pos);
+        string_view const item = slash == string_view::npos
+                                     ? payload.substr(pos)
+                                     : payload.substr(pos, slash - pos);
+        size_t const colon = item.find(':');
+        if (colon == string_view::npos || colon == 0 ||
+            item.find(':', colon + 1) != string_view::npos) {
+            throw std::runtime_error("malformed xattr pair");
+        }
+        string name = decode_hex_string(item.substr(0, colon), "xattr name");
+        if (name.find('\0') != string::npos) {
+            throw std::runtime_error("xattr name contains NUL");
+        }
+        if (!out.empty() && !unsigned_bytes_less(out.back().name, name)) {
+            throw std::runtime_error("unsorted or duplicate xattr name");
+        }
+        string value = decode_hex_string(item.substr(colon + 1), "xattr value");
+        out.push_back(PlanXattr{std::move(name), std::move(value)});
+        if (slash == string_view::npos) {
+            break;
+        }
+        pos = slash + 1;
+        if (pos == payload.size()) {
+            throw std::runtime_error("trailing '/' in xattr sub-entry record");
+        }
+    }
+    return out;
+}
+
+void apply_sub_record(PlannedEntry &entry, char sub_kind, string_view text) {
+    switch (sub_kind) {
+    case 'l': {
+        constexpr string_view prefix = "/link/";
+        if (!text.starts_with(prefix) || text.size() == prefix.size()) {
+            throw std::runtime_error("expected /link/ sub-entry record");
+        }
+        entry.link_target.assign(text.substr(prefix.size()));
+        return;
+    }
+    case 'f': {
+        constexpr string_view prefix = "/fflags/";
+        if (!text.starts_with(prefix) || text.size() == prefix.size()) {
+            throw std::runtime_error("expected /fflags/ sub-entry record");
+        }
+        string_view const val = text.substr(prefix.size());
+        if (val.find('/') != string_view::npos || val.find('\n') != string_view::npos) {
+            throw std::runtime_error("invalid character in /fflags/ sub-entry record");
+        }
+        entry.fflags_text.assign(val);
+        return;
+    }
+    case 'a': {
+        constexpr string_view prefix = "/acl:access/";
+        if (!text.starts_with(prefix) || text.size() == prefix.size()) {
+            throw std::runtime_error("expected /acl:access/ sub-entry record");
+        }
+        string_view const val = text.substr(prefix.size());
+        if (val.find('\n') != string_view::npos) {
+            throw std::runtime_error("newline in /acl:access/ sub-entry record");
+        }
+        entry.acl_access_text.assign(val);
+        return;
+    }
+    case 'd': {
+        constexpr string_view prefix = "/acl:default/";
+        if (!text.starts_with(prefix) || text.size() == prefix.size()) {
+            throw std::runtime_error("expected /acl:default/ sub-entry record");
+        }
+        string_view const val = text.substr(prefix.size());
+        if (val.find('\n') != string_view::npos) {
+            throw std::runtime_error("newline in /acl:default/ sub-entry record");
+        }
+        entry.acl_default_text.assign(val);
+        return;
+    }
+    case 'n': {
+        constexpr string_view prefix = "/acl:nfs4/";
+        if (!text.starts_with(prefix) || text.size() == prefix.size()) {
+            throw std::runtime_error("expected /acl:nfs4/ sub-entry record");
+        }
+        string_view const val = text.substr(prefix.size());
+        if (val.find('\n') != string_view::npos) {
+            throw std::runtime_error("newline in /acl:nfs4/ sub-entry record");
+        }
+        entry.acl_nfs4_text.assign(val);
+        return;
+    }
+    case 'x': {
+        constexpr string_view prefix = "/xattr/";
+        if (!text.starts_with(prefix)) {
+            throw std::runtime_error("expected /xattr/ sub-entry record");
+        }
+        entry.xattrs = parse_xattr_subrecord(text.substr(prefix.size()));
+        return;
+    }
+    default:
+        throw std::runtime_error("unknown sub-entry type");
+    }
+}
+
+string format_plan_timestamp(const std::optional<PlanTimestamp> &ts) {
+    if (!ts) {
+        return {};
+    }
+    if (ts->nsec >= 1'000'000'000U) {
+        throw std::invalid_argument("plan timestamp nsec out of range");
+    }
+    if (ts->nsec == 0) {
+        return std::to_string(ts->sec);
+    }
+    return format("{}.{:09}", ts->sec, ts->nsec);
+}
+
+string build_ext_string(const PlannedEntry &e) {
+    string ext;
+    if (!e.link_target.empty()) {
+        ext.push_back('l');
+    }
+    if (!e.fflags_text.empty()) {
+        ext.push_back('f');
+    }
+    if (!e.acl_access_text.empty()) {
+        ext.push_back('a');
+    }
+    if (!e.acl_default_text.empty()) {
+        ext.push_back('d');
+    }
+    if (!e.acl_nfs4_text.empty()) {
+        ext.push_back('n');
+    }
+    if (!e.xattrs.empty()) {
+        ext.push_back('x');
+    }
+    validate_ext_field(ext, e.kind);
+    return ext;
+}
+
+void write_terminated_record(FILE *output, string_view record) {
+    if (std::fwrite(record.data(), 1, record.size(), output) != record.size() ||
+        std::fwrite("\0\n", 1, 2, output) != 2) {
+        throw std::runtime_error("write plan record failed");
+    }
+}
+
+string encode_hex_bytes(string_view raw) {
+    return hex_encode(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(raw.data()), raw.size()));
 }
 
 } // namespace
@@ -117,50 +443,161 @@ std::optional<PlanRecord> PlanReader::next() {
     try {
         if (framing != NulLfRecord::record)
             throw std::runtime_error("unterminated plan record");
-        auto parsed = parse_plan_record(record);
-        if (parsed.chdir_dir) {
-            if (record_num_ != 1 || parsed.chdir_dir->empty())
+        ParsedMainRecord parsed = parse_main_record(record);
+        if (parsed.record.chdir_dir) {
+            if (record_num_ != 1 || parsed.record.chdir_dir->empty())
                 throw std::runtime_error(
                     "chdir must be the first non-empty plan directive");
-        } else {
-            auto const &entry = *parsed.entry;
-            bool valid = !previous_ ? entry.slice == 0 && entry.file_num == 0
-                         : entry.slice == previous_->slice
-                             ? previous_->file_num != UINT64_MAX &&
-                                   entry.file_num == previous_->file_num + 1
-                             : previous_->slice != UINT64_MAX &&
-                                   entry.slice == previous_->slice + 1 &&
-                                   entry.file_num == 0;
-            if (!valid)
-                throw std::runtime_error(
-                    "non-contiguous plan slice or file number");
-            previous_ = entry;
+            return parsed.record;
         }
-        return parsed;
+
+        PlannedEntry &entry = *parsed.record.entry;
+        bool const valid =
+            !previous_ ? (entry.slice == 0 && entry.file_num == 0)
+            : entry.slice == previous_->slice
+                ? (previous_->file_num != UINT64_MAX &&
+                   entry.file_num == previous_->file_num + 1)
+                : (previous_->slice != UINT64_MAX &&
+                   entry.slice == previous_->slice + 1 && entry.file_num == 0);
+        if (!valid)
+            throw std::runtime_error("non-contiguous plan slice or file number");
+
+        if (!previous_ || entry.slice != previous_->slice) {
+            slice_linkable_paths_.clear();
+        }
+
+        for (char const sub_kind : parsed.ext) {
+            std::string sub_record;
+            NulLfRecord const sub_framing =
+                read_nul_lf_record(input_, sub_record);
+            if (input_.bad())
+                throw std::runtime_error("read plan: " + path_.string());
+            if (sub_framing == NulLfRecord::end)
+                throw std::runtime_error("missing expected sub-entry record");
+            ++record_num_;
+            if (sub_framing != NulLfRecord::record)
+                throw std::runtime_error("unterminated sub-entry plan record");
+            apply_sub_record(entry, sub_kind, sub_record);
+        }
+
+        if (entry.kind == 'h') {
+            if (!slice_linkable_paths_.contains(entry.link_target)) {
+                throw std::runtime_error(
+                    "hardlink target has not appeared in current slice");
+            }
+        } else if (entry.kind != 'd') {
+            slice_linkable_paths_.insert(entry.path);
+        }
+
+        previous_ = entry;
+        return parsed.record;
     } catch (const std::exception &error) {
-        throw std::runtime_error(std::format("{}:{}: {}", path_.string(),
-                                             record_num_, error.what()));
+        throw std::runtime_error(
+            std::format("{}:{}: {}", path_.string(), record_num_, error.what()));
     }
 }
 
 void write_plan_record(FILE *output, const PlanRecord &record) {
-    std::string text;
-    if (record.chdir_dir)
-        text = "/chdir/" + *record.chdir_dir;
-    else if (record.entry) {
-        const auto &e = *record.entry;
-        auto name = [](const string &value) -> string {
-            return value.find_first_of(string("/\0", 2)) == string::npos
-                       ? value
-                       : string{};
-        };
-        text = std::format("/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", e.slice,
-                           e.file_num, e.kind, e.size, e.mtime, e.uid,
-                           name(e.uname), e.gid, name(e.gname), e.path);
-    } else
+    if (record.chdir_dir) {
+        if (record.chdir_dir->empty()) {
+            throw std::invalid_argument("empty chdir directive");
+        }
+        write_terminated_record(output, "/chdir/" + *record.chdir_dir);
+        return;
+    }
+    if (!record.entry) {
         throw std::invalid_argument("empty plan record");
-    text.append("\0\n", 2);
-    if (std::fwrite(text.data(), 1, text.size(), output) != text.size())
-        throw std::runtime_error("write plan record failed");
+    }
+
+    const auto &e = *record.entry;
+    if (string_view("fhdlcbps").find(e.kind) == string_view::npos ||
+        e.path.empty() || e.path.front() == '/') {
+        throw std::invalid_argument("invalid plan entry kind or path");
+    }
+    if (e.mode > 07777) {
+        throw std::invalid_argument("invalid plan entry mode");
+    }
+    if (e.kind != 'f' && e.size != 0) {
+        throw std::invalid_argument("non-regular plan entry must have size 0");
+    }
+    if (e.kind == 'c' || e.kind == 'b') {
+        if (!e.rdev) {
+            throw std::invalid_argument("device plan entry requires rdev");
+        }
+    } else if (e.rdev) {
+        throw std::invalid_argument("unexpected rdev on non-device plan entry");
+    }
+    validate_blake3_field(e.blake3_hex, e.kind);
+    string const ext = build_ext_string(e);
+
+    auto sanitize_name = [](const string &value) -> string {
+        return value.find_first_of(string("/\0", 2)) == string::npos
+                   ? value
+                   : string{};
+    };
+    string const uid_str = e.uid ? std::to_string(*e.uid) : string{};
+    string const gid_str = e.gid ? std::to_string(*e.gid) : string{};
+    string const rdev_str =
+        e.rdev ? format("{}:{}", e.rdev->major, e.rdev->minor) : string{};
+
+    string const main_line = format(
+        "/{}/{}/{}/{}/{:04o}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", e.slice,
+        e.file_num, e.kind, ext, e.mode, e.size, format_plan_timestamp(e.mtime),
+        format_plan_timestamp(e.atime), uid_str, sanitize_name(e.uname),
+        gid_str, sanitize_name(e.gname), rdev_str, e.blake3_hex, e.path);
+    write_terminated_record(output, main_line);
+
+    if (!e.link_target.empty()) {
+        write_terminated_record(output, "/link/" + e.link_target);
+    }
+    if (!e.fflags_text.empty()) {
+        if (e.fflags_text.find('/') != string::npos ||
+            e.fflags_text.find('\n') != string::npos) {
+            throw std::invalid_argument("invalid character in fflags_text");
+        }
+        write_terminated_record(output, "/fflags/" + e.fflags_text);
+    }
+    if (!e.acl_access_text.empty()) {
+        if (e.acl_access_text.find('\n') != string::npos) {
+            throw std::invalid_argument("newline in acl_access_text");
+        }
+        write_terminated_record(output, "/acl:access/" + e.acl_access_text);
+    }
+    if (!e.acl_default_text.empty()) {
+        if (e.acl_default_text.find('\n') != string::npos) {
+            throw std::invalid_argument("newline in acl_default_text");
+        }
+        write_terminated_record(output, "/acl:default/" + e.acl_default_text);
+    }
+    if (!e.acl_nfs4_text.empty()) {
+        if (e.acl_nfs4_text.find('\n') != string::npos) {
+            throw std::invalid_argument("newline in acl_nfs4_text");
+        }
+        write_terminated_record(output, "/acl:nfs4/" + e.acl_nfs4_text);
+    }
+    if (!e.xattrs.empty()) {
+        vector<PlanXattr> sorted = e.xattrs;
+        std::ranges::sort(sorted, [](const PlanXattr &a, const PlanXattr &b) {
+            return unsigned_bytes_less(a.name, b.name);
+        });
+        string line = "/xattr/";
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            if (sorted[i].name.empty() ||
+                sorted[i].name.find('\0') != string::npos) {
+                throw std::invalid_argument("invalid xattr name");
+            }
+            if (i > 0) {
+                if (sorted[i].name == sorted[i - 1].name) {
+                    throw std::invalid_argument("duplicate xattr name");
+                }
+                line.push_back('/');
+            }
+            line += encode_hex_bytes(sorted[i].name);
+            line.push_back(':');
+            line += encode_hex_bytes(sorted[i].value);
+        }
+        write_terminated_record(output, line);
+    }
 }
+
 } // namespace neotape

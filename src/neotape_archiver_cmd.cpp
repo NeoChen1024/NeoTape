@@ -56,7 +56,7 @@ void usage(const char *prog) {
         "       [-T|--created-utc <EPOCH|YYYY-MM-DDTHH:MM:SSZ|none>]\n"
         "       [-C <dir>] [-P <percent>] [-j|--io-thread <N>]\n"
         "       [-B|--output-buffer-size <SIZE>] [-p|--plan <file>]\n"
-        "       [-w|--plan-write-mode no|slice0]\n"
+        "       [-w|--plan-write-mode no|slice0] [-E|--strict]\n"
         "       [-f|--resume-file <file>]\n"
         "       [-r|--retention-frame-count <N>]\n"
         "       [-k|--sign-secret-key <file.sec>]\n"
@@ -78,6 +78,7 @@ Options parse_args(int argc, char **argv) {
         {"output-buffer-size", required_argument, nullptr, 'B'},
         {"plan", required_argument, nullptr, 'p'},
         {"retention-frame-count", required_argument, nullptr, 'r'},
+        {"strict", no_argument, nullptr, 'E'},
         {"verbose", no_argument, nullptr, 'v'},
         {"plan-write-mode", required_argument, nullptr, 'w'},
         {"resume-file", required_argument, nullptr, 'f'},
@@ -90,7 +91,7 @@ Options parse_args(int argc, char **argv) {
 
     Options opts;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "l:b:n:T:C:P:j:B:p:w:f:r:dk:K:vxh",
+    while ((c = getopt_long(argc, argv, "l:b:n:T:C:P:j:B:p:w:f:r:dk:K:Evxh",
                             long_opts, nullptr)) != -1) {
         try {
             switch (c) {
@@ -120,6 +121,9 @@ Options parse_args(int argc, char **argv) {
                 break;
             case 'x':
                 opts.pax.one_file_system = true;
+                break;
+            case 'E':
+                opts.pax.strict = true;
                 break;
             case 'B':
                 opts.pax.output_buf_size = static_cast<size_t>(
@@ -193,6 +197,9 @@ Options parse_args(int argc, char **argv) {
     }
     if (!has_plan && opts.resume_file.has_value()) {
         fail("--resume-file requires --plan");
+    }
+    if (!has_plan && opts.pax.strict) {
+        fail("--strict requires --plan");
     }
     if (!has_plan && !has_sources) {
         usage(argv[0]);

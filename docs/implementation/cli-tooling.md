@@ -114,10 +114,14 @@ volume than the one in the drive when the run failed; the volume number in
 the record says which one to load. Later volumes of the interrupted run are
 no longer part of the archive.
 
-Entries of the skipped slices are still examined on disk, without reading
-their contents, so that a hardlink in a resumed slice to a file in a skipped
-slice is written as a hardlink. If such a file has since been removed, the
-link is written as a regular file with its contents.
+Entries of skipped slices are not re-examined on disk: each slice is
+self-contained, and cross-slice hardlinks are never emitted in plan mode. If an
+inode appeared in an earlier slice and again in a later slice, the planner
+emits the first occurrence in the resumed slice as a standalone entry. If a
+planned regular file fails to open, changes size, or fails an optional
+`-H, --hash` BLAKE3 check when archiving, the archiver warns and maintains
+512-byte pax alignment by default, or aborts immediately when `-E, --strict`
+is passed.
 
 `neotape-write --resume-mode` cannot be combined with `--erase`, `--append`,
 or `--recovery-bundle`. On a tape it writes at the current position. A spool
@@ -206,11 +210,21 @@ slice 0, so the plan must be a regular file that stays unchanged while the
 archiver runs. `--plan-write-mode no` leaves the catalog out; `slice0` is the
 default.
 
+`neotape-plan` freezes file permissions, timestamps, ownership, device numbers,
+symlinks, hardlink targets within each slice, file flags, POSIX.1e/NFSv4 ACLs,
+and extended attributes; pass `-H, --hash` to record full-file BLAKE3 digests
+for regular files. Pass `-E, --strict` to `neotape-archiver --plan` or
+`mt-pax --plan` to abort on any source-file open error, read error, size
+change, or digest mismatch instead of the default warning-and-align behavior.
+
 ## Catalog preview
 
 ```sh
 # The catalog stored on the media, unchanged (it is the plan file):
 build/dev/bin/neotape-catalog --source tape:/dev/nst0 > home.plan
+
+# Catalog spanning multiple volumes (passed in order):
+build/dev/bin/neotape-catalog -s spool:./vol1 -s spool:./vol2 > home.plan
 
 # One line per entry, or one line per slice:
 build/dev/bin/neotape-catalog --source spool:./in --list
@@ -218,10 +232,11 @@ build/dev/bin/neotape-catalog --plan home.plan --summary
 ```
 
 `neotape-catalog` shows what an archive holds without restoring it. With
-`--source` it reads the catalog from the start of the archive's first volume
-and stops at the catalog's last frame. With `--plan` it formats a plan file
-that has not been archived yet. The catalog must fit on that volume; one
-that continues onto a second volume is not supported.
+`--source` (repeatable in volume order) it reads the catalog from the start of
+the archive's first volume and stops at the catalog's last frame. With
+`--plan` it formats a plan file that has not been archived yet. If a catalog
+continues onto another volume and all required `--source` volumes are not
+supplied, the command reports an error.
 
 The default output is the catalog bytes, which `neotape-archiver --plan`
 accepts again. `--list` prints slice, kind, size, modification time (UTC

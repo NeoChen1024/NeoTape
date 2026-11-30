@@ -7,17 +7,48 @@
 #include <istream>
 #include <optional>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace neotape {
+struct PlanTimestamp {
+    int64_t sec = 0;
+    uint32_t nsec = 0;
+    bool operator==(const PlanTimestamp &) const = default;
+};
+
+struct PlanDeviceNumber {
+    uint32_t major = 0;
+    uint32_t minor = 0;
+    bool operator==(const PlanDeviceNumber &) const = default;
+};
+
+struct PlanXattr {
+    std::string name;
+    std::string value;
+    bool operator==(const PlanXattr &) const = default;
+};
+
 struct PlannedEntry {
     uint64_t slice = 0, file_num = 0;
     char kind = '?';
+    uint16_t mode = 0;
     uint64_t size = 0;
-    int64_t mtime = 0;
-    uint32_t uid = 0;
+    std::optional<PlanTimestamp> mtime;
+    std::optional<PlanTimestamp> atime;
+    std::optional<uint32_t> uid;
     std::string uname;
-    uint32_t gid = 0;
-    std::string gname, path;
+    std::optional<uint32_t> gid;
+    std::string gname;
+    std::optional<PlanDeviceNumber> rdev;
+    std::string blake3_hex;
+    std::string path;
+    std::string link_target;
+    std::string fflags_text;
+    std::string acl_access_text;
+    std::string acl_default_text;
+    std::string acl_nfs4_text;
+    std::vector<PlanXattr> xattrs;
 };
 struct PlanRecord {
     std::optional<std::string> chdir_dir;
@@ -49,6 +80,7 @@ class PlanReader {
     std::filesystem::path path_;
     uint64_t record_num_ = 0;
     std::optional<PlannedEntry> previous_;
+    std::unordered_set<std::string> slice_linkable_paths_;
 };
 void write_plan_record(FILE *output, const PlanRecord &record);
 } // namespace neotape

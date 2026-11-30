@@ -19,11 +19,11 @@ struct PaxChunk {
 struct PaxWriterOptions {
     std::vector<std::string> sources;
     std::optional<std::filesystem::path> plan_path;
-    // Plan mode: emit only slices from this one on. Earlier entries are
-    // still examined so that hardlinks to them resolve.
+    // Plan mode: emit only slices from this one on.
     uint64_t first_slice = 0;
     int verbose = 0;
     bool one_file_system = false;
+    bool strict = false;
     std::optional<std::string> chdir_dir;
     std::size_t output_buf_size = 64UL * 1024 * 1024;
     unsigned buffer_percent = 0;

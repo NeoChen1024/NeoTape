@@ -17,7 +17,9 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 
 namespace {
 
@@ -41,8 +43,9 @@ TEST_CASE(
         fs::path const source = temporary.path() / std::to_string(i);
         std::string const contents = "slice contents " + std::to_string(i);
         std::ofstream(source) << contents;
-        plan << '/' << i << "/0/f/" << contents.size() << "/0/0/root/0/root/"
-             << source.filename().string() << '\0' << '\n';
+        plan << '/' << i << "/0/f//0644/" << contents.size()
+             << "/0//0/root/0/root///" << source.filename().string() << '\0'
+             << '\n';
     }
     plan.close();
 
@@ -220,4 +223,156 @@ TEST_CASE("mt-pax preserves opaque pathname and symlink target bytes",
             "opaque filename payload\n");
     REQUIRE(fs::read_symlink(output / "src/opaque-link").native() ==
             opaque_name);
+}
+
+TEST_CASE("planned mt-pax output is deterministic across filesystem metadata "
+          "changes",
+          "[integration][pax][plan]") {
+    TemporaryDirectory temporary;
+    fs::path const source = temporary.path() / "src";
+    fs::path const output = temporary.path() / "out";
+    fs::create_directory(source);
+    fs::create_directory(output);
+
+    fs::path const alpha = source / "alpha.txt";
+    fs::path const empty = source / "empty.txt";
+    {
+        std::ofstream(alpha) << "deterministic content\n";
+        std::ofstream empty_out(empty);
+    }
+    ::chmod(alpha.c_str(), 0640);
+    std::string const xval = "xattr-value-1";
+    (void)::setxattr(alpha.c_str(), "user.test", xval.data(), xval.size(), 0);
+    struct timespec const initial_times[2]{{1700000000, 111000000},
+                                           {1700000100, 222000000}};
+    REQUIRE(::utimensat(AT_FDCWD, alpha.c_str(), initial_times,
+                        AT_SYMLINK_NOFOLLOW) == 0);
+
+    fs::path const plan = temporary.path() / "plan";
+    require_success(Process::run(
+        ProcessOptions{{NEOTAPE_PLAN, "-H", "-C", temporary.path().string(),
+                        "-o", plan.string(), "src"}},
+        30s));
+
+    auto run_planned = [&](const std::string &prefix_name) {
+        ProcessResult const res = Process::run(
+            ProcessOptions{{NEOTAPE_MT_PAX, "--plan", plan.string(),
+                            "--slice-output-prefix",
+                            (temporary.path() / prefix_name).string(), "-j",
+                            "4"}},
+            30s);
+        require_success(res);
+        return std::pair{
+            neotape::test::read_file(temporary.path() / (prefix_name + "000000.pax")),
+            res.standard_error};
+    };
+
+    auto const [first_pax, first_err] = run_planned("first-");
+
+    // Mutate live disk metadata (mode, mtime, atime, xattr) without changing
+    // file bytes; the second pax run from the same plan must match bit-for-bit.
+    ::chmod(alpha.c_str(), 0600);
+    (void)::setxattr(alpha.c_str(), "user.test", "changed", 7, 0);
+    struct timespec const mutated_times[2]{{1710000000, 333000000},
+                                           {1710000200, 444000000}};
+    REQUIRE(::utimensat(AT_FDCWD, alpha.c_str(), mutated_times,
+                        AT_SYMLINK_NOFOLLOW) == 0);
+
+    auto const [second_pax, second_err] = run_planned("second-");
+    REQUIRE(second_pax == first_pax);
+    REQUIRE(second_pax.find("deterministic content\n") != std::string::npos);
+
+    require_success(Process::run(
+        ProcessOptions{{NEOTAPE_BSDTAR, "-xpf",
+                        (temporary.path() / "second-000000.pax").string(), "-C",
+                        output.string()}},
+        30s));
+    struct stat restored_st{};
+    REQUIRE(::lstat((output / "src/alpha.txt").c_str(), &restored_st) == 0);
+    REQUIRE((restored_st.st_mode & 0777) == 0640);
+    REQUIRE(restored_st.st_mtime == 1700000100);
+}
+
+TEST_CASE("planned mt-pax handles source discrepancies with warning vs --strict",
+          "[integration][pax][plan]") {
+    TemporaryDirectory temporary;
+    fs::path const source = temporary.path() / "src";
+    fs::create_directory(source);
+
+    auto run_discrepancy = [&](const std::string &case_name, auto mutate_fn,
+                               const std::string &expected_after_contents,
+                               bool expect_alpha_restored) {
+        fs::path const dir = source / case_name;
+        fs::create_directory(dir);
+        fs::path const target = dir / "target.txt";
+        fs::path const after = dir / "zz_after.txt";
+        {
+            std::ofstream(target) << "1234567890";
+            std::ofstream(after) << "after intact\n";
+        }
+        fs::path const plan = temporary.path() / (case_name + ".plan");
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_PLAN, "-H", "-C", dir.string(), "-o",
+                            plan.string(), "target.txt", "zz_after.txt"}},
+            30s));
+
+        mutate_fn(target);
+
+        ProcessResult const strict_res = Process::run(
+            ProcessOptions{{NEOTAPE_MT_PAX, "--plan", plan.string(),
+                            "--slice-output-prefix",
+                            (temporary.path() / (case_name + "-strict-")).string(),
+                            "--strict", "-j", "2"}},
+            30s);
+        INFO(strict_res.standard_error);
+        REQUIRE(strict_res.exit_code == 1);
+
+        std::string const warn_prefix =
+            (temporary.path() / (case_name + "-warn-")).string();
+        ProcessResult const warn_res = Process::run(
+            ProcessOptions{{NEOTAPE_MT_PAX, "--plan", plan.string(),
+                            "--slice-output-prefix", warn_prefix, "-j", "2"}},
+            30s);
+        require_success(warn_res);
+        REQUIRE(warn_res.standard_error.find("warning:") != std::string::npos);
+
+        fs::path const out = temporary.path() / (case_name + "-out");
+        fs::create_directory(out);
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_BSDTAR, "-xpf",
+                            warn_prefix + "000000.pax", "-C", out.string()}},
+            30s));
+        REQUIRE(neotape::test::read_file(out / "zz_after.txt") ==
+                "after intact\n");
+        if (expect_alpha_restored) {
+            REQUIRE(neotape::test::read_file(out / "target.txt") ==
+                    expected_after_contents);
+        } else {
+            REQUIRE_FALSE(fs::exists(out / "target.txt"));
+        }
+    };
+
+    run_discrepancy(
+        "shrunk",
+        [](const fs::path &p) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out << "1234";
+        },
+        std::string("1234\0\0\0\0\0\0", 10), true);
+    run_discrepancy(
+        "grown",
+        [](const fs::path &p) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out << "1234567890EXTRA";
+        },
+        "1234567890", true);
+    run_discrepancy(
+        "hash-mismatch",
+        [](const fs::path &p) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out << "abcdefghij";
+        },
+        "abcdefghij", true);
+    run_discrepancy(
+        "deleted", [](const fs::path &p) { fs::remove(p); }, {}, false);
 }

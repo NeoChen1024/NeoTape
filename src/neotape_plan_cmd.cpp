@@ -2,10 +2,14 @@
 #include "neotape/common.hpp"
 #include "neotape/plan.hpp"
 
+#include <archive.h>
+#include <archive_entry.h>
+#include <blake3.h>
+
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +17,7 @@
 #include <deque>
 #include <dirent.h>
 #include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <getopt.h>
@@ -20,26 +25,24 @@
 #include <iostream>
 #include <limits>
 #include <map>
-#include <mutex>
+#include <memory>
 #include <optional>
 #include <pwd.h>
-#include <queue>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace {
 
 using neotape::fail;
-using neotape::usage_error;
 
 // ====================== Planner State ============================
 
@@ -49,10 +52,15 @@ using std::string;
 using std::string_view;
 using std::vector;
 
+using ArchiveReadHandle = std::unique_ptr<archive, decltype(&archive_read_free)>;
+using ArchiveEntryHandle =
+    std::unique_ptr<archive_entry, decltype(&archive_entry_free)>;
+
 struct Options {
     uint64_t slice_size = 64ULL * 1024 * 1024 * 1024;
     uint64_t metadata_buffer_size = 256ULL * 1024 * 1024;
     bool one_file_system = false;
+    bool hash_files = false;
     bool verbose = false;
     string output_path = "-";
     FILE *meta_out = nullptr;
@@ -65,21 +73,48 @@ struct EntryMeta {
     fs::path source_path;
     string archive_path;
     char kind = '?';
+    uint16_t mode = 0;
     uint64_t disk_bytes = 0;
     uint64_t apparent_bytes = 0;
     dev_t device = 0;
     ino_t inode = 0;
-    int64_t mtime = 0;
+    nlink_t nlink = 1;
+    std::optional<neotape::PlanTimestamp> mtime;
+    std::optional<neotape::PlanTimestamp> atime;
     uid_t uid = 0;
     string uname;
     gid_t gid = 0;
     string gname;
+    std::optional<neotape::PlanDeviceNumber> rdev;
+    string blake3_hex;
+    string link_target;
+    string fflags_text;
+    string acl_access_text;
+    string acl_default_text;
+    string acl_nfs4_text;
+    vector<neotape::PlanXattr> xattrs;
+};
+
+struct InodeKey {
+    dev_t dev;
+    ino_t ino;
+    bool operator==(const InodeKey &o) const {
+        return dev == o.dev && ino == o.ino;
+    }
+};
+
+struct InodeKeyHash {
+    size_t operator()(const InodeKey &k) const {
+        return std::hash<dev_t>{}(k.dev) ^ (std::hash<ino_t>{}(k.ino) << 1);
+    }
 };
 
 struct SlicePlan {
     vector<EntryMeta> entries;
     uint64_t apparent_bytes = 0;
     uint64_t allocated_bytes = 0;
+    bool sealed = false;
+    std::unordered_map<InodeKey, string, InodeKeyHash> inode_first_path;
 };
 
 struct ScanTotals {
@@ -97,10 +132,17 @@ string display_path(const fs::path &path) {
     return neotape::escape_bytes_for_diagnostic(path.string());
 }
 
+void append_warning(string &target, string_view message) {
+    if (!target.empty()) {
+        target += "; ";
+    }
+    target.append(message);
+}
+
 void usage(const char *prog) {
     std::cerr << format(
         "usage: {} [-C <dir>] -o <file|-> [-s|--slice-size <SIZE>]\n"
-        "       [-m|--metadata-buffer-size <SIZE>] [-x] [-v]\n"
+        "       [-m|--metadata-buffer-size <SIZE>] [-H|--hash] [-x] [-v]\n"
         "       [-j|--io-threads <N>] <path> [path ...]\n"
         "SIZE accepts K, M, G, or T binary suffixes (for example 4M or 16G).\n",
         prog);
@@ -113,6 +155,7 @@ Options parse_args(int argc, char **argv) {
         {"output", required_argument, nullptr, 'o'},
         {"directory", required_argument, nullptr, 'C'},
         {"io-threads", required_argument, nullptr, 'j'},
+        {"hash", no_argument, nullptr, 'H'},
         {"one-file-system", no_argument, nullptr, 'x'},
         {"verbose", no_argument, nullptr, 'v'},
         {"help", no_argument, nullptr, 'h'},
@@ -121,8 +164,8 @@ Options parse_args(int argc, char **argv) {
     Options opts;
     bool saw_chdir = false;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "C:o:s:m:j:xvh", long_opts, nullptr)) !=
-           -1) {
+    while ((c = getopt_long(argc, argv, "C:o:s:m:j:Hxvh", long_opts,
+                            nullptr)) != -1) {
         try {
             switch (c) {
             case 's':
@@ -144,6 +187,9 @@ Options parse_args(int argc, char **argv) {
                 break;
             case 'x':
                 opts.one_file_system = true;
+                break;
+            case 'H':
+                opts.hash_files = true;
                 break;
             case 'v':
                 opts.verbose = true;
@@ -211,10 +257,216 @@ uint64_t disk_bytes_from_stat(const struct stat &st) {
 }
 
 uint64_t apparent_bytes_from_stat(const struct stat &st) {
-    if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+    if (S_ISREG(st.st_mode)) {
         return st.st_size < 0 ? 0 : static_cast<uint64_t>(st.st_size);
     }
     return 0;
+}
+
+neotape::PlanTimestamp timestamp_from_timespec(const struct timespec &ts) {
+    uint32_t const nsec =
+        (ts.tv_nsec >= 0 && ts.tv_nsec < 1'000'000'000L)
+            ? static_cast<uint32_t>(ts.tv_nsec)
+            : 0U;
+    return neotape::PlanTimestamp{
+        .sec = static_cast<int64_t>(ts.tv_sec),
+        .nsec = nsec,
+    };
+}
+
+bool unsigned_bytes_less(string_view a, string_view b) {
+    return std::lexicographical_compare(
+        reinterpret_cast<const unsigned char *>(a.data()),
+        reinterpret_cast<const unsigned char *>(a.data() + a.size()),
+        reinterpret_cast<const unsigned char *>(b.data()),
+        reinterpret_cast<const unsigned char *>(b.data() + b.size()));
+}
+
+ArchiveReadHandle make_disk_reader() {
+    ArchiveReadHandle disk(archive_read_disk_new(), archive_read_free);
+    if (!disk) {
+        throw std::runtime_error("cannot allocate archive disk reader");
+    }
+    if (archive_read_disk_set_symlink_physical(disk.get()) != ARCHIVE_OK) {
+        throw std::runtime_error("cannot configure physical symlink mode");
+    }
+    if (archive_read_disk_set_behavior(
+            disk.get(),
+            ARCHIVE_READDISK_NO_SPARSE | ARCHIVE_READDISK_RESTORE_ATIME) !=
+        ARCHIVE_OK) {
+        throw std::runtime_error("cannot configure disk reader behavior");
+    }
+    return disk;
+}
+
+bool read_symlink_target(const fs::path &path, string &target_out,
+                         string &warning_out) {
+    size_t cap = 4096;
+    for (;;) {
+        string buf(cap, '\0');
+        ssize_t const n = ::readlink(path.c_str(), buf.data(), buf.size());
+        if (n < 0) {
+            append_warning(warning_out,
+                           format("readlink {}: {}", display_path(path),
+                                  std::strerror(errno)));
+            return false;
+        }
+        if (static_cast<size_t>(n) < buf.size()) {
+            if (n == 0) {
+                append_warning(warning_out,
+                               format("empty symlink target on {}",
+                                      display_path(path)));
+                return false;
+            }
+            buf.resize(static_cast<size_t>(n));
+            target_out = std::move(buf);
+            return true;
+        }
+        if (cap >= 1024ULL * 1024ULL) {
+            append_warning(warning_out,
+                           format("symlink target too long on {}",
+                                  display_path(path)));
+            return false;
+        }
+        cap *= 2;
+    }
+}
+
+string compute_file_blake3(const fs::path &path, string &warning_out) {
+    int const fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        append_warning(warning_out,
+                       format("open {} for hash: {}", display_path(path),
+                              std::strerror(errno)));
+        return {};
+    }
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    std::array<uint8_t, 256 * 1024> buf{};
+    for (;;) {
+        ssize_t const n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int const err = errno;
+            ::close(fd);
+            append_warning(warning_out,
+                           format("read {} for hash: {}", display_path(path),
+                                  std::strerror(err)));
+            return {};
+        }
+        if (n == 0) {
+            break;
+        }
+        blake3_hasher_update(&hasher, buf.data(), static_cast<size_t>(n));
+    }
+    ::close(fd);
+    std::array<uint8_t, BLAKE3_OUT_LEN> digest{};
+    blake3_hasher_finalize(&hasher, digest.data(), digest.size());
+    return neotape::hex_encode(digest);
+}
+
+string extract_acl_text(archive_entry *ae, int type, const fs::path &path,
+                        string &warning_out) {
+    int const flags = type | ARCHIVE_ENTRY_ACL_STYLE_EXTRA_ID |
+                      ARCHIVE_ENTRY_ACL_STYLE_SEPARATOR_COMMA |
+                      ARCHIVE_ENTRY_ACL_STYLE_COMPACT;
+    std::unique_ptr<char, decltype(&std::free)> raw(
+        archive_entry_acl_to_text(ae, nullptr, flags), std::free);
+    if (!raw) {
+        return {};
+    }
+    string text(raw.get());
+    if (text.find('\n') != string::npos) {
+        append_warning(warning_out,
+                       format("multiline ACL omitted on {}", display_path(path)));
+        return {};
+    }
+    return text;
+}
+
+void populate_extended_metadata(archive *disk, const struct stat &st,
+                                const fs::path &path, EntryMeta &meta,
+                                string &warning_out) {
+    ArchiveEntryHandle ae(archive_entry_new(), archive_entry_free);
+    if (!ae) {
+        throw std::runtime_error("cannot allocate archive_entry");
+    }
+    archive_entry_copy_pathname(ae.get(), path.c_str());
+    archive_entry_copy_sourcepath(ae.get(), path.c_str());
+    int const rc =
+        archive_read_disk_entry_from_file(disk, ae.get(), -1, &st);
+    if (rc == ARCHIVE_FATAL) {
+        const char *msg = archive_error_string(disk);
+        throw std::runtime_error(
+            format("read metadata {}: {}", display_path(path),
+                   msg != nullptr ? msg : "fatal error"));
+    }
+    if (rc < ARCHIVE_OK) {
+        const char *msg = archive_error_string(disk);
+        append_warning(warning_out,
+                       format("read metadata {}: {}", display_path(path),
+                              msg != nullptr ? msg : "warning"));
+    }
+
+    if (const char *fflags = archive_entry_fflags_text(ae.get());
+        fflags != nullptr && *fflags != '\0') {
+        string text(fflags);
+        if (text.find('/') != string::npos || text.find('\n') != string::npos) {
+            append_warning(
+                warning_out,
+                format("unsupported fflags omitted on {}", display_path(path)));
+        } else {
+            meta.fflags_text = std::move(text);
+        }
+    }
+
+    int const acl_types = archive_entry_acl_types(ae.get());
+    if ((acl_types & ARCHIVE_ENTRY_ACL_TYPE_NFS4) != 0) {
+        meta.acl_nfs4_text = extract_acl_text(
+            ae.get(), ARCHIVE_ENTRY_ACL_TYPE_NFS4, path, warning_out);
+    } else {
+        if ((acl_types & ARCHIVE_ENTRY_ACL_TYPE_ACCESS) != 0) {
+            meta.acl_access_text = extract_acl_text(
+                ae.get(), ARCHIVE_ENTRY_ACL_TYPE_ACCESS, path, warning_out);
+        }
+        if (meta.kind == 'd' &&
+            (acl_types & ARCHIVE_ENTRY_ACL_TYPE_DEFAULT) != 0) {
+            meta.acl_default_text = extract_acl_text(
+                ae.get(), ARCHIVE_ENTRY_ACL_TYPE_DEFAULT, path, warning_out);
+        }
+    }
+
+    archive_entry_xattr_reset(ae.get());
+    const char *xattr_name = nullptr;
+    const void *xattr_val = nullptr;
+    size_t xattr_size = 0;
+    while (archive_entry_xattr_next(ae.get(), &xattr_name, &xattr_val,
+                                    &xattr_size) == ARCHIVE_OK) {
+        if (xattr_name == nullptr || *xattr_name == '\0') {
+            continue;
+        }
+        string val;
+        if (xattr_val != nullptr && xattr_size > 0) {
+            val.assign(static_cast<const char *>(xattr_val), xattr_size);
+        }
+        meta.xattrs.push_back(
+            neotape::PlanXattr{string(xattr_name), std::move(val)});
+    }
+    if (meta.xattrs.size() > 1) {
+        std::ranges::sort(
+            meta.xattrs, [](const neotape::PlanXattr &a,
+                            const neotape::PlanXattr &b) {
+                return unsigned_bytes_less(a.name, b.name);
+            });
+        auto last = std::unique(meta.xattrs.begin(), meta.xattrs.end(),
+                                [](const neotape::PlanXattr &a,
+                                   const neotape::PlanXattr &b) {
+                                    return a.name == b.name;
+                                });
+        meta.xattrs.erase(last, meta.xattrs.end());
+    }
 }
 
 vector<fs::path> sorted_children(const fs::path &path) {
@@ -255,6 +507,7 @@ struct LstatWork {
     size_t index;
     fs::path path;
     bool one_file_system = false;
+    bool hash_files = false;
     std::optional<dev_t> root_device;
     const neotape::SourceSpec *spec = nullptr;
 };
@@ -271,7 +524,8 @@ struct LstatResult {
 // --one-file-system is skipped silently. Both leave ok false.
 LstatResult stat_entry(size_t index, const fs::path &path,
                        const neotape::SourceSpec &spec, bool one_file_system,
-                       std::optional<dev_t> root_device) {
+                       bool hash_files, std::optional<dev_t> root_device,
+                       archive *disk) {
     LstatResult r{};
     r.index = index;
     struct stat st{};
@@ -283,26 +537,57 @@ LstatResult stat_entry(size_t index, const fs::path &path,
     if (one_file_system && root_device.has_value() && S_ISDIR(st.st_mode) &&
         st.st_dev != *root_device)
         return r;
-    r.ok = true;
-    r.meta = EntryMeta{
+    char const kind = kind_from_mode(st.st_mode);
+    if (kind == '?') {
+        r.warning = format("unsupported file type on {}", display_path(path));
+        return r;
+    }
+
+    EntryMeta meta{
         .source_path = path,
         .archive_path =
             neotape::archive_path_for_source(spec, path.generic_string()),
-        .kind = kind_from_mode(st.st_mode),
+        .kind = kind,
+        .mode = static_cast<uint16_t>(st.st_mode & 07777),
         .disk_bytes = disk_bytes_from_stat(st),
         .apparent_bytes = apparent_bytes_from_stat(st),
         .device = st.st_dev,
         .inode = st.st_ino,
-        .mtime = static_cast<int64_t>(st.st_mtime),
+        .nlink = st.st_nlink,
+        .mtime = timestamp_from_timespec(st.st_mtim),
+        .atime = timestamp_from_timespec(st.st_atim),
         .uid = st.st_uid,
         .uname = {},
         .gid = st.st_gid,
         .gname = {},
+        .rdev = (kind == 'c' || kind == 'b')
+                    ? std::optional(neotape::PlanDeviceNumber{
+                          .major = static_cast<uint32_t>(major(st.st_rdev)),
+                          .minor = static_cast<uint32_t>(minor(st.st_rdev)),
+                      })
+                    : std::nullopt,
+        .blake3_hex = {},
+        .link_target = {},
+        .fflags_text = {},
+        .acl_access_text = {},
+        .acl_default_text = {},
+        .acl_nfs4_text = {},
+        .xattrs = {},
     };
+    if (kind == 'l' &&
+        !read_symlink_target(path, meta.link_target, r.warning)) {
+        return r;
+    }
+    populate_extended_metadata(disk, st, path, meta, r.warning);
+    if (hash_files && kind == 'f' && st.st_nlink <= 1) {
+        meta.blake3_hex = compute_file_blake3(path, r.warning);
+    }
+    r.ok = true;
+    r.meta = std::move(meta);
     return r;
 }
 
-// Parallel lstat over the children of one directory. Results come back in
+// Parallel stat over the children of one directory. Results come back in
 // submission order.
 class WorkerPool {
     neotape::ClosableQueue<LstatWork> jobs_;
@@ -310,10 +595,10 @@ class WorkerPool {
     std::vector<std::thread> workers_;
     size_t queue_capacity_;
 
-    static LstatResult run_lstat(const LstatWork &w) {
+    static LstatResult run_lstat(const LstatWork &w, archive *disk) {
         try {
             return stat_entry(w.index, w.path, *w.spec, w.one_file_system,
-                              w.root_device);
+                              w.hash_files, w.root_device, disk);
         } catch (...) {
             LstatResult r{};
             r.index = w.index;
@@ -323,12 +608,13 @@ class WorkerPool {
     }
 
     void worker_loop() {
+        ArchiveReadHandle disk = make_disk_reader();
         for (;;) {
             auto opt = jobs_.pop();
             if (!opt) {
                 return;
             }
-            if (!results_.push(run_lstat(*opt))) {
+            if (!results_.push(run_lstat(*opt, disk.get()))) {
                 return;
             }
         }
@@ -354,7 +640,7 @@ class WorkerPool {
     }
 
     std::vector<LstatResult> collect(const vector<fs::path> &paths,
-                                     bool one_file_system,
+                                     bool one_file_system, bool hash_files,
                                      std::optional<dev_t> root_device,
                                      const neotape::SourceSpec &spec) {
         size_t count = paths.size();
@@ -366,7 +652,7 @@ class WorkerPool {
         auto submit_more = [&] {
             while (submitted < count && submitted - received < window) {
                 submit(LstatWork{submitted, paths[submitted], one_file_system,
-                                 root_device, &spec});
+                                 hash_files, root_device, &spec});
                 ++submitted;
             }
         };
@@ -409,7 +695,7 @@ class WorkerPool {
     }
 };
 
-// ====================== Name & Inode Resolution ==================
+// ====================== Name Resolution ==========================
 
 class NameCache {
     std::unordered_map<uid_t, string> uid_to_name_;
@@ -464,34 +750,30 @@ class NameCache {
     }
 };
 
-struct InodeKey {
-    dev_t dev;
-    ino_t ino;
-    bool operator==(const InodeKey &o) const {
-        return dev == o.dev && ino == o.ino;
-    }
-};
-
-struct InodeKeyHash {
-    size_t operator()(const InodeKey &k) const {
-        return std::hash<dev_t>{}(k.dev) ^ (std::hash<ino_t>{}(k.ino) << 1);
-    }
-};
-
-class InodeTracker {
-    std::unordered_set<InodeKey, InodeKeyHash> seen_;
-
-  public:
-    bool is_hardlink(dev_t dev, ino_t ino) {
-        InodeKey const key{dev, ino};
-        if (!seen_.insert(key).second) {
-            return true; // Already seen — this is a hardlink.
-        }
-        return false;
-    }
-};
-
 // ====================== Streaming Slice Packing ==================
+
+uint64_t string_heap_bytes(const string &s) {
+    return s.size() <= 15 ? 0 : s.size();
+}
+
+uint64_t entry_allocated_bytes(const EntryMeta &entry) {
+    uint64_t bytes = sizeof(EntryMeta);
+    bytes += string_heap_bytes(entry.source_path.native());
+    bytes += string_heap_bytes(entry.archive_path);
+    bytes += string_heap_bytes(entry.uname);
+    bytes += string_heap_bytes(entry.gname);
+    bytes += string_heap_bytes(entry.blake3_hex);
+    bytes += string_heap_bytes(entry.link_target);
+    bytes += string_heap_bytes(entry.fflags_text);
+    bytes += string_heap_bytes(entry.acl_access_text);
+    bytes += string_heap_bytes(entry.acl_default_text);
+    bytes += string_heap_bytes(entry.acl_nfs4_text);
+    for (const auto &x : entry.xattrs) {
+        bytes += sizeof(neotape::PlanXattr) + string_heap_bytes(x.name) +
+                 string_heap_bytes(x.value);
+    }
+    return bytes;
+}
 
 void emit_slice(const SlicePlan &slice, const Options &opts, uint64_t slice_num,
                 vector<uint64_t> &slice_sizes) {
@@ -499,10 +781,32 @@ void emit_slice(const SlicePlan &slice, const Options &opts, uint64_t slice_num,
         const EntryMeta &e = slice.entries[i];
         neotape::write_plan_record(
             opts.meta_out,
-            {{},
-             neotape::PlannedEntry{slice_num, i, e.kind, e.apparent_bytes,
-                                   e.mtime, e.uid, e.uname, e.gid, e.gname,
-                                   e.archive_path}});
+            neotape::PlanRecord{
+                .chdir_dir = std::nullopt,
+                .entry =
+                    neotape::PlannedEntry{
+                        .slice = slice_num,
+                        .file_num = i,
+                        .kind = e.kind,
+                        .mode = e.mode,
+                        .size = e.apparent_bytes,
+                        .mtime = e.mtime,
+                        .atime = e.atime,
+                        .uid = static_cast<uint32_t>(e.uid),
+                        .uname = e.uname,
+                        .gid = static_cast<uint32_t>(e.gid),
+                        .gname = e.gname,
+                        .rdev = e.rdev,
+                        .blake3_hex = e.blake3_hex,
+                        .path = e.archive_path,
+                        .link_target = e.link_target,
+                        .fflags_text = e.fflags_text,
+                        .acl_access_text = e.acl_access_text,
+                        .acl_default_text = e.acl_default_text,
+                        .acl_nfs4_text = e.acl_nfs4_text,
+                        .xattrs = e.xattrs,
+                    },
+            });
     }
     std::cerr << format("neotape-plan: slice: id={} entries={} size={}\n",
                         slice_num, slice.entries.size(),
@@ -522,8 +826,6 @@ void emit_slice(const SlicePlan &slice, const Options &opts, uint64_t slice_num,
     }
 }
 
-constexpr uint64_t entry_struct_size = sizeof(EntryMeta);
-
 uint64_t slice_preadd_limit(const Options &opts) {
     const uint64_t half = opts.slice_size / 2;
     if (opts.slice_size > std::numeric_limits<uint64_t>::max() - half) {
@@ -537,43 +839,111 @@ bool should_start_next_slice(const SlicePlan &slice, const EntryMeta &entry,
     if (slice.entries.empty()) {
         return false;
     }
-
+    if (slice.sealed) {
+        return true;
+    }
     const uint64_t limit = slice_preadd_limit(opts);
     return slice.apparent_bytes > limit ||
            entry.apparent_bytes > limit - slice.apparent_bytes;
 }
 
-void add_to_slice(SlicePlan &slice, const EntryMeta &entry, const Options &opts,
-                  uint64_t &slice_num, ScanTotals &totals,
-                  vector<uint64_t> &slice_sizes) {
-    if (should_start_next_slice(slice, entry, opts)) {
-        emit_slice(slice, opts, slice_num++, slice_sizes);
-        slice = SlicePlan{};
+class SlicePacker {
+    const Options &opts_;
+    uint64_t &slice_num_;
+    ScanTotals &totals_;
+    vector<uint64_t> &slice_sizes_;
+    std::deque<SlicePlan> pending_;
+    uint64_t total_allocated_bytes_ = 0;
+
+    void evict_if_needed() {
+        while (!pending_.empty() &&
+               total_allocated_bytes_ >= opts_.metadata_buffer_size &&
+               (pending_.size() > 1 || pending_.front().sealed ||
+                pending_.front().allocated_bytes >=
+                    opts_.metadata_buffer_size)) {
+            total_allocated_bytes_ -= pending_.front().allocated_bytes;
+            emit_slice(pending_.front(), opts_, slice_num_++, slice_sizes_);
+            pending_.pop_front();
+        }
     }
 
-    slice.entries.push_back(entry);
-    slice.apparent_bytes += entry.apparent_bytes;
-
-    const auto &s = entry.source_path.native();
-    uint64_t path_heap = s.size();
-    if (path_heap <= 15) {
-        path_heap = 0;
+    void append_to_slice(SlicePlan &slice, EntryMeta entry) {
+        uint64_t const entry_bytes = entry_allocated_bytes(entry);
+        slice.apparent_bytes += entry.apparent_bytes;
+        slice.allocated_bytes += entry_bytes;
+        total_allocated_bytes_ += entry_bytes;
+        totals_.entries += 1;
+        totals_.apparent_bytes += entry.apparent_bytes;
+        slice.entries.push_back(std::move(entry));
+        if (slice.apparent_bytes >= opts_.slice_size) {
+            slice.sealed = true;
+        }
     }
-    uint64_t ap_heap = entry.archive_path.size();
-    if (ap_heap <= 15) {
-        ap_heap = 0;
-    }
-    slice.allocated_bytes += entry_struct_size + path_heap + ap_heap;
 
-    ++totals.entries;
-    totals.apparent_bytes += entry.apparent_bytes;
+  public:
+    SlicePacker(const Options &opts, uint64_t &slice_num, ScanTotals &totals,
+                vector<uint64_t> &slice_sizes)
+        : opts_(opts), slice_num_(slice_num), totals_(totals),
+          slice_sizes_(slice_sizes) {}
 
-    if (slice.allocated_bytes >= opts.metadata_buffer_size ||
-        slice.apparent_bytes >= opts.slice_size) {
-        emit_slice(slice, opts, slice_num++, slice_sizes);
-        slice = SlicePlan{};
+    void add(EntryMeta entry) {
+        if (entry.kind != 'd' && entry.nlink > 1) {
+            InodeKey const key{entry.device, entry.inode};
+            for (auto &slice : pending_) {
+                auto it = slice.inode_first_path.find(key);
+                if (it != slice.inode_first_path.end()) {
+                    entry.kind = 'h';
+                    entry.link_target = it->second;
+                    entry.apparent_bytes = 0;
+                    entry.disk_bytes = 0;
+                    entry.rdev = std::nullopt;
+                    entry.blake3_hex.clear();
+                    entry.fflags_text.clear();
+                    entry.acl_access_text.clear();
+                    entry.acl_default_text.clear();
+                    entry.acl_nfs4_text.clear();
+                    entry.xattrs.clear();
+                    append_to_slice(slice, std::move(entry));
+                    evict_if_needed();
+                    return;
+                }
+            }
+        }
+
+        if (opts_.hash_files && entry.kind == 'f' && entry.blake3_hex.empty()) {
+            string hash_warn;
+            entry.blake3_hex =
+                compute_file_blake3(entry.source_path, hash_warn);
+            if (!hash_warn.empty()) {
+                warn(hash_warn);
+            }
+        }
+
+        if (pending_.empty() ||
+            should_start_next_slice(pending_.back(), entry, opts_)) {
+            if (!pending_.empty()) {
+                pending_.back().sealed = true;
+            }
+            pending_.emplace_back();
+        }
+
+        SlicePlan &target = pending_.back();
+        if (entry.kind != 'd' && entry.kind != 'h' && entry.nlink > 1) {
+            target.inode_first_path.try_emplace(
+                InodeKey{entry.device, entry.inode}, entry.archive_path);
+        }
+        append_to_slice(target, std::move(entry));
+        evict_if_needed();
     }
-}
+
+    void flush_all() {
+        while (!pending_.empty()) {
+            total_allocated_bytes_ -= pending_.front().allocated_bytes;
+            emit_slice(pending_.front(), opts_, slice_num_++, slice_sizes_);
+            pending_.pop_front();
+        }
+    }
+};
 
 constexpr size_t directory_frontier_capacity = 4096;
 
@@ -585,38 +955,35 @@ class PlannerScanner {
     };
 
     const Options &opts_;
-    SlicePlan &current_slice_;
-    uint64_t &slice_num_;
-    ScanTotals &totals_;
-    vector<uint64_t> &slice_sizes_;
+    SlicePacker &packer_;
     WorkerPool *pool_;
+    ArchiveReadHandle serial_disk_;
     std::deque<DirectoryWork> frontier_;
     NameCache name_cache_;
-    InodeTracker inode_tracker_;
 
     void resolve_names(EntryMeta &meta) {
         meta.uname = name_cache_.resolve_user(meta.uid);
         meta.gname = name_cache_.resolve_group(meta.gid);
-        if (inode_tracker_.is_hardlink(meta.device, meta.inode)) {
-            meta.kind = 'h';
-            meta.disk_bytes = 0;
-            meta.apparent_bytes = 0;
-        }
     }
 
     vector<LstatResult> stat_children(const vector<fs::path> &children,
                                       const neotape::SourceSpec &spec,
                                       std::optional<dev_t> root_device) {
         if (pool_ != nullptr) {
-            return pool_->collect(children, opts_.one_file_system, root_device,
-                                  spec);
+            return pool_->collect(children, opts_.one_file_system,
+                                  opts_.hash_files, root_device, spec);
         }
 
         vector<LstatResult> results;
         results.reserve(children.size());
         for (size_t i = 0; i < children.size(); ++i) {
-            results.push_back(stat_entry(i, children[i], spec,
-                                         opts_.one_file_system, root_device));
+            LstatResult r =
+                stat_entry(i, children[i], spec, opts_.one_file_system,
+                           opts_.hash_files, root_device, serial_disk_.get());
+            if (!r.warning.empty()) {
+                warn(r.warning);
+            }
+            results.push_back(std::move(r));
         }
         return results;
     }
@@ -643,41 +1010,40 @@ class PlannerScanner {
         }
 
         for (auto &r : stat_children(children, *dir.spec, dir.root_device)) {
-            if (!r.warning.empty()) {
-                warn(r.warning);
-            }
             if (!r.ok) {
                 continue;
             }
 
             resolve_names(r.meta);
-            add_to_slice(current_slice_, r.meta, opts_, slice_num_, totals_,
-                         slice_sizes_);
-            if (r.meta.kind == 'd') {
-                enqueue_directory(r.meta.source_path, *dir.spec,
-                                  dir.root_device);
+            bool const is_dir = (r.meta.kind == 'd');
+            fs::path const child_dir =
+                is_dir ? r.meta.source_path : fs::path{};
+            packer_.add(std::move(r.meta));
+            if (is_dir) {
+                enqueue_directory(child_dir, *dir.spec, dir.root_device);
             }
         }
     }
 
   public:
-    PlannerScanner(const Options &opts, SlicePlan &current_slice,
-                   uint64_t &slice_num, ScanTotals &totals,
-                   vector<uint64_t> &slice_sizes, WorkerPool *pool)
-        : opts_(opts), current_slice_(current_slice), slice_num_(slice_num),
-          totals_(totals), slice_sizes_(slice_sizes), pool_(pool) {}
+    PlannerScanner(const Options &opts, SlicePacker &packer, WorkerPool *pool)
+        : opts_(opts), packer_(packer), pool_(pool),
+          serial_disk_(make_disk_reader()) {}
 
     void scan_source(const neotape::SourceSpec &spec) {
-        LstatResult root = stat_entry(0, spec.open_path, spec, false, {});
+        LstatResult root = stat_entry(0, spec.open_path, spec, false,
+                                      opts_.hash_files, {}, serial_disk_.get());
         if (!root.ok)
             fail(root.warning);
-        EntryMeta &root_meta = root.meta;
-        std::optional<dev_t> const root_device = root_meta.device;
-        resolve_names(root_meta);
-        add_to_slice(current_slice_, root_meta, opts_, slice_num_, totals_,
-                     slice_sizes_);
+        if (!root.warning.empty()) {
+            warn(root.warning);
+        }
+        std::optional<dev_t> const root_device = root.meta.device;
+        resolve_names(root.meta);
+        bool const is_dir = (root.meta.kind == 'd');
+        packer_.add(std::move(root.meta));
 
-        if (root_meta.kind != 'd') {
+        if (!is_dir) {
             return;
         }
 
@@ -709,9 +1075,9 @@ void run_plan(Options &opts) {
     }
 
     vector<uint64_t> slice_sizes;
-    SlicePlan current_slice;
     ScanTotals totals;
     uint64_t slice_num = 0;
+    SlicePacker packer(opts, slice_num, totals, slice_sizes);
 
     unsigned const nworkers = opts.io_threads > 0 ? opts.io_threads - 1 : 0;
     std::optional<WorkerPool> pool;
@@ -719,17 +1085,14 @@ void run_plan(Options &opts) {
         pool.emplace(nworkers);
     }
 
-    PlannerScanner scanner(opts, current_slice, slice_num, totals, slice_sizes,
-                           pool ? &*pool : nullptr);
+    PlannerScanner scanner(opts, packer, pool ? &*pool : nullptr);
     for (const neotape::SourceSpec &spec : sources) {
         scanner.scan_source(spec);
     }
 
     pool.reset();
+    packer.flush_all();
 
-    if (!current_slice.entries.empty()) {
-        emit_slice(current_slice, opts, slice_num++, slice_sizes);
-    }
     // Plan records were checked as written; the close reports what the
     // stdio buffer still held.
     output.close(opts.output_path);

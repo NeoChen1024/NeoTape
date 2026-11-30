@@ -112,6 +112,8 @@ neotape_executable(neotape_plan neotape-plan neotape_plan_cmd.cpp
     neotape_plan_codec
     neotape_common
     neotape_format
+    NeoTape::Blake3
+    LibArchive::LibArchive
 )
 neotape_executable(neotape_archiver neotape-archiver neotape_archiver_cmd.cpp
     neotape_tcp_server

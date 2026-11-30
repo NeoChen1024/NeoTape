@@ -36,8 +36,8 @@ void usage(const char *prog) {
         "       [-P <buffer-percent>] [-j|--io-thread <N>]\n"
         "       [-B|--output-buffer-size <SIZE>] <path> [path ...]\n"
         "       {} -p|--plan <file> -S|--slice-output-prefix <prefix>\n"
-        "       [-v|-vv] [-P <buffer-percent>] [-j|--io-thread <N>]\n"
-        "       [-B|--output-buffer-size <SIZE>]\n"
+        "       [-E|--strict] [-v|-vv] [-P <buffer-percent>]\n"
+        "       [-j|--io-thread <N>] [-B|--output-buffer-size <SIZE>]\n"
         "SIZE accepts K, M, G, or T binary suffixes (for example 4M or 16G).\n",
         prog, prog);
 }
@@ -50,6 +50,7 @@ CliOptions parse_args(int argc, char **argv) {
         {"output-buffer-size", required_argument, nullptr, 'B'},
         {"plan", required_argument, nullptr, 'p'},
         {"slice-output-prefix", required_argument, nullptr, 'S'},
+        {"strict", no_argument, nullptr, 'E'},
         {"verbose", no_argument, nullptr, 'v'},
         {"one-file-system", no_argument, nullptr, 'x'},
         {"help", no_argument, nullptr, 'h'},
@@ -57,7 +58,7 @@ CliOptions parse_args(int argc, char **argv) {
 
     CliOptions opts;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "C:f:P:j:B:p:S:vxh", long_opts,
+    while ((c = getopt_long(argc, argv, "C:f:P:j:B:p:S:Evxh", long_opts,
                             nullptr)) != -1) {
         try {
             switch (c) {
@@ -94,6 +95,9 @@ CliOptions parse_args(int argc, char **argv) {
             case 'S':
                 opts.slice_output_prefix = optarg;
                 break;
+            case 'E':
+                opts.writer.strict = true;
+                break;
             case 'h':
                 usage(argv[0]);
                 std::exit(0);
@@ -127,6 +131,9 @@ CliOptions parse_args(int argc, char **argv) {
     }
     if (opts.plan_path.has_value() && !opts.writer.sources.empty()) {
         fail("positional sources cannot be used with --plan");
+    }
+    if (opts.writer.strict && !opts.plan_path.has_value()) {
+        fail("--strict requires --plan");
     }
 
     return opts;

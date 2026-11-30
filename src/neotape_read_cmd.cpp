@@ -161,13 +161,19 @@ int main(int argc, char **argv) {
             while (socket_readable(fd)) {
                 auto msg = neotape::tcp::read_message(fd);
                 if (!msg) {
-                    if (sent_archive_end && pending_acks.empty()) {
+                    if ((sent_archive_end || stop_reading_media) &&
+                        pending_acks.empty()) {
                         finished = true;
                         break;
                     }
                     fail_on_disconnect();
                 }
                 handle_message(*msg);
+                if (stop_reading_media && !sent_archive_end &&
+                    pending_acks.empty()) {
+                    finished = true;
+                    break;
+                }
             }
             if (finished)
                 break;

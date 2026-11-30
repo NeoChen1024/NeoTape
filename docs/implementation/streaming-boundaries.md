@@ -23,8 +23,8 @@ CLI and streaming refactor; its work log is in git history.
 | `tape.hpp` | `TapeDevice::read_record`: one record, filemark or EOD per call, for a drive or a spool directory; spool writing with ENOSPC as EOT | Archive validation, salvage policy, display |
 | `media.hpp` | Media locators, spool name grammar and ordering, `RecordReader` (opens the device for reading, tape-file skip) | Scan still reads only the first header per spool file |
 | `progress.hpp` | Timer lifetime, rates, count formatting and buffer ratio | Tool-specific mbuffer renderers and final diagnostics |
-| `plan.hpp` | NUL-LF framing and plan metadata codec, one-record-at-a-time input | Traversal, slice packing, filesystem metadata collection |
-| Pax archive session | Common resource cleanup, link resolution, slice pipeline and end marker | Planned input and directory traversal retain their distinct entry sources |
+| `plan.hpp` | NUL-LF framing, Plan v2 metadata codec, per-slice hardlink target checks | Traversal, slice packing, filesystem metadata collection |
+| Pax archive session | Common resource cleanup, ordered slice pipeline, source discrepancy policy (`--strict`), end marker | Planned input builds deterministic headers from the plan; directory traversal uses `archive_read_disk` + link resolution |
 
 The writer output thread is the sole ACK owner. A successfully written final
 record follows the same path as content; EOT/error wakes both bounded-queue

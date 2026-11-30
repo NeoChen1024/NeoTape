@@ -33,7 +33,7 @@ TEST_CASE("CLI help exits successfully", "[integration][cli]") {
     for (const char *program :
          {NEOTAPE_MT_PAX, NEOTAPE_PLAN, NEOTAPE_ARCHIVER, NEOTAPE_RAW_STORE,
           NEOTAPE_WRITE, NEOTAPE_READ, NEOTAPE_EXTRACTOR, NEOTAPE_INSPECT,
-          NEOTAPE_SCAN, NEOTAPE_DUMP}) {
+          NEOTAPE_CATALOG, NEOTAPE_SCAN, NEOTAPE_DUMP}) {
         INFO(program);
         require_success(run({program, "--help"}));
     }

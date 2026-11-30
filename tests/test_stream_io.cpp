@@ -4,7 +4,9 @@
 #include "support/temp_directory.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <cstdio>
 #include <fstream>
+#include <sstream>
 
 namespace {
 namespace fs = std::filesystem;
@@ -73,7 +75,8 @@ TEST_CASE("plan reader consumes opaque records incrementally and rejects a "
           "[unit][plan]") {
     TemporaryDirectory temporary;
     auto path = temporary.path() / "plan";
-    std::string record = "/0/0/f/0/0/0/root/0/root/dir/opaque-\x82\xe7\nfile";
+    std::string record =
+        "/0/0/f//0644/0/0/0/0/root/0/root///dir/opaque-\x82\xe7\nfile";
     {
         std::ofstream output(path, std::ios::binary);
         output << record << '\0' << '\n' << "/chdir/incomplete";
@@ -83,6 +86,7 @@ TEST_CASE("plan reader consumes opaque records incrementally and rejects a "
     REQUIRE(first.has_value());
     REQUIRE(first->entry.has_value());
     REQUIRE(first->entry->path == "dir/opaque-\x82\xe7\nfile");
+    REQUIRE(first->entry->mode == 0644);
     REQUIRE_THROWS(reader.next());
 }
 
@@ -103,23 +107,168 @@ TEST_CASE(
     TemporaryDirectory temporary;
     auto path = temporary.path() / "plan";
     std::ofstream(path, std::ios::binary)
-        << "/0/0/f/0/" << mtime << "/0//0//file" << '\0' << '\n';
+        << "/0/0/f//0644/0/" << mtime << "//0//0////file" << '\0' << '\n';
     neotape::PlanReader reader(path);
-    REQUIRE(std::to_string(reader.next()->entry->mtime) == mtime);
+    auto rec = reader.next();
+    REQUIRE(rec->entry->mtime.has_value());
+    REQUIRE(std::to_string(rec->entry->mtime->sec) == mtime);
+    REQUIRE(rec->entry->mtime->nsec == 0);
 }
 
 TEST_CASE("plan reader rejects overflow negative IDs and unknown kinds",
           "[unit][plan]") {
-    auto const record =
-        GENERATE("/0/0/f/0/9223372036854775808/0//0//file",
-                 "/0/0/f/0/0/4294967296//0//file", "/0/0/f/0/0/-1//0//file",
-                 "/0/0/f/18446744073709551616/0/0//0//file",
-                 "/0/0/x/0/0/0//0//file", "/0/1/f/0/0/0//0//file");
+    auto const record = GENERATE(
+        "/0/0/f//0644/0/9223372036854775808//0//0////file",
+        "/0/0/f//0644/0/0//4294967296//0////file",
+        "/0/0/f//0644/0/0//-1//0////file",
+        "/0/0/f//0644/18446744073709551616/0//0//0////file",
+        "/0/0/x//0644/0/0//0//0////file",
+        "/0/1/f//0644/0/0//0//0////file",
+        "/0/0/f//10000/0///0//0////file",
+        "/0/0/f//0644/0/0.123//0//0////file",
+        "/0/0/l//0777/0///0//0////link",
+        "/0/0/l/l/0777/5///0//0////link",
+        "/0/0/f/d/0644/0///0//0////file",
+        "/0/0/c//0600/0///0//0////char");
     TemporaryDirectory temporary;
     auto path = temporary.path() / "plan";
     std::ofstream(path, std::ios::binary) << record << '\0' << '\n';
     neotape::PlanReader reader(path);
     REQUIRE_THROWS(reader.next());
+}
+
+TEST_CASE("plan v2 codec encodes and validates sub-entries and hardlinks",
+          "[unit][plan]") {
+    TemporaryDirectory temporary;
+    auto path = temporary.path() / "plan";
+
+    neotape::PlannedEntry dir;
+    dir.slice = 0;
+    dir.file_num = 0;
+    dir.kind = 'd';
+    dir.mode = 02755;
+    dir.size = 0;
+    dir.mtime = neotape::PlanTimestamp{1718400000, 0};
+    dir.uid = 1000;
+    dir.uname = "alice";
+    dir.path = "dir";
+    dir.acl_access_text = "user::rwx,group::r-x,other::r-x";
+    dir.acl_default_text = "user::rwx,group::r-x,other::r-x";
+
+    neotape::PlannedEntry file;
+    file.slice = 0;
+    file.file_num = 1;
+    file.kind = 'f';
+    file.mode = 0644;
+    file.size = 1234;
+    file.mtime = neotape::PlanTimestamp{1718400000, 500000000};
+    file.atime = neotape::PlanTimestamp{0, 0};
+    file.uid = 1000;
+    file.uname = "alice";
+    file.gid = 1000;
+    file.gname = "staff";
+    file.blake3_hex = std::string(64, 'a');
+    file.path = "dir/main.c";
+    file.fflags_text = "nodump";
+    file.xattrs = {{"user.z", std::string("1\0", 2)}, {"user.a", ""}};
+
+    neotape::PlannedEntry hlink;
+    hlink.slice = 0;
+    hlink.file_num = 2;
+    hlink.kind = 'h';
+    hlink.mode = 0644;
+    hlink.size = 0;
+    hlink.path = "dir/alias.c";
+    hlink.link_target = "dir/main.c";
+
+    neotape::PlannedEntry dev;
+    dev.slice = 1;
+    dev.file_num = 0;
+    dev.kind = 'c';
+    dev.mode = 0666;
+    dev.size = 0;
+    dev.rdev = neotape::PlanDeviceNumber{1, 3};
+    dev.path = "null";
+
+    {
+        FILE *f = std::fopen(path.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        neotape::write_plan_record(f, {"/tmp/src", std::nullopt});
+        neotape::write_plan_record(f, {std::nullopt, dir});
+        neotape::write_plan_record(f, {std::nullopt, file});
+        neotape::write_plan_record(f, {std::nullopt, hlink});
+        neotape::write_plan_record(f, {std::nullopt, dev});
+        REQUIRE(std::fclose(f) == 0);
+    }
+
+    // Verify independent canonical wire representation (sorted xattr order,
+    // canonical ext order 'fx', mode 0644, omitted unset fields).
+    std::ifstream raw(path, std::ios::binary);
+    std::string raw_bytes((std::istreambuf_iterator<char>(raw)), {});
+    std::string const expected_file_rec =
+        std::string("/0/1/f/fx/0644/1234/1718400000.500000000/0/1000/alice/"
+                    "1000/staff//") +
+        std::string(64, 'a') +
+        std::string("/dir/main.c\0\n"
+                    "/fflags/nodump\0\n"
+                    "/xattr/757365722e61:/757365722e7a:3100\0\n",
+                    68);
+    REQUIRE(raw_bytes.find(expected_file_rec) != std::string::npos);
+
+    neotape::PlanReader reader(path);
+    auto r0 = reader.next();
+    REQUIRE((r0 && r0->chdir_dir == "/tmp/src"));
+    auto r1 = reader.next();
+    REQUIRE((r1 && r1->entry && r1->entry->mode == 02755));
+    REQUIRE_FALSE(r1->entry->gid.has_value());
+    REQUIRE(r1->entry->acl_access_text == "user::rwx,group::r-x,other::r-x");
+    REQUIRE(r1->entry->acl_default_text == "user::rwx,group::r-x,other::r-x");
+    auto r2 = reader.next();
+    REQUIRE((r2 && r2->entry));
+    REQUIRE(r2->entry->mtime == neotape::PlanTimestamp{1718400000, 500000000});
+    REQUIRE(r2->entry->atime == neotape::PlanTimestamp{0, 0});
+    REQUIRE(r2->entry->xattrs.size() == 2);
+    REQUIRE(r2->entry->xattrs[0].name == "user.a");
+    REQUIRE(r2->entry->xattrs[0].value.empty());
+    REQUIRE(r2->entry->xattrs[1].name == "user.z");
+    REQUIRE(r2->entry->xattrs[1].value == std::string("1\0", 2));
+    auto r3 = reader.next();
+    REQUIRE((r3 && r3->entry && r3->entry->kind == 'h' &&
+             r3->entry->link_target == "dir/main.c"));
+    auto r4 = reader.next();
+    REQUIRE((r4 && r4->entry && r4->entry->rdev == neotape::PlanDeviceNumber{1, 3}));
+    REQUIRE_FALSE(reader.next().has_value());
+}
+
+TEST_CASE("plan reader rejects invalid ext order, xattr order, and cross-slice "
+          "hardlinks",
+          "[unit][plan]") {
+    auto make_reader_check = [](const std::string &content) {
+        std::istringstream in(content);
+        neotape::PlanReader reader(in, "mem");
+        while (reader.next().has_value()) {
+        }
+    };
+
+    // Out-of-order ext ('xf' instead of 'fx')
+    REQUIRE_THROWS(make_reader_check(
+        std::string("/0/0/f/xf/0644/0///0//0////a\0\n/xattr/75:01\0\n"
+                    "/fflags/nodump\0\n",
+                    64)));
+    // Missing sub-entry record
+    REQUIRE_THROWS(
+        make_reader_check(std::string("/0/0/f/x/0644/0///0//0////a\0\n", 31)));
+    // Unsorted xattrs ('757365722e62' > '757365722e61')
+    REQUIRE_THROWS(make_reader_check(
+        std::string("/0/0/f/x/0644/0///0//0////a\0\n"
+                    "/xattr/757365722e62:01/757365722e61:02\0\n",
+                    71)));
+    // Cross-slice hardlink (target only in slice 0, hardlink in slice 1)
+    REQUIRE_THROWS(make_reader_check(
+        std::string("/0/0/f//0644/1///0//0////a\0\n"
+                    "/1/0/h/l/0644/0///0//0////b\0\n"
+                    "/link/a\0\n",
+                    65)));
 }
 
 TEST_CASE("spool filename grammar is 8.3, case-insensitive, and ignores "

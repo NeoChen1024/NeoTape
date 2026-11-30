@@ -108,9 +108,17 @@ struct EntryHandle {
     }
 };
 
+struct FileReadPolicy {
+    bool planned = false;
+    bool strict = false;
+    uint64_t expected_size = 0;
+    string expected_blake3_hex;
+};
+
 struct PipelineWorkItem {
     uint64_t seq = 0;
     EntryHandle entry;
+    FileReadPolicy read_policy;
 };
 
 enum class PipelineOrderKind : uint8_t {
@@ -125,6 +133,7 @@ struct PipelineOrderItem {
     bool count_input = true;
     vector<std::byte> bytes;
     EntryHandle entry;
+    FileReadPolicy read_policy;
 };
 
 [[noreturn]] void throw_pax_output_errno(const string &context) {
@@ -373,46 +382,187 @@ string verbose_line(archive_entry *entry) {
                   entry_timestamp(entry), entry_display_path(entry));
 }
 
-int open_entry_file(archive_entry *entry) {
+int open_entry_file(archive_entry *entry, const FileReadPolicy &policy) {
     const char *src = archive_entry_sourcepath(entry);
     if (src == nullptr) {
         src = archive_entry_pathname(entry);
     }
     if (src == nullptr) {
+        if (policy.strict) {
+            throw std::runtime_error("pax: planned entry has no source path");
+        }
         return -1;
     }
     int const fd = open(src, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        write_diagnostic(format("pax: warning: open {}: {}",
-                                escape_bytes_for_diagnostic(src),
-                                std::strerror(errno)));
+        string const msg = format("open {}: {}",
+                                  escape_bytes_for_diagnostic(src),
+                                  std::strerror(errno));
+        if (policy.strict) {
+            throw std::runtime_error("pax: " + msg);
+        }
+        write_diagnostic("pax: warning: " + msg);
     }
     return fd;
 }
 
-archive_entry *planned_entry_from_path(archive *disk, const string &path) {
+EntryHandle entry_from_plan(const PlannedEntry &plan) {
     EntryHandle entry(archive_entry_new());
     if (!entry) {
         throw std::runtime_error("cannot allocate entry");
     }
-    copy_pathname(entry.get(), path);
-    archive_entry_copy_sourcepath(entry.get(), path.c_str());
-    int const r =
-        archive_read_disk_entry_from_file(disk, entry.get(), -1, nullptr);
-    if (r == ARCHIVE_FATAL) {
-        throw_archive("read filesystem", disk);
+    archive_entry *ae = entry.get();
+    copy_pathname(ae, plan.path);
+    if (plan.kind == 'f') {
+        archive_entry_copy_sourcepath(ae, plan.path.c_str());
     }
-    if (r < ARCHIVE_OK) {
-        warn_archive("read filesystem", disk);
+
+    switch (plan.kind) {
+    case 'f':
+        archive_entry_set_filetype(ae, AE_IFREG);
+        archive_entry_set_size(ae, static_cast<la_int64_t>(plan.size));
+        break;
+    case 'h':
+        archive_entry_set_filetype(ae, AE_IFREG);
+        archive_entry_set_size(ae, 0);
+        archive_entry_copy_hardlink(ae, plan.link_target.c_str());
+        break;
+    case 'd':
+        archive_entry_set_filetype(ae, AE_IFDIR);
+        archive_entry_unset_size(ae);
+        break;
+    case 'l':
+        archive_entry_set_filetype(ae, AE_IFLNK);
+        archive_entry_set_size(ae, 0);
+        archive_entry_copy_symlink(ae, plan.link_target.c_str());
+        break;
+    case 'c':
+        archive_entry_set_filetype(ae, AE_IFCHR);
+        archive_entry_set_size(ae, 0);
+        archive_entry_set_rdevmajor(ae, plan.rdev->major);
+        archive_entry_set_rdevminor(ae, plan.rdev->minor);
+        break;
+    case 'b':
+        archive_entry_set_filetype(ae, AE_IFBLK);
+        archive_entry_set_size(ae, 0);
+        archive_entry_set_rdevmajor(ae, plan.rdev->major);
+        archive_entry_set_rdevminor(ae, plan.rdev->minor);
+        break;
+    case 'p':
+        archive_entry_set_filetype(ae, AE_IFIFO);
+        archive_entry_set_size(ae, 0);
+        break;
+    case 's':
+        archive_entry_set_filetype(ae, AE_IFSOCK);
+        archive_entry_set_size(ae, 0);
+        break;
+    default:
+        throw std::runtime_error(
+            format("pax: unsupported plan entry kind '{}'", plan.kind));
     }
-    copy_pathname(entry.get(), path);
-    archive_entry_copy_sourcepath(entry.get(), path.c_str());
-    return entry.release();
+
+    archive_entry_set_perm(ae, plan.mode);
+    if (plan.mtime) {
+        archive_entry_set_mtime(ae, plan.mtime->sec,
+                                static_cast<long>(plan.mtime->nsec));
+    } else {
+        archive_entry_unset_mtime(ae);
+    }
+    if (plan.atime) {
+        archive_entry_set_atime(ae, plan.atime->sec,
+                                static_cast<long>(plan.atime->nsec));
+    } else {
+        archive_entry_unset_atime(ae);
+    }
+    archive_entry_unset_ctime(ae);
+    archive_entry_unset_birthtime(ae);
+
+    if (plan.uid) {
+        archive_entry_set_uid(ae, *plan.uid);
+    }
+    if (!plan.uname.empty()) {
+        archive_entry_copy_uname(ae, plan.uname.c_str());
+    }
+    if (plan.gid) {
+        archive_entry_set_gid(ae, *plan.gid);
+    }
+    if (!plan.gname.empty()) {
+        archive_entry_copy_gname(ae, plan.gname.c_str());
+    }
+    if (!plan.fflags_text.empty()) {
+        if (const char *bad = archive_entry_copy_fflags_text(
+                ae, plan.fflags_text.c_str());
+            bad != nullptr) {
+            throw std::runtime_error(
+                format("pax: invalid plan fflags '{}' on {}", bad,
+                       escape_bytes_for_diagnostic(plan.path)));
+        }
+    }
+    auto apply_acl = [&](const string &text, int type, string_view label) {
+        if (text.empty()) {
+            return;
+        }
+        int const rc = archive_entry_acl_from_text(ae, text.c_str(), type);
+        if (rc < ARCHIVE_OK) {
+            throw std::runtime_error(
+                format("pax: invalid plan {} ACL on {}", label,
+                       escape_bytes_for_diagnostic(plan.path)));
+        }
+    };
+    if (!plan.acl_nfs4_text.empty()) {
+        apply_acl(plan.acl_nfs4_text, ARCHIVE_ENTRY_ACL_TYPE_NFS4, "nfsv4");
+    } else {
+        apply_acl(plan.acl_access_text, ARCHIVE_ENTRY_ACL_TYPE_ACCESS,
+                  "access");
+        apply_acl(plan.acl_default_text, ARCHIVE_ENTRY_ACL_TYPE_DEFAULT,
+                  "default");
+    }
+    // libarchive prepends xattrs to an internal list; adding in reverse order
+    // preserves sorted ascending order when pax headers are emitted.
+    for (auto it = plan.xattrs.rbegin(); it != plan.xattrs.rend(); ++it) {
+        archive_entry_xattr_add_entry(ae, it->name.c_str(), it->value.data(),
+                                      it->value.size());
+    }
+    return entry;
 }
 
 // ====================== Data Copying =========================
 
-void copy_file_data(archive *writer, archive_entry *entry, int fd) {
+void write_all_archive_data(archive *writer, const char *src, const char *data,
+                            size_t len) {
+    ssize_t const w = archive_write_data(writer, data, len);
+    if (w < 0) {
+        throw_archive("write file data", writer);
+    }
+    if (static_cast<size_t>(w) != len) {
+        throw std::runtime_error(
+            format("pax: short archive write for {}", src));
+    }
+}
+
+void warn_or_throw_source_issue(bool strict, const string &message) {
+    if (strict) {
+        throw std::runtime_error("pax: " + message);
+    }
+    write_diagnostic("pax: warning: " + message);
+}
+
+void pad_planned_remainder(archive *writer, const char *src,
+                           uint64_t remaining) {
+    thread_local vector<char> zeroes;
+    if (zeroes.empty()) {
+        zeroes.assign(SMALL_FILE_THRESHOLD, '\0');
+    }
+    while (remaining > 0) {
+        size_t const chunk =
+            static_cast<size_t>(std::min<uint64_t>(zeroes.size(), remaining));
+        write_all_archive_data(writer, src, zeroes.data(), chunk);
+        remaining -= chunk;
+    }
+}
+
+void copy_file_data(archive *writer, archive_entry *entry, int fd,
+                    const FileReadPolicy &policy) {
     const char *src = archive_entry_sourcepath(entry);
     if (src == nullptr) {
         src = archive_entry_pathname(entry);
@@ -425,22 +575,96 @@ void copy_file_data(archive *writer, archive_entry *entry, int fd) {
     if (buf.empty()) {
         buf.resize(SMALL_FILE_THRESHOLD);
     }
-    for (;;) {
-        ssize_t const n = read(fd, buf.data(), buf.size());
-        if (n < 0) {
-            throw_errno(string("read ") + src);
+
+    if (!policy.planned) {
+        for (;;) {
+            ssize_t n = 0;
+            do {
+                n = read(fd, buf.data(), buf.size());
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) {
+                throw_errno(string("read ") + src);
+            }
+            if (n == 0) {
+                break;
+            }
+            write_all_archive_data(writer, src, buf.data(),
+                                   static_cast<size_t>(n));
         }
-        if (n == 0) {
+        return;
+    }
+
+    string const display_src = escape_bytes_for_diagnostic(src);
+    bool const use_hash = !policy.expected_blake3_hex.empty();
+    blake3_hasher hasher;
+    if (use_hash) {
+        blake3_hasher_init(&hasher);
+    }
+
+    uint64_t total_read = 0;
+    bool read_error = false;
+    while (total_read < policy.expected_size) {
+        size_t const wanted = static_cast<size_t>(std::min<uint64_t>(
+            buf.size(), policy.expected_size - total_read));
+        ssize_t n = 0;
+        do {
+            n = read(fd, buf.data(), wanted);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            warn_or_throw_source_issue(
+                policy.strict,
+                format("read {}: {}; zero-padding remaining {} bytes",
+                       display_src, std::strerror(errno),
+                       policy.expected_size - total_read));
+            pad_planned_remainder(writer, src,
+                                  policy.expected_size - total_read);
+            read_error = true;
             break;
         }
-        ssize_t const w =
-            archive_write_data(writer, buf.data(), static_cast<size_t>(n));
-        if (w < 0) {
-            throw_archive("write file data", writer);
+        if (n == 0) {
+            warn_or_throw_source_issue(
+                policy.strict,
+                format("{} shorter than planned size ({} < {}); zero-padding",
+                       display_src, total_read, policy.expected_size));
+            pad_planned_remainder(writer, src,
+                                  policy.expected_size - total_read);
+            break;
         }
-        if (w != n) {
-            throw std::runtime_error(
-                format("pax: short archive write for {}", src));
+        if (use_hash) {
+            blake3_hasher_update(&hasher, buf.data(), static_cast<size_t>(n));
+        }
+        write_all_archive_data(writer, src, buf.data(), static_cast<size_t>(n));
+        total_read += static_cast<uint64_t>(n);
+    }
+
+    if (!read_error && total_read == policy.expected_size) {
+        char extra = 0;
+        ssize_t probe = 0;
+        do {
+            probe = read(fd, &extra, 1);
+        } while (probe < 0 && errno == EINTR);
+        if (probe > 0) {
+            warn_or_throw_source_issue(
+                policy.strict,
+                format("{} grew beyond planned size {}; truncating",
+                       display_src, policy.expected_size));
+        } else if (probe < 0) {
+            warn_or_throw_source_issue(
+                policy.strict,
+                format("read {}: {}", display_src, std::strerror(errno)));
+            read_error = true;
+        }
+    }
+
+    if (use_hash && !read_error) {
+        std::array<uint8_t, BLAKE3_OUT_LEN> digest{};
+        blake3_hasher_finalize(&hasher, digest.data(), digest.size());
+        string const actual_hex = hex_encode(digest);
+        if (actual_hex != policy.expected_blake3_hex) {
+            warn_or_throw_source_issue(
+                policy.strict,
+                format("blake3 mismatch on {}: expected {}, got {}",
+                       display_src, policy.expected_blake3_hex, actual_hex));
         }
     }
 }
@@ -491,7 +715,8 @@ ArchiveWriteHandle make_pax_writer() {
 
 // Returns false when libarchive rejected the header with a warning; the
 // entry is then skipped rather than failing the archive.
-bool write_entry(archive *a, archive_entry *entry, int fd) {
+bool write_entry(archive *a, archive_entry *entry, int fd,
+                 const FileReadPolicy &policy) {
     int const r = archive_write_header(a, entry);
     if (r == ARCHIVE_FATAL) {
         throw_archive("write header", a);
@@ -501,13 +726,14 @@ bool write_entry(archive *a, archive_entry *entry, int fd) {
         return false;
     }
     if (fd >= 0) {
-        copy_file_data(a, entry, fd);
+        copy_file_data(a, entry, fd, policy);
     }
     check_archive_throw(archive_write_finish_entry(a), a, "finish entry");
     return true;
 }
 
-vector<std::byte> serialize_entry(archive_entry *entry, int fd) {
+vector<std::byte> serialize_entry(archive_entry *entry, int fd,
+                                  const FileReadPolicy &policy = {}) {
     auto const writer = make_pax_writer();
     archive *a = writer.get();
 
@@ -524,7 +750,7 @@ vector<std::byte> serialize_entry(archive_entry *entry, int fd) {
         archive_write_open(a, &ctx, drop_open, drop_write, drop_close), a,
         "open per-entry writer");
 
-    bool const written = write_entry(a, entry, fd);
+    bool const written = write_entry(a, entry, fd, policy);
     ctx.drop = true;
     if (!written) {
         archive_write_close(a);
@@ -536,7 +762,8 @@ vector<std::byte> serialize_entry(archive_entry *entry, int fd) {
 
 // ====================== Streaming to BB1 ====================
 
-void stream_large_entry(BBSink &sink, archive_entry *entry, int fd) {
+void stream_large_entry(BBSink &sink, archive_entry *entry, int fd,
+                        const FileReadPolicy &policy) {
     sink.drop_mode = false;
     auto const writer = make_pax_writer();
     archive *a = writer.get();
@@ -544,7 +771,7 @@ void stream_large_entry(BBSink &sink, archive_entry *entry, int fd) {
         archive_write_open(a, &sink, drop_open, bb_sink_write, bb_sink_close),
         a, "open streaming writer");
 
-    if (!write_entry(a, entry, fd)) {
+    if (!write_entry(a, entry, fd, policy)) {
         sink.drop_mode = true;
         sink.accum.clear();
         archive_write_close(a);
@@ -596,14 +823,15 @@ void pipeline_worker_main(ClosableQueue<PipelineWorkItem> &work_queue,
             return;
         }
         try {
-            int const fd = open_entry_file(item->entry.get());
+            int const fd = open_entry_file(item->entry.get(), item->read_policy);
             if (fd < 0) {
                 if (!results.put(item->seq, Result{{}})) {
                     return;
                 }
                 continue;
             }
-            vector<std::byte> bytes = serialize_entry(item->entry.get(), fd);
+            vector<std::byte> bytes =
+                serialize_entry(item->entry.get(), fd, item->read_policy);
             close(fd);
             if (!results.put(item->seq, Result{std::move(bytes)})) {
                 return;
@@ -662,9 +890,11 @@ void pipeline_serializer_main(ClosableQueue<PipelineWorkItem> &work_queue,
                 break;
             }
             case PipelineOrderKind::LargeEntry: {
-                int const fd = open_entry_file(item->entry.get());
+                int const fd =
+                    open_entry_file(item->entry.get(), item->read_policy);
                 if (fd >= 0) {
-                    stream_large_entry(bb1_sink, item->entry.get(), fd);
+                    stream_large_entry(bb1_sink, item->entry.get(), fd,
+                                       item->read_policy);
                     close(fd);
                 }
                 break;
@@ -760,8 +990,10 @@ class PaxPipeline {
         return order_queue_.push(std::move(item));
     }
 
-    bool enqueue_small(uint64_t seq, EntryHandle entry) {
-        if (!work_queue_.push(PipelineWorkItem{seq, std::move(entry)})) {
+    bool enqueue_small(uint64_t seq, EntryHandle entry,
+                       FileReadPolicy read_policy = {}) {
+        if (!work_queue_.push(
+                PipelineWorkItem{seq, std::move(entry), std::move(read_policy)})) {
             return false;
         }
         PipelineOrderItem order_item;
@@ -775,11 +1007,13 @@ class PaxPipeline {
         return true;
     }
 
-    bool enqueue_large(uint64_t seq, EntryHandle entry) {
+    bool enqueue_large(uint64_t seq, EntryHandle entry,
+                       FileReadPolicy read_policy = {}) {
         PipelineOrderItem item;
         item.kind = PipelineOrderKind::LargeEntry;
         item.seq = seq;
         item.entry = std::move(entry);
+        item.read_policy = std::move(read_policy);
         return order_queue_.push(std::move(item));
     }
 
@@ -880,15 +1114,17 @@ class PaxPipeline {
 
 void dispatch_entry_to_pipeline(const Options &opts, ArchiveStats &stats,
                                 PaxPipeline &pipeline, uint64_t &next_seq,
-                                EntryHandle entry) {
+                                EntryHandle entry,
+                                FileReadPolicy read_policy = {}) {
     if (!entry) {
         return;
     }
     stats.walked_entries.fetch_add(1, std::memory_order_relaxed);
 
-    bool const is_reg = (archive_entry_filetype(entry.get()) == AE_IFREG);
+    bool const is_reg = (archive_entry_filetype(entry.get()) == AE_IFREG &&
+                         archive_entry_hardlink(entry.get()) == nullptr);
     la_int64_t const size = archive_entry_size(entry.get());
-    bool const has_data = (is_reg && size > 0);
+    bool const needs_open = is_reg && (size > 0 || read_policy.planned);
 
     if (opts.verbose > 1) {
         write_diagnostic(verbose_line(entry.get()));
@@ -896,7 +1132,7 @@ void dispatch_entry_to_pipeline(const Options &opts, ArchiveStats &stats,
         write_diagnostic(format("a {}", entry_display_path(entry.get())));
     }
 
-    if (!has_data) {
+    if (!needs_open) {
         uint64_t const seq = next_seq++;
         vector<std::byte> bytes = serialize_entry(entry.get(), -1);
         entry.reset();
@@ -912,9 +1148,11 @@ void dispatch_entry_to_pipeline(const Options &opts, ArchiveStats &stats,
     bool queued = false;
     if (pipeline_worker_count(opts) == 0 ||
         std::cmp_greater(size, SMALL_FILE_THRESHOLD)) {
-        queued = pipeline.enqueue_large(seq, std::move(entry));
+        queued = pipeline.enqueue_large(seq, std::move(entry),
+                                        std::move(read_policy));
     } else {
-        queued = pipeline.enqueue_small(seq, std::move(entry));
+        queued = pipeline.enqueue_small(seq, std::move(entry),
+                                        std::move(read_policy));
     }
     if (!queued) {
         pipeline.rethrow_if_failed();
@@ -959,12 +1197,12 @@ class SlicePipeline {
     [[nodiscard]] bool active() const { return active_slice_.has_value(); }
     [[nodiscard]] uint64_t slice_count() const { return slice_count_; }
 
-    void emit_entry(EntryHandle entry) {
+    void emit_entry(EntryHandle entry, FileReadPolicy read_policy = {}) {
         if (!active_slice_.has_value()) {
             throw std::runtime_error("slice pipeline is not active");
         }
         dispatch_entry_to_pipeline(opts_, stats_, *pipeline_, next_seq_,
-                                   std::move(entry));
+                                   std::move(entry), std::move(read_policy));
     }
 
     void emit_eoa() {
@@ -1086,7 +1324,6 @@ PaxWriteResult write_pax(const PaxWriterOptions &opts,
     if (opts.chdir_dir && chdir(opts.chdir_dir->c_str()) != 0)
         throw_errno(string("chdir ") + *opts.chdir_dir);
 
-    auto resolver = make_link_resolver();
     ArchiveStats stats;
     blake3_hasher hasher;
     blake3_hasher_init(&hasher);
@@ -1110,27 +1347,10 @@ PaxWriteResult write_pax(const PaxWriterOptions &opts,
         slices.ensure_slice(number);
         slice_count.store(slices.slice_count());
     };
-    auto emit_linked = [&](archive_entry *raw) {
-        archive_entry *spare = nullptr;
-        archive_entry_linkify(resolver.get(), &raw, &spare);
-        EntryHandle entry(raw), other(spare);
-        if (entry)
-            slices.emit_entry(std::move(entry));
-        if (other)
-            slices.emit_entry(std::move(other));
-    };
-    // Register an entry that is not emitted, so that a later link to the
-    // same file is still written as a hardlink.
-    auto remember_link = [&](archive_entry *raw) {
-        archive_entry *spare = nullptr;
-        archive_entry_linkify(resolver.get(), &raw, &spare);
-        EntryHandle const entry(raw), other(spare);
-    };
 
     try {
         if (opts.plan_path) {
             PlanReader records(*opts.plan_path);
-            auto disk = open_disk_reader(false);
             while (auto record = records.next()) {
                 if (record->chdir_dir) {
                     if (chdir(record->chdir_dir->c_str()) != 0)
@@ -1139,17 +1359,30 @@ PaxWriteResult write_pax(const PaxWriterOptions &opts,
                 }
                 const auto &entry = *record->entry;
                 if (entry.slice < opts.first_slice) {
-                    remember_link(
-                        planned_entry_from_path(disk.get(), entry.path));
                     continue;
                 }
                 begin_slice(entry.slice);
-                emit_linked(planned_entry_from_path(disk.get(), entry.path));
+                slices.emit_entry(
+                    entry_from_plan(entry),
+                    FileReadPolicy{.planned = true,
+                                   .strict = opts.strict,
+                                   .expected_size = entry.size,
+                                   .expected_blake3_hex = entry.blake3_hex});
             }
             if (opts.first_slice > 0 && !slices.active())
                 throw std::runtime_error(
                     std::format("plan has no slice {}", opts.first_slice));
         } else {
+            auto resolver = make_link_resolver();
+            auto emit_linked = [&](archive_entry *raw) {
+                archive_entry *spare = nullptr;
+                archive_entry_linkify(resolver.get(), &raw, &spare);
+                EntryHandle entry(raw), other(spare);
+                if (entry)
+                    slices.emit_entry(std::move(entry));
+                if (other)
+                    slices.emit_entry(std::move(other));
+            };
             begin_slice(0);
             for (const string &source : opts.sources) {
                 auto spec = make_source_spec(source);
@@ -1184,17 +1417,17 @@ PaxWriteResult write_pax(const PaxWriterOptions &opts,
                     emit_linked(entry.release());
                 }
             }
-        }
-        for (;;) {
-            archive_entry *entry = nullptr, *spare = nullptr;
-            archive_entry_linkify(resolver.get(), &entry, &spare);
-            if (!entry && !spare)
-                break;
-            EntryHandle linked(entry), other(spare);
-            if (linked)
-                slices.emit_entry(std::move(linked));
-            if (other)
-                slices.emit_entry(std::move(other));
+            for (;;) {
+                archive_entry *entry = nullptr, *spare = nullptr;
+                archive_entry_linkify(resolver.get(), &entry, &spare);
+                if (!entry && !spare)
+                    break;
+                EntryHandle linked(entry), other(spare);
+                if (linked)
+                    slices.emit_entry(std::move(linked));
+                if (other)
+                    slices.emit_entry(std::move(other));
+            }
         }
         if (slices.active()) {
             slices.emit_eoa();

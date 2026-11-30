@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 namespace {
@@ -289,8 +290,8 @@ TEST_CASE("an interrupted plan-driven archive resumes from a slice start",
         names.push_back("file" + std::to_string(i) + ".bin");
         write_pattern(input / names.back(), 1024 * 1024 + 4096 * i);
     }
-    // Planned last, so the link lands in a resumed slice while its target
-    // stays in slice 0, which the resumed run does not emit.
+    // Planned last; with default metadata buffering the planner groups it
+    // back into slice 0 alongside file0.bin so slices remain self-contained.
     fs::create_hard_link(input / "file0.bin", input / "link.bin");
     names.emplace_back("link.bin");
 
@@ -475,4 +476,167 @@ TEST_CASE("a resume file without slice records restarts the same archive",
     INFO(refused.standard_error);
     REQUIRE(refused.exit_code == 1);
     REQUIRE(read_file(resume) == completed);
+}
+
+TEST_CASE("planner emits self-contained standalone entries when eviction splits "
+          "hardlinks across slices",
+          "[integration][plan][hardlink]") {
+    TemporaryDirectory temporary;
+    fs::path const input = temporary.path() / "input";
+    fs::path const plan = temporary.path() / "plan";
+    fs::create_directory(input);
+    write_pattern(input / "first.bin", 128 * 1024);
+    write_pattern(input / "middle.bin", 128 * 1024);
+    fs::create_hard_link(input / "first.bin", input / "split-link.bin");
+
+    // Tiny metadata buffer (-m 1) forces immediate eviction of sealed slice 0
+    // before split-link.bin is scanned, preventing any cross-slice hardlink.
+    require_success(Process::run(
+        ProcessOptions{{NEOTAPE_PLAN, "-C", input.string(), "-o", plan.string(),
+                        "-s", "64K", "-m", "1", "first.bin", "middle.bin",
+                        "split-link.bin"}},
+        30s));
+
+    std::string const plan_bytes = read_file(plan);
+    REQUIRE(plan_bytes.find("/h/") == std::string::npos);
+
+    fs::path const prefix = temporary.path() / "slice-";
+    require_success(Process::run(
+        ProcessOptions{{NEOTAPE_MT_PAX, "--plan", plan.string(),
+                        "--slice-output-prefix", prefix.string()}},
+        30s));
+
+    fs::path const out_last = temporary.path() / "out-last";
+    extract_pax(temporary.path() / "slice-000002.pax", out_last);
+    REQUIRE(read_file(out_last / "split-link.bin") ==
+            read_file(input / "first.bin"));
+}
+
+TEST_CASE("catalog spanning multiple volumes is reconstructed in volume order "
+          "and archive digest is reproducible",
+          "[integration][plan][catalog][socket]") {
+    TemporaryDirectory temporary;
+    fs::path const input = temporary.path() / "input";
+    fs::path const plan = temporary.path() / "plan";
+    fs::path const seed_resume = temporary.path() / "seed.resume";
+    fs::path const vol1 = temporary.path() / "vol1";
+    fs::path const vol2 = temporary.path() / "vol2";
+    fs::path const sock1 = temporary.path() / "arch1.sock";
+    fs::path const sock2 = temporary.path() / "arch2.sock";
+    fs::create_directory(input);
+
+    std::vector<std::string> plan_args{NEOTAPE_PLAN, "-H", "-C",
+                                       input.string(), "-o", plan.string()};
+    for (int i = 0; i < 80; ++i) {
+        std::string const name =
+            std::format("entry-{:02}-with-a-reasonably-long-name.txt", i);
+        std::ofstream(input / name) << "catalog spanning test " << i << '\n';
+        plan_args.push_back(name);
+    }
+    require_success(Process::run(ProcessOptions{plan_args}, 30s));
+    REQUIRE(fs::file_size(plan) > 10000);
+
+    // Seed a shared header-only resume file so both runs share archive_uuid
+    // and can be compared directly via archive_digest as well as pax bytes.
+    {
+        fs::path const seed_sock = temporary.path() / "seed.sock";
+        Process seed_archiver(ProcessOptions{
+            {NEOTAPE_ARCHIVER, "--listen", "unix://" + seed_sock.string(),
+             "--volume-block-size", "4096", "--created-utc", "none", "--plan",
+             plan.string(), "--resume-file", seed_resume.string()}});
+        REQUIRE(wait_for_unix_socket(seed_sock, seed_archiver, 5s));
+        ProcessResult const stop_early = Process::run(
+            ProcessOptions{{NEOTAPE_WRITE, "--source",
+                            "unix://" + seed_sock.string(), "--target", "null",
+                            "--max-volume-bytes", "4096"}},
+            30s);
+        REQUIRE(stop_early.exit_code == 3);
+        seed_archiver.terminate();
+    }
+
+    auto run_archive = [&](const fs::path &sock, const fs::path &resume_copy,
+                           const fs::path &v1, const fs::path &v2) {
+        fs::copy_file(seed_resume, resume_copy,
+                      fs::copy_options::overwrite_existing);
+        Process archiver(ProcessOptions{
+            {NEOTAPE_ARCHIVER, "--listen", "unix://" + sock.string(),
+             "--volume-block-size", "4096", "--created-utc", "none", "--plan",
+             plan.string(), "--resume-file", resume_copy.string()}});
+        REQUIRE(wait_for_unix_socket(sock, archiver, 5s));
+        ProcessResult const w1 = Process::run(
+            ProcessOptions{{NEOTAPE_WRITE, "--source",
+                            "unix://" + sock.string(), "--target",
+                            "spool:" + v1.string(), "--output-buffer-size",
+                            "8M", "--max-volume-bytes", "8192"}},
+            30s);
+        INFO(w1.standard_error);
+        REQUIRE(w1.exit_code == 3);
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_WRITE, "--source",
+                            "unix://" + sock.string(), "--target",
+                            "spool:" + v2.string(), "--output-buffer-size",
+                            "8M"}},
+            30s));
+        require_success(archiver.wait(30s));
+    };
+
+    run_archive(sock1, temporary.path() / "resume1", vol1, vol2);
+
+    ProcessResult const incomplete_catalog = Process::run(
+        ProcessOptions{{NEOTAPE_CATALOG, "--source", "spool:" + vol1.string()}},
+        30s);
+    REQUIRE(incomplete_catalog.exit_code == 1);
+
+    ProcessResult const multi_catalog = Process::run(
+        ProcessOptions{{NEOTAPE_CATALOG, "--source", "spool:" + vol1.string(),
+                        "--source", "spool:" + vol2.string()}},
+        30s);
+    require_success(multi_catalog);
+    REQUIRE(multi_catalog.standard_output == read_file(plan));
+
+    // Mutate file permissions on disk and re-archive the same plan: both the
+    // end-to-end archive_digest and the restored ch_content pax stream must
+    // match bit-for-bit.
+    ::chmod((input / "entry-00-with-a-reasonably-long-name.txt").c_str(), 0600);
+    fs::path const v1_again = temporary.path() / "vol1-again";
+    fs::path const v2_again = temporary.path() / "vol2-again";
+    run_archive(sock2, temporary.path() / "resume2", v1_again, v2_again);
+
+    auto inspect_digest = [](const fs::path &spool) {
+        ProcessResult const res = Process::run(
+            ProcessOptions{{NEOTAPE_INSPECT, "--source",
+                            "spool:" + spool.string()}},
+            30s);
+        require_success(res);
+        std::string const combined = res.standard_output + res.standard_error;
+        size_t const pos = combined.find("Archive digest:");
+        REQUIRE(pos != std::string::npos);
+        size_t const eol = combined.find('\n', pos);
+        return combined.substr(pos, eol - pos);
+    };
+    REQUIRE(inspect_digest(vol2) == inspect_digest(v2_again));
+
+    auto restore_two_volumes = [&](const fs::path &ext_sock,
+                                   const fs::path &v1, const fs::path &v2,
+                                   const fs::path &pax_out) {
+        Process extractor(ProcessOptions{
+            {NEOTAPE_EXTRACTOR, "--listen", "unix://" + ext_sock.string(), "-o",
+             pax_out.string()}});
+        REQUIRE(wait_for_unix_socket(ext_sock, extractor, 5s));
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_READ, "--source", "spool:" + v1.string(),
+                            "--connect", "unix://" + ext_sock.string()}},
+            30s));
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_READ, "--source", "spool:" + v2.string(),
+                            "--connect", "unix://" + ext_sock.string()}},
+            30s));
+        require_success(extractor.wait(30s));
+    };
+    fs::path const restored1 = temporary.path() / "restored1.pax";
+    fs::path const restored2 = temporary.path() / "restored2.pax";
+    restore_two_volumes(temporary.path() / "ext1.sock", vol1, vol2, restored1);
+    restore_two_volumes(temporary.path() / "ext2.sock", v1_again, v2_again,
+                        restored2);
+    REQUIRE(read_file(restored1) == read_file(restored2));
 }
