@@ -1,4 +1,5 @@
 #include "neotape/common.hpp"
+#include "neotape/media.hpp"
 #include "neotape/progress.hpp"
 #include "neotape/socket_util.hpp"
 #include "neotape/tcp_protocol.hpp"
@@ -8,8 +9,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <exception>
+#include <fstream>
 #include <mutex>
 #include <sys/socket.h>
 #include <thread>
@@ -177,6 +180,85 @@ void output_records(int fd, RecordSink &sink, Session &state) {
     ::shutdown(fd, SHUT_RD);
 }
 
+void validate_preceding_resume_record(std::span<const std::byte> bytes,
+                                      const FrameHeader &first_frame,
+                                      bool allow_foreign_prefix) {
+    bool const magic_ok = has_frame_magic(bytes.data(), bytes.size());
+    if (first_frame.slice_seq_num == 0 &&
+        first_frame.global_frame_seq_num == 0) {
+        if (!magic_ok) {
+            if (allow_foreign_prefix) {
+                return;
+            }
+            throw std::runtime_error(
+                "preceding spool file is not a valid NeoTape frame (use "
+                "--force to override)");
+        }
+        auto const *raw = reinterpret_cast<const uint8_t *>(bytes.data());
+        CheckedFrame const cf = check_frame(raw, bytes.size());
+        if (!cf.hash_ok) {
+            throw std::runtime_error(
+                "preceding frame failed hash verification (use --force to "
+                "override)");
+        }
+        if (cf.header.channel_type != ChannelType::ARCHIVE_END ||
+            cf.header.archive_uuid == first_frame.archive_uuid) {
+            throw std::runtime_error(
+                "preceding archive on medium is incomplete or uses the same "
+                "UUID (use --force to override)");
+        }
+        return;
+    }
+
+    if (!magic_ok) {
+        throw std::runtime_error(
+            "preceding record on medium is not a NeoTape frame (use --force to "
+            "override)");
+    }
+    auto const *raw = reinterpret_cast<const uint8_t *>(bytes.data());
+    CheckedFrame const cf = check_frame(raw, bytes.size());
+    if (!cf.hash_ok) {
+        throw std::runtime_error(
+            "preceding frame failed hash verification (use --force to "
+            "override)");
+    }
+    const FrameHeader &prev = cf.header;
+    if (prev.archive_uuid != first_frame.archive_uuid) {
+        throw std::runtime_error(
+            format("resume position mismatch: medium ends with archive {}, "
+                   "expected {} (use --force to override)",
+                   prev.archive_uuid, first_frame.archive_uuid));
+    }
+    if (prev.channel_type == ChannelType::ARCHIVE_END) {
+        throw std::runtime_error(
+            "resume position mismatch: preceding record is already archive_end "
+            "(use --force to override)");
+    }
+    if (prev.slice_seq_num + 1 != first_frame.slice_seq_num) {
+        throw std::runtime_error(
+            format("resume position mismatch: medium ends at slice {}, "
+                   "expected slice {} before resumed slice {} (use --force to "
+                   "override)",
+                   prev.slice_seq_num, first_frame.slice_seq_num - 1,
+                   first_frame.slice_seq_num));
+    }
+    if (!has_frame_flag_end(prev.flags)) {
+        throw std::runtime_error(
+            format("resume position mismatch: slice {} on medium lacks END "
+                   "flag; remove partial slice files or reposition (use --force "
+                   "to override)",
+                   prev.slice_seq_num));
+    }
+    if (prev.global_frame_seq_num + 1 != first_frame.global_frame_seq_num) {
+        throw std::runtime_error(
+            format("resume position mismatch: medium ends at global_seq {}, "
+                   "expected {} before global_seq {} (use --force to override)",
+                   prev.global_frame_seq_num,
+                   first_frame.global_frame_seq_num - 1,
+                   first_frame.global_frame_seq_num));
+    }
+}
+
 void render_progress(Session &state, RateSampler &sampler, size_t capacity) {
     uint64_t input, output, frames, queued;
     FrameHeader last;
@@ -202,14 +284,128 @@ void render_progress(Session &state, RateSampler &sampler, size_t capacity) {
 }
 } // namespace
 
-WriteResult write_volume(int fd, RecordSink &sink,
-                         const std::vector<SignifyPublicKey> &keys,
-                         size_t capacity) {
+void verify_tape_resume_position(mt::TapeDevice &device,
+                                 const FrameHeader &first_frame) {
+    mt::Status const st = device.status();
+    if (st.blkno() > 0) {
+        throw std::runtime_error(
+            "tape is positioned inside a tape file; expected position right "
+            "after a filemark (use --force to override)");
+    }
+    if (st.bot()) {
+        if (first_frame.slice_seq_num == 0 &&
+            first_frame.global_frame_seq_num == 0) {
+            if (!st.eod()) {
+                throw std::runtime_error(
+                    "tape at BOT contains existing data; use --erase or "
+                    "--force to override");
+            }
+            return;
+        }
+        if (first_frame.slice_seq_num > 0 && first_frame.volume_seq_num > 1) {
+            return;
+        }
+        throw std::runtime_error(
+            format("tape is at BOT, but archiver is resuming slice {} on "
+                   "volume 1 (use --force to override)",
+                   first_frame.slice_seq_num));
+    }
+
+    device.space_back_filemarks(1);
+    try {
+        device.space_back_records(1);
+    } catch (const mt::Error &) {
+        try {
+            device.space_fwd(1);
+        } catch (...) {
+        }
+        throw std::runtime_error(
+            "preceding tape file has no records; cannot verify resume position "
+            "(use --force to override)");
+    }
+    mt::MediaRecord const prev_rec = device.read_record();
+    device.space_fwd(1);
+    if (prev_rec.event != mt::RecordEvent::record) {
+        throw std::runtime_error(
+            "unable to read final record before filemark (use --force to "
+            "override)");
+    }
+    validate_preceding_resume_record(prev_rec.record, first_frame, true);
+}
+
+void verify_spool_resume_position(const std::filesystem::path &spool_root,
+                                  const FrameHeader &first_frame) {
+    auto const files = scan_spool_files(spool_root);
+    if (files.empty()) {
+        if ((first_frame.slice_seq_num == 0 &&
+             first_frame.global_frame_seq_num == 0) ||
+            (first_frame.slice_seq_num > 0 &&
+             first_frame.volume_seq_num > 1)) {
+            return;
+        }
+        throw std::runtime_error(
+            format("spool has no finalized tape files, but archiver is "
+                   "resuming slice {} on volume 1 (use --force to override)",
+                   first_frame.slice_seq_num));
+    }
+
+    const std::filesystem::path &last_file = files.back();
+    std::ifstream input(last_file, std::ios::binary | std::ios::ate);
+    if (!input) {
+        throw std::runtime_error(
+            format("cannot open spool file {}: {}", last_file.string(),
+                   std::strerror(errno)));
+    }
+    std::streamoff const end_pos = input.tellg();
+    if (end_pos < static_cast<std::streamoff>(fixed_header_size)) {
+        throw std::runtime_error(
+            format("spool file {} is smaller than a frame header (use --force "
+                   "to override)",
+                   last_file.filename().string()));
+    }
+    uint64_t const file_size = static_cast<uint64_t>(end_pos);
+    input.seekg(0, std::ios::beg);
+    std::vector<uint8_t> head(fixed_header_size);
+    if (!input.read(reinterpret_cast<char *>(head.data()),
+                    static_cast<std::streamsize>(head.size()))) {
+        throw std::runtime_error(
+            format("failed to read header from {}", last_file.string()));
+    }
+    if (!has_frame_magic(head.data(), head.size())) {
+        throw std::runtime_error(
+            format("spool file {} does not begin with a NeoTape frame (use "
+                   "--force to override)",
+                   last_file.filename().string()));
+    }
+    uint32_t const block_size =
+        decoded_block_size(parse_fixed_header(head.data(), head.size()));
+    if (file_size < block_size || file_size % block_size != 0) {
+        throw std::runtime_error(
+            format("spool file {} contains a partial trailing record; remove "
+                   "incomplete slice files first (use --force to override)",
+                   last_file.filename().string()));
+    }
+
+    std::vector<std::byte> record(block_size);
+    input.seekg(static_cast<std::streamoff>(file_size - block_size),
+                std::ios::beg);
+    if (!input.read(reinterpret_cast<char *>(record.data()),
+                    static_cast<std::streamsize>(record.size()))) {
+        throw std::runtime_error(
+            format("failed to read final record from {}", last_file.string()));
+    }
+    validate_preceding_resume_record(record, first_frame, false);
+}
+
+WriteResult
+write_volume(int fd, RecordSink &sink, const std::vector<SignifyPublicKey> &keys,
+             size_t capacity,
+             std::function<void(const FrameHeader &)> before_first_write) {
     if (capacity == 0)
         throw std::invalid_argument("output buffer must not be empty");
     Session state;
     FrameValidator validator;
-    bool seeded = false, warned = false;
+    bool seeded = false, warned = false, verified_start = false;
     RateSampler sampler;
     PeriodicProgress progress(
         [&] { render_progress(state, sampler, capacity); });
@@ -279,6 +475,12 @@ WriteResult write_volume(int fd, RecordSink &sink,
                                      "are being written without authentication "
                                      "because no public key is configured");
                     warned = true;
+                }
+                if (!verified_start) {
+                    if (before_first_write) {
+                        before_first_write(item.header);
+                    }
+                    verified_start = true;
                 }
             } else if (message->type == MessageType::error) {
                 throw std::runtime_error(

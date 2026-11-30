@@ -124,9 +124,15 @@ planned regular file fails to open, changes size, or fails an optional
 is passed.
 
 `neotape-write --resume-mode` cannot be combined with `--erase`, `--append`,
-or `--recovery-bundle`. On a tape it writes at the current position. A spool
-has no position: the writer continues after the highest-numbered tape file,
-so remove the files of the slice being resumed first.
+or `--recovery-bundle`. Unless `-F, --force` is also given, it verifies the
+medium position before committing any resumed record: on tape, it checks BOT /
+spaces back across the preceding filemark to inspect the final record and then
+returns to the exact starting position; on a spool, it inspects the last record
+of the highest-numbered `.NTS` file. When resuming `slice > 0`, the preceding
+record must belong to the same `archive_uuid`, end `slice - 1` with `END`, and
+have `global_frame_seq_num + 1 == first_global_seq` (unless restarting a fresh
+continuation volume at BOT/`files.empty()`). Remove the files of the interrupted
+slice on a spool before running `--resume-mode`.
 
 ### Resume file
 

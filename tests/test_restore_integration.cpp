@@ -362,6 +362,28 @@ TEST_CASE("an interrupted plan-driven archive resumes from a slice start",
         REQUIRE(read_file(resume) == recorded);
     }
 
+    // Position guard: attempting --resume-mode while the interrupted slice
+    // files are still in the spool must fail before writing anything.
+    {
+        std::vector<fs::path> const files_before =
+            neotape::test::spool_files(spool);
+        auto command = archive_command;
+        command.push_back(resume.string());
+        Process archiver{ProcessOptions{command}};
+        REQUIRE(wait_for_unix_socket(archiver_socket, archiver, 5s));
+        ProcessResult const guard_rejected = Process::run(
+            ProcessOptions{{NEOTAPE_WRITE, "--source",
+                            "unix://" + archiver_socket.string(), "--target",
+                            "spool:" + spool.string(), "--resume-mode"}},
+            30s);
+        REQUIRE(guard_rejected.exit_code == 1);
+        REQUIRE(guard_rejected.standard_error.find("--force") !=
+                std::string::npos);
+        REQUIRE(neotape::test::spool_files(spool) == files_before);
+        archiver.terminate();
+    }
+    fs::remove(archiver_socket);
+
     // Position the medium: drop the slice that was being written.
     std::string const last_record =
         recorded.substr(recorded.rfind("/slice/") + 7);
@@ -639,4 +661,50 @@ TEST_CASE("catalog spanning multiple volumes is reconstructed in volume order "
     restore_two_volumes(temporary.path() / "ext2.sock", v1_again, v2_again,
                         restored2);
     REQUIRE(read_file(restored1) == read_file(restored2));
+}
+
+TEST_CASE("resume-mode --force overrides position guard on request",
+          "[integration][plan][resume][socket]") {
+    TemporaryDirectory temporary;
+    fs::path const input = temporary.path() / "input";
+    fs::path const plan = temporary.path() / "plan";
+    fs::path const spool = temporary.path() / "spool";
+    fs::path const resume = temporary.path() / "resume";
+    fs::path const sock = temporary.path() / "arch.sock";
+    fs::create_directory(input);
+    for (int i = 0; i < 3; ++i) {
+        write_pattern(input / ("f" + std::to_string(i) + ".bin"), 1024 * 1024);
+    }
+    require_success(Process::run(
+        ProcessOptions{{NEOTAPE_PLAN, "-C", input.string(), "-o", plan.string(),
+                        "--slice-size", "1M", "f0.bin", "f1.bin", "f2.bin"}},
+        30s));
+
+    std::vector<std::string> const arch_cmd{
+        NEOTAPE_ARCHIVER, "--listen", "unix://" + sock.string(), "--plan",
+        plan.string(),    "--volume-block-size", "64K", "--resume-file",
+        resume.string()};
+    {
+        Process archiver{ProcessOptions{arch_cmd}};
+        REQUIRE(wait_for_unix_socket(sock, archiver, 5s));
+        ProcessResult const w = Process::run(
+            ProcessOptions{{NEOTAPE_WRITE, "--source", "unix://" + sock.string(),
+                            "--target", "spool:" + spool.string(),
+                            "--max-volume-bytes", "2200K"}},
+            30s);
+        REQUIRE(w.exit_code == 3);
+        archiver.terminate();
+    }
+    fs::remove(sock);
+
+    // Without removing the interrupted slice file, --resume-mode --force
+    // bypasses the guard and completes the write.
+    Process archiver{ProcessOptions{arch_cmd}};
+    REQUIRE(wait_for_unix_socket(sock, archiver, 5s));
+    require_success(Process::run(
+        ProcessOptions{{NEOTAPE_WRITE, "--source", "unix://" + sock.string(),
+                        "--target", "spool:" + spool.string(), "--resume-mode",
+                        "--force"}},
+        30s));
+    require_success(archiver.wait(30s));
 }

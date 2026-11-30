@@ -1,5 +1,6 @@
 #include "neotape/format.hpp"
 #include "neotape/tape.hpp"
+#include "neotape/tape_ioctl.hpp"
 #include "neotape/writer.hpp"
 #include "support/temp_directory.hpp"
 #include <algorithm>
@@ -175,7 +176,7 @@ TEST_CASE("tape flush errors leave the just-written record unacknowledged",
     REQUIRE(device.writes == 1);
 }
 
-TEST_CASE("tape requests variable block mode from the st driver",
+TEST_CASE("tape requests variable block mode and backward spacing ioctls",
           "[unit][tape]") {
     struct Recorder : mt::TapeDevice {
         Recorder() : TapeDevice(-1, "recording-tape") {}
@@ -185,7 +186,210 @@ TEST_CASE("tape requests variable block mode from the st driver",
         }
     } device;
     device.set_variable_block_mode();
-    // <linux/mtio.h>: MTSETBLK is 20; the st driver reads block size 0 as
-    // variable block mode.
-    REQUIRE(device.operations == std::vector<std::pair<int, int>>{{20, 0}});
+    device.space_back_filemarks(1);
+    device.space_back_records(1);
+    // <linux/mtio.h>: MTSETBLK=20, MTBSF=2, MTBSR=4.
+    REQUIRE(device.operations ==
+            std::vector<std::pair<int, int>>{{20, 0}, {2, 1}, {4, 1}});
+}
+
+TEST_CASE("verify_tape_resume_position validates preceding slice and restores "
+          "tape position",
+          "[unit][tape][resume]") {
+    struct SimulatedTape : mt::TapeDevice {
+        SimulatedTape() : TapeDevice(-1, "simulated-tape") {}
+        // files[i] is the list of records before filemark i.
+        std::vector<std::vector<std::vector<std::byte>>> files;
+        size_t fileno = 0;
+        size_t blkno = 0;
+
+        void add_file(std::vector<std::vector<std::byte>> records) {
+            files.push_back(std::move(records));
+        }
+
+        void write_record(const void *data, std::size_t size) override {
+            while (files.size() <= fileno) {
+                files.emplace_back();
+            }
+            if (blkno < files[fileno].size()) {
+                files.resize(fileno + 1);
+                files[fileno].resize(blkno);
+            }
+            auto const *bytes = static_cast<const std::byte *>(data);
+            files[fileno].emplace_back(bytes, bytes + size);
+            ++blkno;
+        }
+
+        mt::MediaRecord read_record() override {
+            if (fileno >= files.size()) {
+                return {mt::RecordEvent::end, {}, fileno, device_path()};
+            }
+            if (blkno >= files[fileno].size()) {
+                size_t const ended = fileno++;
+                blkno = 0;
+                return {mt::RecordEvent::filemark, {}, ended, device_path()};
+            }
+            return {mt::RecordEvent::record, files[fileno][blkno++], fileno,
+                    device_path()};
+        }
+
+        void do_mtop(int op, int count) override {
+            switch (op) {
+            case mt::MTREW:
+                fileno = 0;
+                blkno = 0;
+                return;
+            case mt::MTFSF:
+                if (fileno + static_cast<size_t>(count) > files.size()) {
+                    throw mt::Error(device_path(), "MTFSF", EIO);
+                }
+                fileno += static_cast<size_t>(count);
+                blkno = 0;
+                return;
+            case mt::MTBSF:
+                if (fileno < static_cast<size_t>(count)) {
+                    throw mt::Error(device_path(), "MTBSF", EIO);
+                }
+                fileno -= static_cast<size_t>(count);
+                blkno = files[fileno].size();
+                return;
+            case mt::MTFSR:
+                if (fileno >= files.size() ||
+                    blkno + static_cast<size_t>(count) > files[fileno].size()) {
+                    throw mt::Error(device_path(), "MTFSR", EIO);
+                }
+                blkno += static_cast<size_t>(count);
+                return;
+            case mt::MTBSR:
+                if (fileno >= files.size() ||
+                    blkno < static_cast<size_t>(count)) {
+                    throw mt::Error(device_path(), "MTBSR", EIO);
+                }
+                blkno -= static_cast<size_t>(count);
+                return;
+            case mt::MTWEOF:
+                if (blkno != files[fileno].size()) {
+                    throw mt::Error(device_path(), "MTWEOF", EIO);
+                }
+                ++fileno;
+                blkno = 0;
+                return;
+            default:
+                throw mt::Error(device_path(), "mtop", ENOTSUP);
+            }
+        }
+
+        mt::Status status() override {
+            long gstat = mt::GMT_ONLINE;
+            if (fileno == 0 && blkno == 0) {
+                gstat |= mt::GMT_BOT;
+            }
+            if (fileno >= files.size() && blkno == 0) {
+                gstat |= mt::GMT_EOD;
+            }
+            return mt::Status(0, 0, 0, gstat, 0, static_cast<int>(fileno),
+                              static_cast<int>(blkno));
+        }
+    };
+
+    auto make_frame = [](const std::string &uuid, uint64_t vol, uint64_t slice,
+                         uint64_t gseq, uint64_t flags,
+                         neotape::ChannelType ch =
+                             neotape::ChannelType::CH_CONTENT) {
+        neotape::FrameHeader h;
+        h.channel_type = ch;
+        h.volume_block_size_kib = 4;
+        h.archive_uuid = uuid;
+        h.archive_label = "resume-guard";
+        h.payload_kind = neotape::PayloadKind::PAX;
+        h.volume_seq_num = vol;
+        h.slice_seq_num = slice;
+        h.global_frame_seq_num = gseq;
+        h.channel_frame_seq_num = 0;
+        h.frame_payload_size =
+            ch == neotape::ChannelType::ARCHIVE_END
+                ? 0U
+                : ((flags & neotape::frame_flag_end) != 0
+                       ? 16U
+                       : (4096U - neotape::fixed_header_size));
+        h.flags = flags;
+        std::vector<std::byte> rec(4096, std::byte{0});
+        auto copy_hdr = [&](const neotape::HeaderBytes &hb) {
+            std::ranges::transform(hb, rec.begin(),
+                                   [](uint8_t b) { return std::byte{b}; });
+        };
+        copy_hdr(neotape::serialize_frame_header(h));
+        h.frame_hash = neotape::compute_frame_hash(
+            reinterpret_cast<const uint8_t *>(rec.data()), rec.size());
+        copy_hdr(neotape::serialize_frame_header(h));
+        return rec;
+    };
+
+    std::string const uuid = "00000000-0000-4000-8000-000000000555";
+    std::string const other_uuid = "00000000-0000-4000-8000-000000000999";
+
+    neotape::FrameHeader resume_slice1;
+    resume_slice1.archive_uuid = uuid;
+    resume_slice1.volume_seq_num = 1;
+    resume_slice1.slice_seq_num = 1;
+    resume_slice1.global_frame_seq_num = 2;
+
+    SECTION("accepts valid slice 0 END boundary and restores cursor") {
+        SimulatedTape tape;
+        tape.add_file({make_frame(uuid, 1, 0, 0, 0),
+                       make_frame(uuid, 1, 0, 1, neotape::frame_flag_end)});
+        tape.add_file({make_frame(uuid, 1, 1, 2, 0)});
+        tape.fileno = 1;
+        tape.blkno = 0;
+
+        REQUIRE_NOTHROW(
+            neotape::verify_tape_resume_position(tape, resume_slice1));
+        REQUIRE(tape.fileno == 1);
+        REQUIRE(tape.blkno == 0);
+        // Writing the resumed frame overwrites from tape file 1 blkno 0.
+        auto const replacement = make_frame(uuid, 1, 1, 2, neotape::frame_flag_end);
+        tape.write_record(replacement.data(), replacement.size());
+        REQUIRE(tape.files[1].size() == 1);
+    }
+
+    SECTION("rejects mid-file position, wrong slice, missing END, seq gap, and wrong UUID") {
+        SimulatedTape tape;
+        tape.add_file({make_frame(uuid, 1, 0, 1, neotape::frame_flag_end)});
+        tape.fileno = 0;
+        tape.blkno = 1;
+        REQUIRE_THROWS(neotape::verify_tape_resume_position(tape, resume_slice1));
+
+        tape.blkno = 0; // BOT on volume 1 for slice 1
+        REQUIRE_THROWS(neotape::verify_tape_resume_position(tape, resume_slice1));
+
+        neotape::FrameHeader resume_vol2 = resume_slice1;
+        resume_vol2.volume_seq_num = 2;
+        REQUIRE_NOTHROW(neotape::verify_tape_resume_position(tape, resume_vol2));
+
+        // Partial slice 0 (no END)
+        tape.files = {{make_frame(uuid, 1, 0, 1, 0)}};
+        tape.fileno = 1;
+        REQUIRE_THROWS(neotape::verify_tape_resume_position(tape, resume_slice1));
+
+        // Wrong slice / seq gap / wrong UUID
+        tape.files = {{make_frame(uuid, 1, 0, 0, neotape::frame_flag_end)}};
+        REQUIRE_THROWS(neotape::verify_tape_resume_position(tape, resume_slice1));
+
+        tape.files = {{make_frame(other_uuid, 1, 0, 1, neotape::frame_flag_end)}};
+        REQUIRE_THROWS(neotape::verify_tape_resume_position(tape, resume_slice1));
+    }
+
+    SECTION("accepts foreign BOT recovery bundle before slice 0") {
+        SimulatedTape tape;
+        tape.add_file({std::vector<std::byte>(4096, std::byte{0x41})});
+        tape.fileno = 1;
+        tape.blkno = 0;
+
+        neotape::FrameHeader slice0;
+        slice0.archive_uuid = uuid;
+        slice0.volume_seq_num = 1;
+        slice0.slice_seq_num = 0;
+        slice0.global_frame_seq_num = 0;
+        REQUIRE_NOTHROW(neotape::verify_tape_resume_position(tape, slice0));
+    }
 }

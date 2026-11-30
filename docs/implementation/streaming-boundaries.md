@@ -8,8 +8,8 @@ CLI and streaming refactor; its work log is in git history.
 - Bounded asynchronous output with ACK-based retention and back-pressure.
 - Writer exit codes 0/1/2/3 and the archiver's mbuffer-style progress line.
 - `TapeDevice` keeps the positioning the tools use (rewind, space to EOD,
-  forward filemarks and records). `RecordSink` narrows streaming writes
-  only; it does not remove media control.
+  forward/backward filemarks and records). `RecordSink` narrows streaming
+  writes only; it does not remove media control.
 - `neotape-scan` reads only the first record of each tape file, and
   `neotape-dump` copies without validation.
 - Mechanisms are shared; validation and reporting policy stay with each tool.
@@ -32,13 +32,16 @@ waiters and a blocked socket receiver. Successful write is not a new durability
 guarantee: tape/spool persistence semantics remain those of the existing backend.
 Progress snapshots in the writer are taken under one state lock.
 
-`TapeDevice` keeps only the positioning the tools use: `rewind`,
-`space_to_eod`, `space_fwd` (filemarks) and `space_fwd_records`.
-Resuming an interrupted archive does not use them: the operator positions the
-medium and `neotape-write --resume-mode` writes from there, while the archiver
-restores identity and sequence state from its resume file (see the
-[CLI reference](cli-tooling.md#resuming-an-interrupted-archive)). Resume
-granularity is the slice; there is no checkpoint inside a slice.
+`TapeDevice` keeps the positioning the tools use: `rewind`,
+`space_to_eod`, `space_fwd` (filemarks), `space_fwd_records`,
+`space_back_filemarks`, and `space_back_records`. Before committing writes under
+`--resume-mode` (unless `--force` is given), `verify_tape_resume_position` /
+`verify_spool_resume_position` inspects the preceding record (`MTBSF 1` →
+`MTBSR 1` → `read_record` → `MTFSF 1` on tape) and restores the cursor before
+writing slice `N`, while the archiver restores identity and sequence state from
+its resume file (see the [CLI
+reference](cli-tooling.md#resuming-an-interrupted-archive)). Resume granularity
+is the slice; there is no checkpoint inside a slice.
 
 Tape readers start at the current position; `RecordReader` never rewinds.
 

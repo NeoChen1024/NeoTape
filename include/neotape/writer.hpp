@@ -2,6 +2,8 @@
 
 #include "neotape/signature.hpp"
 #include "neotape/tape.hpp"
+#include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 
@@ -29,10 +31,19 @@ struct WriteResult {
     uint64_t final_global_seq;
 };
 
+// Inspect preceding media state before committing resumed slice writes.
+void verify_tape_resume_position(mt::TapeDevice &device,
+                                 const FrameHeader &first_frame);
+void verify_spool_resume_position(const std::filesystem::path &spool_root,
+                                  const FrameHeader &first_frame);
+
 // Throws on failure. One output thread owns every record write and ACK,
 // including archive_end; the receiver owns validation and bounded enqueueing.
-WriteResult write_volume(int socket, RecordSink &sink,
-                         const std::vector<SignifyPublicKey> &keys,
-                         size_t output_buffer_size);
+// `before_first_write`, if set, runs once after validating the first frame and
+// before any record is queued for writing.
+WriteResult
+write_volume(int socket, RecordSink &sink,
+             const std::vector<SignifyPublicKey> &keys, size_t output_buffer_size,
+             std::function<void(const FrameHeader &)> before_first_write = {});
 
 } // namespace neotape

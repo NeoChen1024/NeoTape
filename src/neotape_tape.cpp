@@ -253,8 +253,12 @@ void TapeDevice::do_mtop(int op, int count) {
     }
     NEOTAPE_DEBUG("[tape {}] mtop op={} count={} done\n", device_path_, op,
                   count);
-    if (op == MTFSF)
+    if (op == MTFSF && count > 0) {
         file_num_ += static_cast<uint64_t>(count);
+    } else if (op == MTBSF && count > 0) {
+        uint64_t const back = static_cast<uint64_t>(count);
+        file_num_ = file_num_ > back ? file_num_ - back : 0;
+    }
 }
 
 // -- positioning -------------------------------------------------------
@@ -274,6 +278,8 @@ void TapeDevice::space_to_eod() {
 }
 void TapeDevice::space_fwd(int count) { do_mtop(MTFSF, count); }
 void TapeDevice::space_fwd_records(int count) { do_mtop(MTFSR, count); }
+void TapeDevice::space_back_filemarks(int count) { do_mtop(MTBSF, count); }
+void TapeDevice::space_back_records(int count) { do_mtop(MTBSR, count); }
 
 // -- markers -----------------------------------------------------------
 

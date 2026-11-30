@@ -107,6 +107,8 @@ class TapeDevice {
     void space_to_eod();
     void space_fwd(int count = 1);
     void space_fwd_records(int count = 1);
+    void space_back_filemarks(int count = 1);
+    void space_back_records(int count = 1);
 
     // -- markers -------------------------------------------------------
 

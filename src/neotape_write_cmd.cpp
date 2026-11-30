@@ -53,6 +53,7 @@ struct Options {
     // Write from the current position; the operator has positioned the
     // medium after the last complete slice.
     bool resume_mode = false;
+    bool force = false;
     std::optional<fs::path> recovery_bundle;
     std::optional<uint64_t> recovery_bundle_block_size;
     size_t output_buffer_size = 256ULL * 1024 * 1024;
@@ -94,6 +95,7 @@ void usage(const char *prog) {
                         "       -t|--target <tape:/dev/nst0|spool:./dir|null>\n"
                         "       [-k|--verify-pubkey <file.pub>]...\n"
                         "       [-e|--erase | -a|--append | -c|--resume-mode]\n"
+                        "       [-F|--force]\n"
                         "       [-R|--recovery-bundle <tar>]\n"
                         "       [-r|--recovery-bundle-block-size <SIZE>] "
                         "(default 256K)\n"
@@ -111,6 +113,7 @@ Options parse_args(int argc, char **argv) {
         {"erase", no_argument, nullptr, 'e'},
         {"append", no_argument, nullptr, 'a'},
         {"resume-mode", no_argument, nullptr, 'c'},
+        {"force", no_argument, nullptr, 'F'},
         {"recovery-bundle", required_argument, nullptr, 'R'},
         {"recovery-bundle-block-size", required_argument, nullptr, 'r'},
         {"output-buffer-size", required_argument, nullptr, 'B'},
@@ -122,7 +125,7 @@ Options parse_args(int argc, char **argv) {
 
     Options opts;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "s:t:eacR:r:B:m:dk:h", long_opts,
+    while ((c = getopt_long(argc, argv, "s:t:eacFR:r:B:m:dk:h", long_opts,
                             nullptr)) != -1) {
         try {
             switch (c) {
@@ -140,6 +143,9 @@ Options parse_args(int argc, char **argv) {
                 break;
             case 'c':
                 opts.resume_mode = true;
+                break;
+            case 'F':
+                opts.force = true;
                 break;
             case 'R':
                 opts.recovery_bundle = fs::path(optarg);
@@ -184,6 +190,9 @@ Options parse_args(int argc, char **argv) {
     if (opts.erase + opts.append + opts.resume_mode > 1) {
         usage_error(
             "--erase, --append, and --resume-mode are mutually exclusive");
+    }
+    if (opts.force && !opts.resume_mode) {
+        usage_error("--force requires --resume-mode");
     }
     if ((opts.append || opts.resume_mode) && opts.recovery_bundle.has_value()) {
         usage_error("--recovery-bundle cannot be used with --append or "
@@ -472,8 +481,20 @@ int main(int argc, char **argv) {
 
         neotape::RecordSink sink(output.get(), opts.max_volume_bytes,
                                  recovery_bundle_bytes);
-        auto result = neotape::write_volume(fd, sink, verify_keys,
-                                            opts.output_buffer_size);
+        std::function<void(const neotape::FrameHeader &)> before_first_write;
+        if (opts.resume_mode && !opts.force) {
+            before_first_write = [&](const neotape::FrameHeader &first_frame) {
+                if (opts.target.kind == TargetLocator::tape) {
+                    neotape::verify_tape_resume_position(*output, first_frame);
+                } else if (opts.target.kind == TargetLocator::spool) {
+                    neotape::verify_spool_resume_position(opts.target.path,
+                                                          first_frame);
+                }
+            };
+        }
+        auto result = neotape::write_volume(
+            fd, sink, verify_keys, opts.output_buffer_size,
+            std::move(before_first_write));
         // Surface deferred physical-tape close errors before reporting either
         // successful completion or a clean volume-change checkpoint.
         if (output && opts.target.kind == TargetLocator::tape)
