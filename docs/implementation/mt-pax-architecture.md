@@ -191,7 +191,10 @@ frame. New consumers of the plan or the catalog must stream it the same way.
 
 `PlanReader` keeps one set of paths: the entries of the current slice that have
 a link count. `PlanReader` needs this set to check hardlink targets. The set is
-empty again at each slice start.
+empty again at each slice start. `--metadata-buffer-size` limits the set.
+`PlanReader` counts the path and 128 bytes for each entry of the set.
+`neotape-plan` counts more than that for each entry of a slice, so a plan is
+readable with the limit of its planner.
 
 ## Shutdown sequence
 

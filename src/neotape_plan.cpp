@@ -440,14 +440,40 @@ NulLfRecord read_nul_lf_record(std::istream &input, std::string &text) {
     return next == '\n' ? NulLfRecord::record : NulLfRecord::malformed;
 }
 
-PlanReader::PlanReader(const std::filesystem::path &path)
-    : file_(path, std::ios::binary), input_(file_), path_(path) {
+PlanReader::PlanReader(const std::filesystem::path &path,
+                       PlanReaderOptions options)
+    : file_(path, std::ios::binary), input_(file_), path_(path),
+      options_(std::move(options)) {
     if (!file_)
         throw std::runtime_error("open plan: " + path.string());
 }
 
-PlanReader::PlanReader(std::istream &input, std::filesystem::path name)
-    : input_(input), path_(std::move(name)) {}
+PlanReader::PlanReader(std::istream &input, std::filesystem::path name,
+                       PlanReaderOptions options)
+    : input_(input), path_(std::move(name)), options_(std::move(options)) {}
+
+void PlanReader::note_link_target(const PlannedEntry &entry) {
+    if (slice_unchecked_)
+        return;
+    if (slice_link_target_bytes_ < options_.metadata_buffer_size) {
+        slice_link_target_bytes_ +=
+            plan_link_target_overhead + entry.path.size();
+        slice_link_targets_.insert(entry.path);
+        return;
+    }
+    if (!options_.on_unchecked_slice)
+        throw std::runtime_error(std::format(
+            "slice {} has more hardlink targets than the metadata buffer of "
+            "{} bytes can hold; use a larger --metadata-buffer-size",
+            entry.slice, options_.metadata_buffer_size));
+    slice_unchecked_ = true;
+    slice_link_targets_ = {};
+    slice_link_target_bytes_ = 0;
+    if (!reported_unchecked_) {
+        reported_unchecked_ = true;
+        options_.on_unchecked_slice(entry.slice);
+    }
+}
 
 std::optional<PlanRecord> PlanReader::next() {
     std::string record;
@@ -493,15 +519,19 @@ std::optional<PlanRecord> PlanReader::next() {
             apply_sub_record(entry, sub_kind, sub_record);
         }
 
-        if (previous_ && entry.slice != previous_->slice)
+        if (previous_ && entry.slice != previous_->slice) {
             slice_link_targets_.clear();
+            slice_link_target_bytes_ = 0;
+            slice_unchecked_ = false;
+        }
         if (entry.kind == 'h') {
-            if (!slice_link_targets_.contains(entry.link_target))
+            if (!slice_unchecked_ &&
+                !slice_link_targets_.contains(entry.link_target))
                 throw std::runtime_error(
                     "hardlink target is not an earlier entry of the slice "
                     "that has a link count");
         } else if (entry.nlink > 1) {
-            slice_link_targets_.insert(entry.path);
+            note_link_target(entry);
         }
 
         previous_ = entry;

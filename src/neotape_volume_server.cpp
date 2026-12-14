@@ -486,6 +486,11 @@ VolumeServerSummary run_volume_server(const VolumeServerOptions &opts,
             uint64_t const committed_after = state.next_unacked_global_frame();
             summary.committed_frames = committed_after - opts.first_global_seq;
 
+            // A producer that failed sends no archive_end, so no later
+            // connection can complete the archive.
+            if (!result.archive_complete)
+                check_producer_error();
+
             if (result.archive_complete) {
                 if (result.volume_committed) {
                     ++summary.committed_volumes;

@@ -1498,7 +1498,10 @@ PaxWriteResult write_pax(const PaxWriterOptions &opts,
 
     try {
         if (opts.plan_path) {
-            PlanReader records(*opts.plan_path);
+            PlanReader records(
+                *opts.plan_path,
+                {.metadata_buffer_size = opts.plan_metadata_buffer_size,
+                 .on_unchecked_slice = {}});
             while (auto record = records.next()) {
                 if (record->chdir_dir) {
                     if (chdir(record->chdir_dir->c_str()) != 0)

@@ -240,6 +240,102 @@ TEST_CASE("planner accepts an absolute source only with the base directory /",
     }
 }
 
+TEST_CASE("plan readers apply the metadata buffer limit to hardlink targets",
+          "[integration][plan][hardlink]") {
+    TemporaryDirectory temporary;
+    fs::path const input = temporary.path() / "input";
+    fs::path const plan = temporary.path() / "plan";
+    fs::create_directory(input);
+    // 40 files with two names each: 40 hardlink targets.
+    constexpr int files = 40;
+    for (int i = 0; i < files; ++i) {
+        fs::path const first = input / std::format("f{:02}-a", i);
+        std::ofstream(first) << "content of file " << i << '\n';
+        fs::create_hard_link(first, input / std::format("f{:02}-b", i));
+    }
+
+    SECTION("a plan is readable with the limit of its planner") {
+        // 8 KiB of planner metadata holds only some of the 80 entries, so
+        // the planner cuts the slices by this limit.
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_PLAN, "-C", input.string(), "-o",
+                            plan.string(), "-m", "8K", "."}},
+            30s));
+        REQUIRE(read_file(plan).find("/1/0/") != std::string::npos);
+        fs::path const prefix = temporary.path() / "slice-";
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_MT_PAX, "--plan", plan.string(),
+                            "--slice-output-prefix", prefix.string(), "-m",
+                            "8K"}},
+            30s));
+        fs::path const output = temporary.path() / "output";
+        for (int slice = 0;; ++slice) {
+            fs::path const pax =
+                temporary.path() / std::format("slice-{:06}.pax", slice);
+            if (!fs::exists(pax))
+                break;
+            extract_pax(pax, output);
+        }
+        for (const char *suffix : {"a", "b"})
+            for (int i = 0; i < files; ++i) {
+                std::string const name = std::format("f{:02}-{}", i, suffix);
+                CAPTURE(name);
+                REQUIRE(read_file(output / name) == read_file(input / name));
+            }
+    }
+    SECTION("a limit below the targets of a slice") {
+        // The default planner limit keeps the 40 targets in one slice.
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_PLAN, "-C", input.string(), "-o",
+                            plan.string(), "."}},
+            30s));
+        // The pax writer refuses the plan.
+        fs::path const prefix = temporary.path() / "slice-";
+        auto const writer = Process::run(
+            ProcessOptions{{NEOTAPE_MT_PAX, "--plan", plan.string(),
+                            "--slice-output-prefix", prefix.string(), "-m",
+                            "1K"}},
+            30s);
+        REQUIRE_FALSE(writer.timed_out);
+        REQUIRE(writer.exit_code != 0);
+        // The archiver refuses the plan too, and does not wait for
+        // another writer.
+        fs::path const socket = temporary.path() / "archiver.sock";
+        Process archiver(ProcessOptions{
+            {NEOTAPE_ARCHIVER, "--listen", "unix://" + socket.string(),
+             "--volume-block-size", "4096", "--plan", plan.string(), "-m",
+             "1K"}});
+        REQUIRE(wait_for_unix_socket(socket, archiver, 5s));
+        auto const volume_writer = Process::run(
+            ProcessOptions{{NEOTAPE_WRITE, "--source",
+                            "unix://" + socket.string(), "--target",
+                            "spool:" + (temporary.path() / "volume").string()}},
+            30s);
+        REQUIRE_FALSE(volume_writer.timed_out);
+        REQUIRE(volume_writer.exit_code != 0);
+        ProcessResult const archiver_end = archiver.wait(30s);
+        REQUIRE_FALSE(archiver_end.timed_out);
+        REQUIRE(archiver_end.exit_code == 1);
+        // The listing shows all 81 entries and warns.
+        auto const listing = Process::run(
+            ProcessOptions{{NEOTAPE_CATALOG, "--plan", plan.string(), "--list",
+                            "-m", "1K"}},
+            30s);
+        REQUIRE(listing.exit_code == 0);
+        REQUIRE(std::ranges::count(listing.standard_output, '\n') ==
+                2 * files + 1);
+        REQUIRE(listing.standard_error.find("warning") != std::string::npos);
+        // Without the limit the listing has no warning.
+        auto const plain = Process::run(
+            ProcessOptions{
+                {NEOTAPE_CATALOG, "--plan", plan.string(), "--list"}},
+            30s);
+        REQUIRE(plain.exit_code == 0);
+        REQUIRE(plain.standard_output == listing.standard_output);
+        REQUIRE(plain.standard_error.find("warning") == std::string::npos);
+    }
+}
+
 TEST_CASE("two volumes restore one continuous archive",
           "[integration][restore][multi-volume][socket]") {
     TemporaryDirectory temporary;

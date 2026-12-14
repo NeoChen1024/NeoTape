@@ -4,7 +4,9 @@
 #include "support/temp_directory.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cstdio>
+#include <format>
 #include <fstream>
 #include <sstream>
 
@@ -392,6 +394,68 @@ TEST_CASE("plan reader accepts a hardlink only to an earlier entry of the "
     REQUIRE_THROWS(read_all("/0/0/d//0755/0///0//0////a\0\n"
                             "/0/1/h/l/0644/0///0//0////b\0\n"
                             "/link/a\0\n"s));
+}
+
+TEST_CASE("plan reader limits the hardlink targets of one slice",
+          "[unit][plan]") {
+    // Each target has a path of 1 byte. The limit below is reached when
+    // the reader holds two targets.
+    uint64_t const limit = 2 * (neotape::plan_link_target_overhead + 1);
+    auto target = [](int slice, int file, char name) {
+        return std::format("/{}/{}/f/k/0644/0///0//0////{}", slice, file,
+                           name) +
+               "\0\n/nlink/2\0\n"s;
+    };
+    auto hardlink = [](int slice, int file, char name, char to) {
+        return std::format("/{}/{}/h/l/0644/0///0//0////{}", slice, file,
+                           name) +
+               "\0\n"s + std::format("/link/{}", to) + "\0\n"s;
+    };
+    std::vector<uint64_t> unchecked;
+    auto read_all = [&](const std::string &content, uint64_t size, bool warn) {
+        std::istringstream in(content);
+        neotape::PlanReaderOptions options{.metadata_buffer_size = size,
+                                           .on_unchecked_slice = {}};
+        if (warn)
+            options.on_unchecked_slice = [&](uint64_t slice) {
+                unchecked.push_back(slice);
+            };
+        neotape::PlanReader reader(in, "mem", options);
+        size_t entries = 0;
+        while (auto record = reader.next())
+            entries += record->entry.has_value();
+        return entries;
+    };
+
+    // Two targets in each slice: the count starts again at a slice start.
+    std::string const within = target(0, 0, 'a') + target(0, 1, 'b') +
+                               hardlink(0, 2, 'c', 'b') + target(1, 0, 'a') +
+                               target(1, 1, 'b');
+    REQUIRE(read_all(within, limit, false) == 5);
+    // A third target in slice 0.
+    std::string const over = target(0, 0, 'a') + target(0, 1, 'b') +
+                             target(0, 2, 'c') + hardlink(0, 3, 'd', 'x') +
+                             target(1, 0, 'a') + hardlink(1, 1, 'b', 'a');
+    REQUIRE_THROWS_WITH(read_all(over, limit, false),
+                        Catch::Matchers::ContainsSubstring("metadata buffer"));
+    // One target fits in each limit.
+    REQUIRE(read_all(target(0, 0, 'a') + hardlink(0, 1, 'b', 'a'), 1, false) ==
+            2);
+
+    // A reader that only reports: the hardlink to `x` in slice 0 is not
+    // checked, and slice 1 is checked again.
+    REQUIRE(read_all(over, limit, true) == 6);
+    REQUIRE(unchecked == std::vector<uint64_t>{0});
+    unchecked.clear();
+    REQUIRE_THROWS_WITH(read_all(over + hardlink(1, 2, 'c', 'x'), limit, true),
+                        Catch::Matchers::ContainsSubstring("hardlink target"));
+    // The reader reports the first such slice only.
+    unchecked.clear();
+    REQUIRE(read_all(target(0, 0, 'a') + target(0, 1, 'b') +
+                         target(0, 2, 'c') + target(1, 0, 'a') +
+                         target(1, 1, 'b') + target(1, 2, 'c'),
+                     limit, true) == 6);
+    REQUIRE(unchecked == std::vector<uint64_t>{0});
 }
 
 TEST_CASE("spool filename grammar is 8.3, case-insensitive, and ignores "

@@ -38,6 +38,7 @@ void usage(const char *prog) {
         "       {} -p|--plan <file> -S|--slice-output-prefix <prefix>\n"
         "       [-E|--strict] [-v|-vv] [-P <buffer-percent>]\n"
         "       [-j|--io-thread <N>] [-B|--output-buffer-size <SIZE>]\n"
+        "       [-m|--metadata-buffer-size <SIZE>]\n"
         "SIZE accepts K, M, G, or T binary suffixes (for example 4M or 16G).\n",
         prog, prog);
 }
@@ -49,6 +50,7 @@ CliOptions parse_args(int argc, char **argv) {
         {"io-thread", required_argument, nullptr, 'j'},
         {"output-buffer-size", required_argument, nullptr, 'B'},
         {"plan", required_argument, nullptr, 'p'},
+        {"metadata-buffer-size", required_argument, nullptr, 'm'},
         {"slice-output-prefix", required_argument, nullptr, 'S'},
         {"strict", no_argument, nullptr, 'E'},
         {"verbose", no_argument, nullptr, 'v'},
@@ -58,7 +60,7 @@ CliOptions parse_args(int argc, char **argv) {
 
     CliOptions opts;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "C:f:P:j:B:p:S:Evxh", long_opts,
+    while ((c = getopt_long(argc, argv, "C:f:P:j:B:p:m:S:Evxh", long_opts,
                             nullptr)) != -1) {
         try {
             switch (c) {
@@ -91,6 +93,10 @@ CliOptions parse_args(int argc, char **argv) {
             case 'p':
                 opts.plan_path = fs::path(optarg);
                 opts.writer.plan_path = opts.plan_path;
+                break;
+            case 'm':
+                opts.writer.plan_metadata_buffer_size =
+                    neotape::parse_size(optarg, "metadata buffer size");
                 break;
             case 'S':
                 opts.slice_output_prefix = optarg;

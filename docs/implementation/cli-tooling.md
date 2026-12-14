@@ -267,6 +267,20 @@ reader uses its own working directory. `neotape-plan` rejects a source whose
 plan path does not name the source from that directory. Use `-C /` with an
 absolute source.
 
+`-m, --metadata-buffer-size` limits the plan metadata that `neotape-plan` keeps
+in memory. The default is 256 MiB. `neotape-plan` writes the oldest slice when
+the metadata reaches the limit. If one slice alone reaches the limit,
+`neotape-plan` ends that slice before the slice has its full data size. A
+hardlink whose target is in a slice that is already written becomes a regular
+file entry.
+
+The plan readers have the same option with the same default: `mt-pax --plan`,
+`neotape-archiver --plan` and `neotape-catalog`. A plan reader uses the limit
+for the hardlink targets of one slice. If a plan was made with a larger `-m`,
+give its readers the same value. `mt-pax` and `neotape-archiver` reject a slice
+that is over the limit. `neotape-catalog --list` and `--summary` give one
+warning and do not check the hardlink records of such slices.
+
 `neotape-plan` freezes file permissions, timestamps, ownership, device numbers,
 symlinks, hardlink targets within each slice, file flags, POSIX.1e/NFSv4 ACLs,
 and extended attributes; pass `-H, --hash` to record full-file BLAKE3 digests

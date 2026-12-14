@@ -34,6 +34,7 @@ struct Options {
     bool require_signed = false;
     vector<string> verify_pubkey_paths;
     vector<neotape::SignifyPublicKey> verify_keys;
+    uint64_t metadata_buffer_size = neotape::default_plan_metadata_buffer_size;
 };
 
 void usage(const char *prog) {
@@ -41,6 +42,7 @@ void usage(const char *prog) {
         "usage: {} (-s|--source <spool:./dir|tape:/dev/nst0>)... | "
         "-p|--plan <file>\n"
         "       [-l|--list | -u|--summary] [-o|--output <file>]\n"
+        "       [-m|--metadata-buffer-size <SIZE>]\n"
         "       [-k|--verify-pubkey <file.pub>]... [-S|--require-signed]\n"
         "       [-h|--help]\n"
         "Prints the archive catalog (the plan file) unchanged unless --list\n"
@@ -57,6 +59,7 @@ Options parse_args(int argc, char **argv) {
         {"list", no_argument, nullptr, 'l'},
         {"summary", no_argument, nullptr, 'u'},
         {"output", required_argument, nullptr, 'o'},
+        {"metadata-buffer-size", required_argument, nullptr, 'm'},
         {"verify-pubkey", required_argument, nullptr, 'k'},
         {"require-signed", no_argument, nullptr, 'S'},
         {"help", no_argument, nullptr, 'h'},
@@ -66,7 +69,7 @@ Options parse_args(int argc, char **argv) {
     bool list = false;
     bool summary = false;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "s:p:luo:k:Sh", long_opts, nullptr)) !=
+    while ((c = getopt_long(argc, argv, "s:p:luo:m:k:Sh", long_opts, nullptr)) !=
            -1) {
         switch (c) {
         case 's':
@@ -83,6 +86,14 @@ Options parse_args(int argc, char **argv) {
             break;
         case 'o':
             opts.output_path = optarg;
+            break;
+        case 'm':
+            try {
+                opts.metadata_buffer_size =
+                    neotape::parse_size(optarg, "metadata buffer size");
+            } catch (const std::exception &error) {
+                usage_error(error.what());
+            }
             break;
         case 'k':
             opts.verify_pubkey_paths.emplace_back(optarg);
@@ -171,6 +182,20 @@ void print_summary(neotape::PlanReader &records, std::ostream &output) {
                      total_entries, total_bytes);
 }
 
+// A listing reads no source file, so a slice with more hardlink targets than
+// the limit is shown with a warning and is not an error.
+neotape::PlanReaderOptions reader_options(const Options &opts) {
+    return {.metadata_buffer_size = opts.metadata_buffer_size,
+            .on_unchecked_slice = [limit = opts.metadata_buffer_size](
+                                      uint64_t slice) {
+                neotape::write_diagnostic(format(
+                    "neotape-catalog: warning: slice {} has more hardlink "
+                    "targets than the metadata buffer of {} bytes can hold; "
+                    "the hardlink records of such slices are not checked",
+                    slice, limit));
+            }};
+}
+
 void run(const Options &opts, std::istream &input, const string &input_name,
          std::ostream &output) {
     switch (opts.mode) {
@@ -185,12 +210,12 @@ void run(const Options &opts, std::istream &input, const string &input_name,
         break;
     }
     case OutputMode::list: {
-        neotape::PlanReader records(input, input_name);
+        neotape::PlanReader records(input, input_name, reader_options(opts));
         print_list(records, output);
         break;
     }
     case OutputMode::summary: {
-        neotape::PlanReader records(input, input_name);
+        neotape::PlanReader records(input, input_name, reader_options(opts));
         print_summary(records, output);
         break;
     }

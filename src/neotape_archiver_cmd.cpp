@@ -57,6 +57,7 @@ void usage(const char *prog) {
         "       [-C <dir>] [-P <percent>] [-j|--io-thread <N>]\n"
         "       [-B|--output-buffer-size <SIZE>] [-p|--plan <file>]\n"
         "       [-w|--plan-write-mode no|slice0] [-E|--strict]\n"
+        "       [-m|--metadata-buffer-size <SIZE>]\n"
         "       [-f|--resume-file <file>]\n"
         "       [-r|--retention-frame-count <N>]\n"
         "       [-k|--sign-secret-key <file.sec>]\n"
@@ -76,6 +77,7 @@ Options parse_args(int argc, char **argv) {
         {"buffer-percent", required_argument, nullptr, 'P'},
         {"io-thread", required_argument, nullptr, 'j'},
         {"output-buffer-size", required_argument, nullptr, 'B'},
+        {"metadata-buffer-size", required_argument, nullptr, 'm'},
         {"plan", required_argument, nullptr, 'p'},
         {"retention-frame-count", required_argument, nullptr, 'r'},
         {"strict", no_argument, nullptr, 'E'},
@@ -91,7 +93,7 @@ Options parse_args(int argc, char **argv) {
 
     Options opts;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "l:b:n:T:C:P:j:B:p:w:f:r:dk:K:Evxh",
+    while ((c = getopt_long(argc, argv, "l:b:n:T:C:P:j:B:p:m:w:f:r:dk:K:Evxh",
                             long_opts, nullptr)) != -1) {
         try {
             switch (c) {
@@ -137,6 +139,10 @@ Options parse_args(int argc, char **argv) {
                 break;
             case 'p':
                 opts.pax.plan_path = optarg;
+                break;
+            case 'm':
+                opts.pax.plan_metadata_buffer_size =
+                    neotape::parse_size(optarg, "metadata buffer size");
                 break;
             case 'w':
                 opts.write_plan_catalog = parse_plan_write_mode(optarg);

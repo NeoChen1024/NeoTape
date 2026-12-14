@@ -127,6 +127,20 @@ A reader MUST reject a `<kind> = h` record whose `<target_path>` is not the
 For this check, a reader keeps the `<filepath>` of each entry of the current
 slice that has the `k` sub-entry.
 
+A reader MAY limit the memory that it uses for this check in one slice. The
+limit MUST allow a minimum of one `<filepath>`. If a slice needs more than the
+limit, the reader acts as follows:
+
+- A reader that produces an archive from the plan MUST reject the plan.
+- A reader that only shows the records MAY continue. It then MUST give a
+  warning, and it does not check the `h` records of the remaining part of that
+  slice.
+
+A planner SHOULD end a slice before the plan metadata of the slice is larger
+than the limit of the planner. A reader with the same limit can then read each
+slice of that planner. The default limit of `neotape-plan` and of the readers
+is 256 MiB.
+
 ## Ordering and Structural Validation
 
 Unsigned integer fields (`slice`, `file_num`, `size`, `uid`, `gid`, device

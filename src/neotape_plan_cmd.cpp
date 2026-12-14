@@ -58,7 +58,7 @@ using ArchiveEntryHandle =
 
 struct Options {
     uint64_t slice_size = 64ULL * 1024 * 1024 * 1024;
-    uint64_t metadata_buffer_size = 256ULL * 1024 * 1024;
+    uint64_t metadata_buffer_size = neotape::default_plan_metadata_buffer_size;
     bool one_file_system = false;
     bool hash_files = false;
     bool verbose = false;
@@ -749,6 +749,12 @@ class NameCache {
 uint64_t string_heap_bytes(const string &s) {
     return s.size() <= 15 ? 0 : s.size();
 }
+
+// A plan reader with the same limit must be able to read each slice. The
+// reader counts plan_link_target_overhead and the path for an entry with a
+// link count. This count must not be more than the count below, which has
+// sizeof(EntryMeta) and each path of more than 15 bytes.
+static_assert(sizeof(EntryMeta) >= neotape::plan_link_target_overhead + 15);
 
 uint64_t entry_allocated_bytes(const EntryMeta &entry) {
     uint64_t bytes = sizeof(EntryMeta);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "neotape/plan.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -19,6 +21,8 @@ struct PaxChunk {
 struct PaxWriterOptions {
     std::vector<std::string> sources;
     std::optional<std::filesystem::path> plan_path;
+    // Plan mode: the limit of the plan reader for one slice.
+    uint64_t plan_metadata_buffer_size = default_plan_metadata_buffer_size;
     // Plan mode: emit only slices from this one on.
     uint64_t first_slice = 0;
     int verbose = 0;

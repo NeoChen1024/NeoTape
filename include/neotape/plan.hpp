@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <istream>
 #include <optional>
 #include <string>
@@ -73,22 +74,51 @@ enum class NulLfRecord {
 NulLfRecord read_nul_lf_record(std::istream &input, std::string &text);
 
 // A record ends in NUL LF. Pathnames are bytes, including embedded LF and '/'.
+// The default limit for the plan metadata of one slice that a planner or a
+// plan reader keeps in memory.
+inline constexpr uint64_t default_plan_metadata_buffer_size =
+    256ULL * 1024 * 1024;
+// The bytes that a plan reader counts for one hardlink target, in addition
+// to its path. A planner counts more than this for each entry, so a reader
+// with the limit of the planner can read each plan of that planner.
+inline constexpr uint64_t plan_link_target_overhead = 128;
+
+struct PlanReaderOptions {
+    // Limit for the hardlink targets of one slice. A slice is over the limit
+    // if the reader already holds this many bytes when one more target
+    // arrives, so one target always fits.
+    uint64_t metadata_buffer_size = default_plan_metadata_buffer_size;
+    // If empty, the reader rejects a slice that is over the limit. If set,
+    // the reader does not check the hardlink records of the rest of such a
+    // slice, and calls this for the first such slice.
+    std::function<void(uint64_t slice)> on_unchecked_slice;
+};
+
 class PlanReader {
   public:
-    explicit PlanReader(const std::filesystem::path &path);
+    explicit PlanReader(const std::filesystem::path &path,
+                        PlanReaderOptions options = {});
     // Read from a caller-owned stream; `name` labels it in error messages.
-    PlanReader(std::istream &input, std::filesystem::path name);
+    PlanReader(std::istream &input, std::filesystem::path name,
+               PlanReaderOptions options = {});
     std::optional<PlanRecord> next();
 
   private:
     std::ifstream file_;
     std::istream &input_;
+    void note_link_target(const PlannedEntry &entry);
+
     std::filesystem::path path_;
+    PlanReaderOptions options_;
     uint64_t record_num_ = 0;
     std::optional<PlannedEntry> previous_;
     // Paths of the entries of the current slice that have a link count.
     // Only these entries can be the target of a hardlink record.
     std::unordered_set<std::string> slice_link_targets_;
+    uint64_t slice_link_target_bytes_ = 0;
+    // The current slice is over the limit and its hardlinks are not checked.
+    bool slice_unchecked_ = false;
+    bool reported_unchecked_ = false;
 };
 void write_plan_record(FILE *output, const PlanRecord &record);
 } // namespace neotape
