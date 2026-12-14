@@ -70,11 +70,8 @@ struct FrameValidator {
     //
     // `frame` comes from check_frame(data, size); `data` is hashed into
     // `logical_frame_hash` for replay comparison and `archive_digest`.
-    // `allow_bad_hash` admits a metadata frame whose hash failed for state
-    // tracking only (restore-mode advisory metadata).
     std::optional<std::string> validate(const CheckedFrame &frame,
-                                        const uint8_t *data,
-                                        bool allow_bad_hash = false);
+                                        const uint8_t *data);
 
     // Restore-mode policy: a metadata-only frame_hash mismatch (and any
     // resulting archive_digest mismatch at archive_end) is downgraded to a

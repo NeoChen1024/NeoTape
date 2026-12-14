@@ -3,6 +3,7 @@
 #include "neotape/closable_queue.hpp"
 #include "neotape/frame_builder.hpp"
 #include "neotape/signature.hpp"
+#include "neotape/socket_util.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +22,30 @@ struct VolumeRecord {
     ArchiveEndSummary end_summary{};
 };
 
-using VolumeRecordQueue = ClosableQueue<VolumeRecord>;
+// The queue from the producer of an archive to the volume server. The server
+// has one thread for a connection, so it must wait for the next record and
+// for its client in one call: wait_ready() does that with a descriptor that
+// the producer side signals.
+class VolumeRecordQueue {
+  public:
+    explicit VolumeRecordQueue(std::size_t max_size = 0);
+
+    // Returns false if the queue is closed.
+    bool push(VolumeRecord record);
+    std::optional<VolumeRecord> pop();
+    void close();
+
+    // Returns true when pop() does not block: a record is present or the
+    // queue is closed. Returns false when `fd` is readable, at end of file
+    // or in error before that. One consumer only.
+    bool wait_ready(int fd);
+
+  private:
+    void signal();
+
+    ClosableQueue<VolumeRecord> queue_;
+    FdGuard changed_; // eventfd: readable after a push or a close
+};
 
 // Producer side: hand records to the server. Throws once the server has
 // stopped consuming.

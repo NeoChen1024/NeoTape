@@ -108,6 +108,7 @@ if(BUILD_TESTING)
         NEOTAPE_DD="${NEOTAPE_DD_EXECUTABLE}"
     )
     neotape_integration_test(test_restore_integration test_restore_integration.cpp)
+    target_link_libraries(test_restore_integration PRIVATE neotape_frame_builder)
     target_compile_definitions(test_restore_integration PRIVATE
         NEOTAPE_BSDTAR="${NEOTAPE_BSDTAR_EXECUTABLE}"
     )

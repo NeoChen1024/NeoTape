@@ -14,7 +14,7 @@ All NeoTape records use a single unified 512-byte fixed header. The final 32 byt
 | Field                      | datatype       | size (in bytes) | Requirement | Notes                                                                                                      |
 | -------------------------- | -------------- | --------------- | ----------- | ---------------------------------------------------------------------------------------------------------- |
 | `magic`                  | `char[8]`    | 8               | MUST        | Fixed NeoTape identifier: `NeoTape\0`.                                                                    |
-| `header_version`         | `uint8`      | 1               | MUST        | Currently `1`; bump on layout-breaking changes.                                                           |
+| `header_version`         | `uint8`      | 1               | MUST        | Currently `1`.                                                                                             |
 | `channel_type`           | `uint8_enum` | 1               | MUST        | Frame role. See [Channel Types](#channel-types).                                                             |
 | `volume_block_size_kib`  | `uint16`     | 2               | MUST        | Record size for the entire archive, encoded in KiB.                                                               |
 | `archive_uuid`           | `nt_uuid`    | 37              | MUST        | NUL-terminated UUID string.                                                                                |

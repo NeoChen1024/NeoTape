@@ -274,14 +274,6 @@ neotape::PlanTimestamp timestamp_from_timespec(const struct timespec &ts) {
     };
 }
 
-bool unsigned_bytes_less(string_view a, string_view b) {
-    return std::lexicographical_compare(
-        reinterpret_cast<const unsigned char *>(a.data()),
-        reinterpret_cast<const unsigned char *>(a.data() + a.size()),
-        reinterpret_cast<const unsigned char *>(b.data()),
-        reinterpret_cast<const unsigned char *>(b.data() + b.size()));
-}
-
 ArchiveReadHandle make_disk_reader() {
     ArchiveReadHandle disk(archive_read_disk_new(), archive_read_free);
     if (!disk) {
@@ -458,7 +450,7 @@ void populate_extended_metadata(archive *disk, const struct stat &st,
         std::ranges::sort(
             meta.xattrs, [](const neotape::PlanXattr &a,
                             const neotape::PlanXattr &b) {
-                return unsigned_bytes_less(a.name, b.name);
+                return neotape::plan_xattr_name_less(a.name, b.name);
             });
         auto last = std::unique(meta.xattrs.begin(), meta.xattrs.end(),
                                 [](const neotape::PlanXattr &a,
@@ -579,6 +571,8 @@ LstatResult stat_entry(size_t index, const fs::path &path,
         return r;
     }
     populate_extended_metadata(disk, st, path, meta, r.warning);
+    // A file with more than one link is hashed by SlicePacker::add, which
+    // knows whether the entry becomes a hardlink record without a hash.
     if (hash_files && kind == 'f' && st.st_nlink <= 1) {
         meta.blake3_hex = compute_file_blake3(path, r.warning);
     }
@@ -805,6 +799,11 @@ void emit_slice(const SlicePlan &slice, const Options &opts, uint64_t slice_num,
                         .acl_default_text = e.acl_default_text,
                         .acl_nfs4_text = e.acl_nfs4_text,
                         .xattrs = e.xattrs,
+                        // A directory always has more links than one, and
+                        // no hardlink record names it.
+                        .nlink = e.kind == 'd' || e.kind == 'h'
+                                     ? 1
+                                     : static_cast<uint64_t>(e.nlink),
                     },
             });
     }
@@ -910,7 +909,9 @@ class SlicePacker {
             }
         }
 
-        if (opts_.hash_files && entry.kind == 'f' && entry.blake3_hex.empty()) {
+        // The scan hashed the files with one link. This entry has more and
+        // is the first of its inode in the slice.
+        if (opts_.hash_files && entry.kind == 'f' && entry.nlink > 1) {
             string hash_warn;
             entry.blake3_hex =
                 compute_file_blake3(entry.source_path, hash_warn);

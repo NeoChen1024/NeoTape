@@ -33,9 +33,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -63,10 +65,6 @@ struct ArchiveStats {
     std::atomic<uint64_t> input_bytes{0};
     std::atomic<uint64_t> output_bytes{0};
     std::atomic<uint64_t> walked_entries{0};
-};
-
-struct Result {
-    std::vector<std::byte> bytes; // empty is a valid skipped/warned entry
 };
 
 struct EntryHandle {
@@ -113,6 +111,22 @@ struct FileReadPolicy {
     bool strict = false;
     uint64_t expected_size = 0;
     string expected_blake3_hex;
+    // The plan gives the file two or more links, so later hardlink entries
+    // of the slice can name it.
+    bool has_other_links = false;
+};
+
+// A planned regular file with other links that is not in the archive: its
+// entry and how it was to be read.
+struct LeftOutFile {
+    EntryHandle entry;
+    FileReadPolicy policy;
+};
+
+struct Result {
+    std::vector<std::byte> bytes; // empty is a valid skipped/warned entry
+    // Set when a planned regular file did not get into the archive.
+    std::optional<LeftOutFile> left_out;
 };
 
 struct PipelineWorkItem {
@@ -124,7 +138,8 @@ struct PipelineWorkItem {
 enum class PipelineOrderKind : uint8_t {
     InlineBytes,
     WorkerResult,
-    LargeEntry
+    LargeEntry,
+    PlannedHardlink
 };
 
 struct PipelineOrderItem {
@@ -382,6 +397,13 @@ string verbose_line(archive_entry *entry) {
                   entry_timestamp(entry), entry_display_path(entry));
 }
 
+// Opens the source of a regular-file entry for reading, or returns -1 after a
+// warning (an exception in strict mode).
+//
+// The entry kind comes from the plan or from an earlier lstat, so the path
+// can name something else by now. Only a regular file is accepted: a symlink
+// would store the content of another file under this entry's name, a FIFO
+// would block the open, and a device would never reach end of file.
 int open_entry_file(archive_entry *entry, const FileReadPolicy &policy) {
     const char *src = archive_entry_sourcepath(entry);
     if (src == nullptr) {
@@ -393,15 +415,43 @@ int open_entry_file(archive_entry *entry, const FileReadPolicy &policy) {
         }
         return -1;
     }
-    int const fd = open(src, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        string const msg = format("open {}: {}",
-                                  escape_bytes_for_diagnostic(src),
-                                  std::strerror(errno));
+    auto reject = [&](const char *reason) {
+        string const msg =
+            format("open {}: {}", escape_bytes_for_diagnostic(src), reason);
         if (policy.strict) {
             throw std::runtime_error("pax: " + msg);
         }
         write_diagnostic("pax: warning: " + msg);
+        return -1;
+    };
+
+    int const flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY;
+    // O_NONBLOCK keeps a FIFO or a device from blocking the open. It has no
+    // effect on reads from a regular file.
+    int fd = open(src, flags | O_NONBLOCK);
+    if (fd < 0 && errno == EWOULDBLOCK) {
+        // A lease on a regular file makes a non-blocking open fail instead
+        // of waiting for the holder. Wait for it, but only for a path that
+        // lstat reports as a regular file.
+        struct stat st {};
+        if (lstat(src, &st) == 0 && S_ISREG(st.st_mode)) {
+            fd = open(src, flags);
+        } else {
+            errno = EWOULDBLOCK;
+        }
+    }
+    if (fd < 0) {
+        return reject(std::strerror(errno));
+    }
+    struct stat st {};
+    if (fstat(fd, &st) != 0) {
+        int const saved = errno;
+        close(fd);
+        return reject(std::strerror(saved));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return reject("not a regular file");
     }
     return fd;
 }
@@ -762,7 +812,9 @@ vector<std::byte> serialize_entry(archive_entry *entry, int fd,
 
 // ====================== Streaming to BB1 ====================
 
-void stream_large_entry(BBSink &sink, archive_entry *entry, int fd,
+// Returns false when libarchive rejected the header with a warning; the
+// entry is then not in the archive.
+bool stream_large_entry(BBSink &sink, archive_entry *entry, int fd,
                         const FileReadPolicy &policy) {
     sink.drop_mode = false;
     auto const writer = make_pax_writer();
@@ -775,7 +827,7 @@ void stream_large_entry(BBSink &sink, archive_entry *entry, int fd,
         sink.drop_mode = true;
         sink.accum.clear();
         archive_write_close(a);
-        return;
+        return false;
     }
     if (!sink.accum.empty() && !flush_sink(sink)) {
         throw std::runtime_error("pax: streaming output buffer closed");
@@ -783,6 +835,7 @@ void stream_large_entry(BBSink &sink, archive_entry *entry, int fd,
 
     sink.drop_mode = true;
     archive_write_close(a);
+    return true;
 }
 
 // ====================== Worker Main ==========================
@@ -824,16 +877,18 @@ void pipeline_worker_main(ClosableQueue<PipelineWorkItem> &work_queue,
         }
         try {
             int const fd = open_entry_file(item->entry.get(), item->read_policy);
-            if (fd < 0) {
-                if (!results.put(item->seq, Result{{}})) {
-                    return;
-                }
-                continue;
+            vector<std::byte> bytes;
+            if (fd >= 0) {
+                bytes =
+                    serialize_entry(item->entry.get(), fd, item->read_policy);
+                close(fd);
             }
-            vector<std::byte> bytes =
-                serialize_entry(item->entry.get(), fd, item->read_policy);
-            close(fd);
-            if (!results.put(item->seq, Result{std::move(bytes)})) {
+            Result result{std::move(bytes), {}};
+            if (result.bytes.empty() && item->read_policy.has_other_links) {
+                result.left_out = LeftOutFile{std::move(item->entry),
+                                              std::move(item->read_policy)};
+            }
+            if (!results.put(item->seq, std::move(result))) {
                 return;
             }
         } catch (...) {
@@ -863,10 +918,72 @@ bool emit_bytes_to_bb1(BBSink &sink, vector<std::byte> bytes,
     return true;
 }
 
+// The planned regular files of one slice that have other links and are not
+// in the archive, by archive path. `replacement` is the path of the entry
+// that took the place of the file; it is empty until an entry did.
+struct AbsentFile {
+    EntryHandle entry;
+    FileReadPolicy policy;
+    string replacement;
+};
+using AbsentFiles = std::unordered_map<string, AbsentFile>;
+
+void record_absent(AbsentFiles &absent, EntryHandle entry,
+                   FileReadPolicy policy) {
+    string path = archive_entry_pathname(entry.get());
+    absent.try_emplace(std::move(path),
+                       AbsentFile{std::move(entry), std::move(policy), {}});
+}
+
+// Writes a planned hardlink entry. Returns false if the output is closed.
+//
+// The target of a planned hardlink entry is an earlier regular file of the
+// same slice. If that file is not in the archive, an extraction of the slice
+// cannot make the link. The first such entry that can be read is then stored
+// as a regular file. It is the same file on disk as the target, so it gets
+// the planned metadata, size and hash of the target: a hardlink record of a
+// plan has no xattrs, ACLs or file flags of its own. The later entries name
+// that entry as their target.
+bool emit_planned_hardlink(BBSink &sink, PipelineOrderItem &item,
+                           AbsentFiles &absent) {
+    archive_entry *link = item.entry.get();
+    auto const found = absent.find(archive_entry_hardlink(link));
+    if (found == absent.end()) {
+        return emit_bytes_to_bb1(sink, serialize_entry(link, -1), true);
+    }
+    AbsentFile &target = found->second;
+    if (!target.replacement.empty()) {
+        archive_entry_copy_hardlink(link, target.replacement.c_str());
+        return emit_bytes_to_bb1(sink, serialize_entry(link, -1), true);
+    }
+
+    archive_entry *file = target.entry.get();
+    string const link_path = archive_entry_pathname(link);
+    copy_pathname(file, link_path);
+    archive_entry_copy_sourcepath(file, link_path.c_str());
+    int const fd = open_entry_file(file, target.policy);
+    if (fd < 0) {
+        return true;
+    }
+    bool const written = stream_large_entry(sink, file, fd, target.policy);
+    close(fd);
+    if (written) {
+        target.replacement = link_path;
+        target.entry.reset();
+        write_diagnostic(
+            format("pax: warning: {} is stored as a regular file because its "
+                   "hardlink target {} is not in the archive",
+                   escape_bytes_for_diagnostic(target.replacement),
+                   escape_bytes_for_diagnostic(found->first)));
+    }
+    return true;
+}
+
 void pipeline_serializer_main(ClosableQueue<PipelineWorkItem> &work_queue,
                               ClosableQueue<PipelineOrderItem> &order_queue,
                               ResultStore<Result> &results, BBSink &bb1_sink,
                               PipelineCancel &cancel) {
+    AbsentFiles absent;
     for (;;) {
         auto item = order_queue.pop();
         if (!item.has_value()) {
@@ -885,6 +1002,10 @@ void pipeline_serializer_main(ClosableQueue<PipelineWorkItem> &work_queue,
                     keep_running = false;
                     break;
                 }
+                if (result->left_out) {
+                    record_absent(absent, std::move(result->left_out->entry),
+                                  std::move(result->left_out->policy));
+                }
                 keep_running =
                     emit_bytes_to_bb1(bb1_sink, std::move(result->bytes), true);
                 break;
@@ -892,13 +1013,21 @@ void pipeline_serializer_main(ClosableQueue<PipelineWorkItem> &work_queue,
             case PipelineOrderKind::LargeEntry: {
                 int const fd =
                     open_entry_file(item->entry.get(), item->read_policy);
+                bool written = false;
                 if (fd >= 0) {
-                    stream_large_entry(bb1_sink, item->entry.get(), fd,
-                                       item->read_policy);
+                    written = stream_large_entry(bb1_sink, item->entry.get(),
+                                                 fd, item->read_policy);
                     close(fd);
+                }
+                if (!written && item->read_policy.has_other_links) {
+                    record_absent(absent, std::move(item->entry),
+                                  std::move(item->read_policy));
                 }
                 break;
             }
+            case PipelineOrderKind::PlannedHardlink:
+                keep_running = emit_planned_hardlink(bb1_sink, *item, absent);
+                break;
             }
             if (!keep_running) {
                 return;
@@ -1017,6 +1146,16 @@ class PaxPipeline {
         return order_queue_.push(std::move(item));
     }
 
+    // A planned hardlink entry is serialized in archive order, because what
+    // it becomes depends on whether its target got into the archive.
+    bool enqueue_hardlink(uint64_t seq, EntryHandle entry) {
+        PipelineOrderItem item;
+        item.kind = PipelineOrderKind::PlannedHardlink;
+        item.seq = seq;
+        item.entry = std::move(entry);
+        return order_queue_.push(std::move(item));
+    }
+
     void finish_input() {
         work_queue_.close();
         order_queue_.close();
@@ -1130,6 +1269,15 @@ void dispatch_entry_to_pipeline(const Options &opts, ArchiveStats &stats,
         write_diagnostic(verbose_line(entry.get()));
     } else if (opts.verbose > 0) {
         write_diagnostic(format("a {}", entry_display_path(entry.get())));
+    }
+
+    if (read_policy.planned && archive_entry_hardlink(entry.get()) != nullptr) {
+        if (!pipeline.enqueue_hardlink(next_seq++, std::move(entry))) {
+            pipeline.rethrow_if_failed();
+            throw std::runtime_error(
+                "pax pipeline closed while enqueueing hardlink entry");
+        }
+        return;
     }
 
     if (!needs_open) {
@@ -1367,7 +1515,8 @@ PaxWriteResult write_pax(const PaxWriterOptions &opts,
                     FileReadPolicy{.planned = true,
                                    .strict = opts.strict,
                                    .expected_size = entry.size,
-                                   .expected_blake3_hex = entry.blake3_hex});
+                                   .expected_blake3_hex = entry.blake3_hex,
+                                   .has_other_links = entry.nlink > 1});
             }
             if (opts.first_slice > 0 && !slices.active())
                 throw std::runtime_error(

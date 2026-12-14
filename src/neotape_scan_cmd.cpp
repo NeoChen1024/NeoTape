@@ -53,7 +53,9 @@ string source_display(const SourceLocator &source) {
 }
 
 struct Options {
-    SourceLocator source;
+    // More than one source is valid only with --resume-output: the volumes
+    // of one archive in order.
+    vector<SourceLocator> sources;
     bool verbose = false;
     std::optional<fs::path> resume_output;
 };
@@ -71,8 +73,9 @@ struct ArchiveEntry {
 
 void usage(const char *prog) {
     std::cerr << format("usage: {} -s|--source <spool:./dir|tape:/dev/nst0>\n"
-                        "       [-r|--resume-output <file>] [-v|--verbose] "
-                        "[-h|--help]\n",
+                        "       [-r|--resume-output <file> [-s <next volume>] "
+                        "...]\n"
+                        "       [-v|--verbose] [-h|--help]\n",
                         prog);
 }
 
@@ -89,7 +92,7 @@ Options parse_args(int argc, char **argv) {
     while ((c = getopt_long(argc, argv, "s:r:vh", long_opts, nullptr)) != -1) {
         switch (c) {
         case 's':
-            opts.source = parse_media(optarg);
+            opts.sources.push_back(parse_media(optarg));
             break;
         case 'r':
             opts.resume_output = optarg;
@@ -107,8 +110,16 @@ Options parse_args(int argc, char **argv) {
         }
     }
 
-    if (opts.source.kind == SourceLocator::none) {
+    if (opts.sources.empty()) {
         usage_error("--source is required");
+    }
+    for (const SourceLocator &source : opts.sources) {
+        if (source.kind == SourceLocator::none) {
+            usage_error("--source is required");
+        }
+    }
+    if (opts.sources.size() > 1 && !opts.resume_output) {
+        usage_error("more than one --source needs --resume-output");
     }
     if (optind != argc) {
         usage_error("unexpected positional arguments");
@@ -175,75 +186,109 @@ vector<string> scan_tape_source(const string &path, bool verbose,
     return issues;
 }
 
-// Full-record scan used only when rebuilding a resume file, so cumulative
-// content bytes and the linear archive_digest chain at each slice boundary
-// match what the archiver recorded.
+// Full-record scan used only when rebuilding a resume file. A resume point
+// holds the content byte count and the archive_digest chain state before its
+// slice. Both are sums over every frame from global frame 0, so the sources
+// are the volumes of the archive in order, and one validator follows the
+// logical stream across them.
 template <typename Handler>
 vector<string>
-scan_for_resume(const SourceLocator &source, bool verbose,
+scan_for_resume(const vector<SourceLocator> &sources, bool verbose,
                 std::optional<FrameHeader> &resume_first,
                 vector<neotape::ResumePoint> &resume_points,
                 std::optional<uint64_t> &resume_archive_end, Handler &&handle) {
     vector<string> issues;
-    neotape::RecordReader reader(source);
     neotape::FrameValidator validator;
-    bool saw_frame = false;
-    bool first_in_file = true;
+    bool seeded = false;
     std::optional<uint64_t> last_slice;
-    for (;;) {
-        auto record = reader.next();
-        if (record.event == neotape::RecordEvent::end)
-            break;
-        if (record.event == neotape::RecordEvent::filemark) {
-            first_in_file = true;
-            continue;
-        }
-        const auto *data =
-            reinterpret_cast<const uint8_t *>(record.record.data());
-        if (!saw_frame && !neotape::has_frame_magic(data, record.record.size())) {
-            if (verbose && first_in_file)
-                std::cout << format("Tapefile #{}: non-NeoTape prefix\n",
-                                    record.file_num);
-            reader.skip_file();
-            first_in_file = true;
-            continue;
-        }
-        neotape::CheckedFrame checked;
-        try {
-            checked = neotape::check_frame(data, record.record.size());
-        } catch (const std::exception &e) {
-            issues.push_back(format("tapefile #{} ({}): {}", record.file_num,
-                                    record.source_name, e.what()));
-            first_in_file = false;
-            continue;
-        }
-        if (!saw_frame) {
-            validator.seed_for_stream_start(checked.header);
-            saw_frame = true;
-        }
-        if (first_in_file) {
-            handle(FirstFrame{record.file_num, checked.header});
-            first_in_file = false;
-        }
+    for (const SourceLocator &source : sources) {
+        std::cout << format("Source: {}\n", source_display(source));
+        neotape::RecordReader reader(source);
+        validator.begin_connection();
+        // A recovery bundle or other foreign tape file can precede the
+        // frames on every volume.
+        bool saw_frame_on_volume = false;
+        bool first_in_file = true;
+        for (;;) {
+            auto record = reader.next();
+            if (record.event == neotape::RecordEvent::end)
+                break;
+            if (record.event == neotape::RecordEvent::filemark) {
+                first_in_file = true;
+                continue;
+            }
+            const auto *data =
+                reinterpret_cast<const uint8_t *>(record.record.data());
+            if (!saw_frame_on_volume &&
+                !neotape::has_frame_magic(data, record.record.size())) {
+                if (verbose && first_in_file)
+                    std::cout << format("Tapefile #{}: non-NeoTape prefix\n",
+                                        record.file_num);
+                reader.skip_file();
+                first_in_file = true;
+                continue;
+            }
+            saw_frame_on_volume = true;
+            neotape::CheckedFrame checked;
+            try {
+                checked = neotape::check_frame(data, record.record.size());
+            } catch (const std::exception &e) {
+                issues.push_back(format("tapefile #{} ({}): {}",
+                                        record.file_num, record.source_name,
+                                        e.what()));
+                first_in_file = false;
+                continue;
+            }
+            if (!seeded) {
+                if (checked.header.global_frame_seq_num != 0)
+                    throw std::runtime_error(format(
+                        "--resume-output needs the archive from its first "
+                        "frame, but {} starts at global frame {}; give the "
+                        "volumes in order with one --source each",
+                        source_display(source),
+                        checked.header.global_frame_seq_num));
+                validator.seed_for_stream_start(checked.header);
+                seeded = true;
+            }
+            if (first_in_file) {
+                handle(FirstFrame{record.file_num, checked.header});
+                first_in_file = false;
+            }
 
-        uint64_t const content_before = validator.observed_content_bytes;
-        neotape::Hash const digest_before = validator.observed_archive_digest;
-        if (auto err = validator.validate(checked, data)) {
-            issues.push_back(format("tapefile #{} ({}): {}", record.file_num,
-                                    record.source_name, *err));
-            continue;
-        }
-        if (validator.last_was_replay)
-            continue;
+            uint64_t const content_before = validator.observed_content_bytes;
+            neotape::Hash const digest_before =
+                validator.observed_archive_digest;
+            if (auto err = validator.validate(checked, data)) {
+                issues.push_back(format("tapefile #{} ({}): {}",
+                                        record.file_num, record.source_name,
+                                        *err));
+                continue;
+            }
+            const FrameHeader &header = checked.header;
+            if (validator.last_was_replay) {
+                // The archiver records the volume on which the first frame
+                // of a slice was acknowledged. A copy on a later volume
+                // means that the acknowledgement of the earlier copy did
+                // not arrive.
+                if (!resume_points.empty() &&
+                    resume_points.back().global_seq ==
+                        header.global_frame_seq_num)
+                    resume_points.back().volume = header.volume_seq_num;
+                continue;
+            }
 
-        const FrameHeader &header = checked.header;
-        if (!resume_first)
-            resume_first = header;
-        if (header.channel_type == neotape::ChannelType::ARCHIVE_END) {
-            resume_archive_end = header.global_frame_seq_num;
-        } else {
-            if (header.slice_seq_num > 0 &&
-                (!last_slice || header.slice_seq_num != *last_slice)) {
+            if (!resume_first)
+                resume_first = header;
+            if (header.channel_type == neotape::ChannelType::ARCHIVE_END) {
+                resume_archive_end = header.global_frame_seq_num;
+                continue;
+            }
+            // The first frame of a slice is the first frame of a channel in
+            // it. Later channels of the same slice also start at 0.
+            bool const new_slice =
+                !last_slice || header.slice_seq_num != *last_slice;
+            if (new_slice && header.slice_seq_num > 0 &&
+                header.channel_frame_seq_num == 0) {
                 resume_points.push_back({
                     .slice = header.slice_seq_num,
                     .global_seq = header.global_frame_seq_num,
@@ -358,17 +403,20 @@ int do_scan(const Options &opts) {
 
     vector<string> issues;
 
-    std::cout << format("Source: {}\n", source_display(opts.source));
     if (opts.resume_output) {
-        issues = scan_for_resume(opts.source, opts.verbose, resume_first,
+        issues = scan_for_resume(opts.sources, opts.verbose, resume_first,
                                  resume_points, resume_archive_end,
                                  handle_first_frame);
-    } else if (opts.source.kind == SourceLocator::spool) {
-        issues =
-            scan_spool_source(fs::path(opts.source.path), handle_first_frame);
     } else {
-        issues = scan_tape_source(opts.source.path, opts.verbose,
-                                  handle_first_frame);
+        const SourceLocator &source = opts.sources.front();
+        std::cout << format("Source: {}\n", source_display(source));
+        if (source.kind == SourceLocator::spool) {
+            issues =
+                scan_spool_source(fs::path(source.path), handle_first_frame);
+        } else {
+            issues = scan_tape_source(source.path, opts.verbose,
+                                      handle_first_frame);
+        }
     }
 
     if (opts.resume_output && issues.empty())

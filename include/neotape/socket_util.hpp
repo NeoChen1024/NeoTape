@@ -33,6 +33,10 @@ int create_listener(const std::string &addr);
 // Throws std::runtime_error on failure.  Returns the connected fd.
 int connect_to_server(const std::string &addr);
 
+// Whether a read on `fd` returns at once: data, end of stream or an error is
+// pending. Does not wait.
+bool socket_readable(int fd);
+
 // Send an error message over a TCP/UDS connection.
 void send_error(int client, const char *text);
 

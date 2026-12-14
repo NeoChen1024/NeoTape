@@ -56,25 +56,16 @@ TEST_CASE("UTC ISO-8601 formatting and parsing stay independent of locale",
     REQUIRE(neotape::format_utc_iso8601(-1) == "1969-12-31T23:59:59Z");
     REQUIRE(neotape::format_utc_iso8601(951782400) == "2000-02-29T00:00:00Z");
     REQUIRE(neotape::format_utc_iso8601(1796070600) == "2026-11-30T20:30:00Z");
-    REQUIRE(neotape::format_created_utc(std::numeric_limits<int64_t>::min()) ==
-            "unspecified");
-    REQUIRE(neotape::format_created_utc(0) == "1970-01-01T00:00:00Z");
 
-    REQUIRE(neotape::parse_created_utc_arg("none") ==
-            std::numeric_limits<int64_t>::min());
-    REQUIRE(neotape::parse_created_utc_arg("0") == 0);
-    REQUIRE(neotape::parse_created_utc_arg("-86400") == -86400);
-    REQUIRE(neotape::parse_created_utc_arg("2026-11-30T20:30:00Z") ==
-            1796070600);
-    REQUIRE(neotape::parse_created_utc_arg("2000-02-29T00:00:00Z") ==
-            951782400);
-
-    // INT64_MIN as a numeric string is reserved for the `none` sentinel.
-    REQUIRE_THROWS(neotape::parse_created_utc_arg("-9223372036854775808"));
+    REQUIRE(neotape::parse_utc_iso8601("2026-11-30T20:30:00Z") == 1796070600);
+    REQUIRE(neotape::parse_utc_iso8601("2000-02-29T00:00:00Z") == 951782400);
+    // Not the ISO-8601 shape: no value, and no error.
+    REQUIRE_FALSE(neotape::parse_utc_iso8601("2026-11-30 20:30:00Z"));
+    REQUIRE_FALSE(neotape::parse_utc_iso8601("0"));
     for (const char *bad : {"2025-02-29T00:00:00Z", "2026-13-01T00:00:00Z",
-                            "2026-11-30 20:30:00Z", "2026-11-30T24:00:00Z"}) {
+                            "2026-11-30T24:00:00Z"}) {
         CAPTURE(bad);
-        REQUIRE_THROWS(neotape::parse_created_utc_arg(bad));
+        REQUIRE_THROWS(neotape::parse_utc_iso8601(bad));
     }
 }
 

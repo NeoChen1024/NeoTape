@@ -10,8 +10,9 @@ CLI and streaming refactor; its work log is in git history.
 - `TapeDevice` keeps the positioning the tools use (rewind, space to EOD,
   forward/backward filemarks and records). `RecordSink` narrows streaming
   writes only; it does not remove media control.
-- `neotape-scan` reads only the first record of each tape file, and
-  `neotape-dump` copies without validation.
+- `neotape-scan` reads only the first record of each tape file. With
+  `--resume-output` it validates every record instead.
+- `neotape-dump` copies without validation.
 - Mechanisms are shared; validation and reporting policy stay with each tool.
 
 ## Module boundaries
@@ -21,9 +22,9 @@ CLI and streaming refactor; its work log is in git history.
 | `writer.hpp` / `write_volume` | Validation, bounded queue, ordered record/filemark/archive-end writes, ACK, terminal result | Authentication before opening media, rewind/append, bundle installation, CLI exit mapping |
 | `RecordSink` | Streaming writes and capacity accounting; null discards through the same session | Tape positioning and ioctl controls remain on the caller-owned `TapeDevice` |
 | `tape.hpp` | `TapeDevice::read_record`: one record, filemark or EOD per call, for a drive or a spool directory; spool writing with ENOSPC as EOT | Archive validation, salvage policy, display |
-| `media.hpp` | Media locators, spool name grammar and ordering, `RecordReader` (opens the device for reading, tape-file skip) | Scan still reads only the first header per spool file |
+| `media.hpp` | Media locators, spool name grammar and ordering, `RecordReader` (opens the device for reading, tape-file skip) | Without `--resume-output`, scan reads only the first header per spool file |
 | `progress.hpp` | Timer lifetime, rates, count formatting and buffer ratio | Tool-specific mbuffer renderers and final diagnostics |
-| `plan.hpp` | NUL-LF framing, Plan v2 metadata codec, per-slice hardlink target checks | Traversal, slice packing, filesystem metadata collection |
+| `plan.hpp` | NUL-LF framing, Plan v2 metadata codec | Traversal, slice packing, hardlink scope, filesystem metadata collection |
 | Pax archive session | Common resource cleanup, ordered slice pipeline, source discrepancy policy (`--strict`), end marker | Planned input builds deterministic headers from the plan; directory traversal uses `archive_read_disk` + link resolution |
 
 The writer output thread is the sole ACK owner. A successfully written final
@@ -36,11 +37,11 @@ Progress snapshots in the writer are taken under one state lock.
 `space_to_eod`, `space_fwd` (filemarks), `space_fwd_records`,
 `space_back_filemarks`, and `space_back_records`. Before committing writes under
 `--resume-mode` (unless `--force` is given), `verify_tape_resume_position` /
-`verify_spool_resume_position` inspects the preceding record (`MTBSF 1` →
-`MTBSR 1` → `read_record` → `MTFSF 1` on tape) and restores the cursor before
-writing slice `N`, while the archiver restores identity and sequence state from
-its resume file (see the [CLI
-reference](cli-tooling.md#resuming-an-interrupted-archive)). Resume granularity
+`verify_spool_resume_position` inspects the records around the position. On
+tape it then returns to the start of the tape file and confirms the reported
+position. The archiver restores identity and sequence state from its resume
+file. The [CLI reference](cli-tooling.md#position-check) lists the accepted
+positions. Resume granularity
 is the slice; there is no checkpoint inside a slice.
 
 Tape readers start at the current position; `RecordReader` never rewinds.

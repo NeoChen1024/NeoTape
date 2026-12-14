@@ -11,6 +11,7 @@
 namespace {
 namespace fs = std::filesystem;
 using neotape::test::TemporaryDirectory;
+using namespace std::string_literals;
 
 std::string frame_bytes() {
     neotape::FrameHeader header;
@@ -171,6 +172,7 @@ TEST_CASE("plan v2 codec encodes and validates sub-entries and hardlinks",
     file.path = "dir/main.c";
     file.fflags_text = "nodump";
     file.xattrs = {{"user.z", std::string("1\0", 2)}, {"user.a", ""}};
+    file.nlink = 2;
 
     neotape::PlannedEntry hlink;
     hlink.slice = 0;
@@ -202,17 +204,17 @@ TEST_CASE("plan v2 codec encodes and validates sub-entries and hardlinks",
     }
 
     // Verify independent canonical wire representation (sorted xattr order,
-    // canonical ext order 'fx', mode 0644, omitted unset fields).
+    // canonical ext order 'kfx', mode 0644, omitted unset fields).
     std::ifstream raw(path, std::ios::binary);
     std::string raw_bytes((std::istreambuf_iterator<char>(raw)), {});
     std::string const expected_file_rec =
-        std::string("/0/1/f/fx/0644/1234/1718400000.500000000/0/1000/alice/"
+        std::string("/0/1/f/kfx/0644/1234/1718400000.500000000/0/1000/alice/"
                     "1000/staff//") +
         std::string(64, 'a') +
-        std::string("/dir/main.c\0\n"
-                    "/fflags/nodump\0\n"
-                    "/xattr/757365722e61:/757365722e7a:3100\0\n",
-                    68);
+        "/dir/main.c\0\n"
+        "/nlink/2\0\n"
+        "/fflags/nodump\0\n"
+        "/xattr/757365722e61:/757365722e7a:3100\0\n"s;
     REQUIRE(raw_bytes.find(expected_file_rec) != std::string::npos);
 
     neotape::PlanReader reader(path);
@@ -221,12 +223,14 @@ TEST_CASE("plan v2 codec encodes and validates sub-entries and hardlinks",
     auto r1 = reader.next();
     REQUIRE((r1 && r1->entry && r1->entry->mode == 02755));
     REQUIRE_FALSE(r1->entry->gid.has_value());
+    REQUIRE(r1->entry->nlink == 1);
     REQUIRE(r1->entry->acl_access_text == "user::rwx,group::r-x,other::r-x");
     REQUIRE(r1->entry->acl_default_text == "user::rwx,group::r-x,other::r-x");
     auto r2 = reader.next();
     REQUIRE((r2 && r2->entry));
     REQUIRE(r2->entry->mtime == neotape::PlanTimestamp{1718400000, 500000000});
     REQUIRE(r2->entry->atime == neotape::PlanTimestamp{0, 0});
+    REQUIRE(r2->entry->nlink == 2);
     REQUIRE(r2->entry->xattrs.size() == 2);
     REQUIRE(r2->entry->xattrs[0].name == "user.a");
     REQUIRE(r2->entry->xattrs[0].value.empty());
@@ -240,35 +244,96 @@ TEST_CASE("plan v2 codec encodes and validates sub-entries and hardlinks",
     REQUIRE_FALSE(reader.next().has_value());
 }
 
-TEST_CASE("plan reader rejects invalid ext order, xattr order, and cross-slice "
-          "hardlinks",
+TEST_CASE("plan reader rejects invalid ext order and xattr order",
           "[unit][plan]") {
-    auto make_reader_check = [](const std::string &content) {
+    auto read_all = [](const std::string &content) {
         std::istringstream in(content);
         neotape::PlanReader reader(in, "mem");
         while (reader.next().has_value()) {
         }
     };
+    // Each rejected input differs from the accepted one before it only in
+    // the property under test, so the rejection cannot come from framing.
+    // The `s` suffix keeps the embedded NUL bytes and takes the length from
+    // the literal.
 
-    // Out-of-order ext ('xf' instead of 'fx')
-    REQUIRE_THROWS(make_reader_check(
-        std::string("/0/0/f/xf/0644/0///0//0////a\0\n/xattr/75:01\0\n"
-                    "/fflags/nodump\0\n",
-                    64)));
-    // Missing sub-entry record
-    REQUIRE_THROWS(
-        make_reader_check(std::string("/0/0/f/x/0644/0///0//0////a\0\n", 31)));
-    // Unsorted xattrs ('757365722e62' > '757365722e61')
-    REQUIRE_THROWS(make_reader_check(
-        std::string("/0/0/f/x/0644/0///0//0////a\0\n"
-                    "/xattr/757365722e62:01/757365722e61:02\0\n",
-                    71)));
-    // Cross-slice hardlink (target only in slice 0, hardlink in slice 1)
-    REQUIRE_THROWS(make_reader_check(
-        std::string("/0/0/f//0644/1///0//0////a\0\n"
-                    "/1/0/h/l/0644/0///0//0////b\0\n"
-                    "/link/a\0\n",
-                    65)));
+    // Ext flags in canonical order 'fx', then out of order 'xf'.
+    REQUIRE_NOTHROW(read_all("/0/0/f/fx/0644/0///0//0////a\0\n"
+                             "/fflags/nodump\0\n"
+                             "/xattr/75:01\0\n"s));
+    REQUIRE_THROWS(read_all("/0/0/f/xf/0644/0///0//0////a\0\n"
+                            "/xattr/75:01\0\n"
+                            "/fflags/nodump\0\n"s));
+
+    // Ext flag 'x' with its sub-entry record, then without it.
+    REQUIRE_NOTHROW(read_all("/0/0/f/x/0644/0///0//0////a\0\n"
+                             "/xattr/75:01\0\n"s));
+    REQUIRE_THROWS(read_all("/0/0/f/x/0644/0///0//0////a\0\n"s));
+
+    // Xattr names in ascending byte order, then descending.
+    REQUIRE_NOTHROW(read_all("/0/0/f/x/0644/0///0//0////a\0\n"
+                             "/xattr/757365722e61:02/757365722e62:01\0\n"s));
+    REQUIRE_THROWS(read_all("/0/0/f/x/0644/0///0//0////a\0\n"
+                            "/xattr/757365722e62:01/757365722e61:02\0\n"s));
+}
+
+TEST_CASE("plan reader reads and validates the link count", "[unit][plan]") {
+    auto read_all = [](const std::string &content) {
+        std::istringstream in(content);
+        neotape::PlanReader reader(in, "mem");
+        std::vector<neotape::PlannedEntry> entries;
+        while (auto record = reader.next()) {
+            if (record->entry)
+                entries.push_back(*record->entry);
+        }
+        return entries;
+    };
+    // The records are written by hand from docs/spec/09-plan-metadata.md.
+
+    // A regular file with three links, and a symlink with two links whose
+    // `/nlink/` record follows its `/link/` record.
+    auto const entries = read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                                  "/nlink/3\0\n"
+                                  "/0/1/l/lk/0777/0///0//0////s\0\n"
+                                  "/link/a\0\n"
+                                  "/nlink/2\0\n"
+                                  "/0/2/f//0644/0///0//0////b\0\n"s);
+    REQUIRE(entries.size() == 3);
+    REQUIRE(entries[0].nlink == 3);
+    REQUIRE(entries[1].nlink == 2);
+    REQUIRE(entries[1].link_target == "a");
+    REQUIRE(entries[2].nlink == 1);
+
+    // Each rejected input differs from an accepted one above only in the
+    // property under test.
+    // A count of 1 has no record.
+    REQUIRE_THROWS(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                            "/nlink/1\0\n"s));
+    // The count is a canonical decimal number.
+    REQUIRE_THROWS(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                            "/nlink/03\0\n"s));
+    REQUIRE_THROWS(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                            "/nlink/\0\n"s));
+    // The flag needs its record.
+    REQUIRE_THROWS(read_all("/0/0/f/k/0644/0///0//0////a\0\n"s));
+    // `k` comes after `l`.
+    REQUIRE_THROWS(read_all("/0/0/f//0644/0///0//0////a\0\n"
+                            "/0/1/l/kl/0777/0///0//0////s\0\n"
+                            "/nlink/2\0\n"
+                            "/link/a\0\n"s));
+    // A hardlink record and a directory have no link count.
+    REQUIRE_NOTHROW(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                             "/nlink/2\0\n"
+                             "/0/1/h/l/0644/0///0//0////b\0\n"
+                             "/link/a\0\n"s));
+    REQUIRE_THROWS(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                            "/nlink/2\0\n"
+                            "/0/1/h/lk/0644/0///0//0////b\0\n"
+                            "/link/a\0\n"
+                            "/nlink/2\0\n"s));
+    REQUIRE_NOTHROW(read_all("/0/0/d//0755/0///0//0////d\0\n"s));
+    REQUIRE_THROWS(read_all("/0/0/d/k/0755/0///0//0////d\0\n"
+                            "/nlink/2\0\n"s));
 }
 
 TEST_CASE("spool filename grammar is 8.3, case-insensitive, and ignores "

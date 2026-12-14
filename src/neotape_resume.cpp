@@ -26,11 +26,6 @@ using std::string_view;
 
 constexpr string_view format_record = "/neotape-resume/1";
 
-bool is_lower_hex(string_view text, size_t size) {
-    return text.size() == size &&
-           text.find_first_not_of("0123456789abcdef") == string_view::npos;
-}
-
 [[noreturn]] void throw_errno(const fs::path &path, string_view action) {
     int const saved = errno;
     throw std::runtime_error(format("{} resume file {}: {}", action,
@@ -48,7 +43,7 @@ ResumePoint parse_point(string_view value, const string &where) {
         rest.remove_prefix(slash + 1);
     }
     fields[4] = rest;
-    if (fields[4].size() != 64)
+    if (!is_lower_hex(fields[4], 64))
         throw std::runtime_error(where + ": invalid slice archive digest");
 
     std::vector<uint8_t> const digest_bytes =

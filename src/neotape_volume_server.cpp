@@ -16,8 +16,11 @@
 #include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <system_error>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 
 namespace neotape {
@@ -91,6 +94,60 @@ int process_ack_payload(int client, const VolumeServerOptions &opts,
 }
 
 } // namespace
+
+VolumeRecordQueue::VolumeRecordQueue(std::size_t max_size)
+    : queue_(max_size), changed_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
+    if (changed_.fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "eventfd");
+    }
+}
+
+void VolumeRecordQueue::signal() {
+    // The counter cannot reach its limit, and a full counter is readable
+    // too, so a failed write loses nothing.
+    uint64_t const one = 1;
+    while (::write(changed_.fd, &one, sizeof one) < 0 && errno == EINTR) {
+    }
+}
+
+bool VolumeRecordQueue::push(VolumeRecord record) {
+    if (!queue_.push(std::move(record))) {
+        return false;
+    }
+    signal();
+    return true;
+}
+
+std::optional<VolumeRecord> VolumeRecordQueue::pop() { return queue_.pop(); }
+
+void VolumeRecordQueue::close() {
+    queue_.close();
+    signal();
+}
+
+bool VolumeRecordQueue::wait_ready(int fd) {
+    for (;;) {
+        // Clear the signal before the look at the queue. A change after the
+        // look sets the signal again, so the poll below does not miss it.
+        uint64_t count = 0;
+        while (::read(changed_.fd, &count, sizeof count) < 0 &&
+               errno == EINTR) {
+        }
+        if (queue_.ready()) {
+            return true;
+        }
+        pollfd fds[2] = {{fd, POLLIN, 0}, {changed_.fd, POLLIN, 0}};
+        if (::poll(fds, 2, -1) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::system_error(errno, std::generic_category(), "poll");
+        }
+        if (fds[0].revents != 0) {
+            return false;
+        }
+    }
+}
 
 void push_record(VolumeRecordQueue &queue, VolumeRecord record) {
     if (!queue.push(std::move(record))) {
@@ -179,15 +236,29 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
         }
     };
 
-    auto socket_readable = [&]() -> bool {
-        pollfd pfd{client, POLLIN, 0};
-        for (;;) {
-            int const ready = ::poll(&pfd, 1, 0);
-            if (ready < 0 && errno == EINTR)
-                continue;
-            return ready > 0 &&
-                   (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+    // Accepts the ACKs that are in the receive queue after a send failed.
+    // A writer that fills its volume sends its last ACK and stops reading,
+    // possibly while a frame is in flight to it. Without those ACKs the next
+    // volume starts with records that the previous volume holds. Returns true
+    // if the ACK for archive_end is among them.
+    auto accept_received_acks = [&]() -> bool {
+        try {
+            while (socket_readable(client)) {
+                auto req = neotape::tcp::read_message(client);
+                if (!req.has_value())
+                    return false;
+                if (req->type != MessageType::ack_frame)
+                    continue;
+                int const status = process_ack_payload(
+                    client, opts, state, retention, volume_committed,
+                    archive_end_seq, next_send_seq, req->payload);
+                if (status != 0)
+                    return status > 0;
+            }
+        } catch (const neotape::tcp::ConnectionError &) {
+            // The connection is gone; what arrived before is accepted.
         }
+        return false;
     };
 
     try {
@@ -209,7 +280,7 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
         }
 
         for (;;) {
-            while (socket_readable()) {
+            while (socket_readable(client)) {
                 auto req = neotape::tcp::read_message(client);
                 if (!req.has_value()) {
                     return disconnected();
@@ -263,6 +334,12 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
                     }
                 }
             } else {
+                // A writer that filled its volume closes its sending
+                // direction and waits for this side to close. Without a
+                // record to send, only the read at the top of the loop
+                // sees that.
+                if (!frame_queue.wait_ready(client))
+                    continue;
                 auto next = frame_queue.pop();
                 if (!next.has_value()) {
                     string reason = get_error_text();
@@ -327,6 +404,8 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
     } catch (const neotape::tcp::ConnectionError &e) {
         NEOTAPE_DEBUG("{}: client connection failed: {}\n", opts.log_label,
                       e.what());
+        if (accept_received_acks())
+            return completed();
         return disconnected(e.what());
     }
 

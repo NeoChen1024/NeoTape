@@ -7,6 +7,7 @@
 #include "neotape/writer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <condition_variable>
 #include <cstring>
@@ -14,8 +15,12 @@
 #include <exception>
 #include <fstream>
 #include <mutex>
+#include <optional>
+#include <span>
+#include <string>
 #include <sys/socket.h>
 #include <thread>
+#include <type_traits>
 
 namespace neotape {
 
@@ -176,8 +181,32 @@ void output_records(int fd, RecordSink &sink, Session &state) {
         state.error = error;
     }
     state.cv.notify_all();
-    // Wake a response read when the peer is waiting for an ACK we cannot send.
-    ::shutdown(fd, SHUT_RD);
+    if (error) {
+        // Wake a response read when the peer is waiting for an ACK we cannot
+        // send.
+        ::shutdown(fd, SHUT_RD);
+        return;
+    }
+    // The last ACK is sent. The half-close tells the source so, and the
+    // receiver continues to read until the source closes: see
+    // discard_until_close.
+    std::scoped_lock sock_lock(state.socket_mutex);
+    ::shutdown(fd, SHUT_WR);
+}
+
+// Reads and drops what the source sends after the last ACK, until the source
+// closes the connection. The source can have records in flight that it sent
+// before it read that ACK. If this side closes with those records unread, the
+// connection is reset, and the source can lose the ACKs that it has not read.
+// The next volume then starts with records that are already on this one.
+void discard_until_close(int fd) {
+    std::array<std::byte, 65536> buffer;
+    for (;;) {
+        ssize_t const n = ::read(fd, buffer.data(), buffer.size());
+        if (n > 0 || (n < 0 && errno == EINTR))
+            continue;
+        return;
+    }
 }
 
 void validate_preceding_resume_record(std::span<const std::byte> bytes,
@@ -259,6 +288,176 @@ void validate_preceding_resume_record(std::span<const std::byte> bytes,
     }
 }
 
+// A POSIX ustar header block, which is the first block of a pax archive. The
+// recovery bundle is a pax archive in the first tape file, so this identifies
+// a bundle ahead of the archive.
+bool is_ustar_header(std::span<const std::byte> record) {
+    constexpr size_t block_size = 512;
+    constexpr size_t checksum_offset = 148;
+    constexpr size_t checksum_size = 8;
+    constexpr size_t magic_offset = 257;
+    // "ustar", NUL, then version "00".
+    constexpr std::array<unsigned char, 8> magic{'u', 's', 't', 'a',
+                                                 'r', 0,   '0', '0'};
+    if (record.size() < block_size) {
+        return false;
+    }
+    auto const *block = reinterpret_cast<const unsigned char *>(record.data());
+    if (!std::equal(magic.begin(), magic.end(), block + magic_offset)) {
+        return false;
+    }
+    // The checksum is the byte sum of the block with the checksum field read
+    // as spaces. The field holds it as octal digits.
+    uint32_t sum = 0;
+    for (size_t i = 0; i < block_size; ++i) {
+        bool const in_checksum =
+            i >= checksum_offset && i < checksum_offset + checksum_size;
+        sum += in_checksum ? static_cast<unsigned char>(' ') : block[i];
+    }
+    uint32_t stored = 0;
+    size_t digits = 0;
+    for (size_t i = checksum_offset; i < checksum_offset + checksum_size;
+         ++i) {
+        unsigned char const c = block[i];
+        if (c >= '0' && c <= '7') {
+            stored = stored * 8 + (c - '0');
+            ++digits;
+        } else if (c != ' ' || digits != 0) {
+            break;
+        }
+    }
+    return digits != 0 && stored == sum;
+}
+
+// Returns the tape to block 0 of tape file `fileno` from any position that
+// the resume guard reaches, and confirms the result with the drive status.
+// The next write lands at the tape position, so the guard must not leave the
+// tape anywhere else without saying so.
+void return_to_file_start(mt::TapeDevice &device, int fileno) {
+    std::string detail;
+    try {
+        if (fileno == 0) {
+            device.rewind();
+        } else {
+            int const current = device.status().fileno();
+            if (current < 0) {
+                throw mt::Error(device.device_path(), "tape file number", EIO);
+            }
+            if (current < fileno) {
+                device.space_fwd(fileno - current);
+            } else {
+                device.space_back_filemarks(current - fileno + 1);
+                device.space_fwd(1);
+            }
+        }
+        mt::Status const st = device.status();
+        if (st.fileno() == fileno && st.blkno() == 0) {
+            return;
+        }
+        detail = format("drive reports file {} block {}", st.fileno(),
+                        st.blkno());
+    } catch (const mt::Error &error) {
+        detail = error.what();
+    }
+    throw std::runtime_error(
+        format("tape position is unknown after the resume position check "
+               "({}); the expected position is the start of tape file {}. "
+               "Position the tape again before the next attempt: --force "
+               "writes at the current position",
+               detail, fileno));
+}
+
+// Runs `inspect`, which moves the tape and reads records, then returns the
+// tape to block 0 of tape file `fileno`. The return also runs when `inspect`
+// throws.
+template <typename Inspect>
+auto inspect_and_return(mt::TapeDevice &device, int fileno, Inspect inspect) {
+    std::optional<std::invoke_result_t<Inspect>> result;
+    std::exception_ptr failure;
+    try {
+        result = inspect();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    return_to_file_start(device, fileno);
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    return std::move(*result);
+}
+
+// The start of a volume on tape: the tape files that hold no frame, before
+// the first slice of the volume. These are a recovery bundle, which is a
+// first tape file that begins with a pax header, and then one empty tape
+// file. A writer that does not resume leaves the empty tape file when the
+// first item of the volume is a slice boundary.
+struct VolumeStart {
+    int first_file = 0;     // the tape file after the recovery bundle
+    int last_file = 0;      // the first tape file that is not of the start
+    mt::MediaRecord record; // the first record of tape file `last_file`
+};
+
+VolumeStart read_volume_start(mt::TapeDevice &device) {
+    VolumeStart start;
+    device.rewind();
+    start.record = device.read_record();
+    if (start.record.event == mt::RecordEvent::record &&
+        is_ustar_header(start.record.record)) {
+        device.space_fwd(1);
+        start.first_file = start.last_file = 1;
+        start.record = device.read_record();
+    }
+    if (start.record.event == mt::RecordEvent::filemark) {
+        ++start.last_file;
+        start.record = device.read_record();
+    }
+    return start;
+}
+
+// `next` is the first record after the start of a volume. A slice that
+// continues an archive may start there only if the write destroys nothing
+// else: the medium is blank from there on, or it holds the interrupted copy
+// of the same first frame.
+void validate_volume_start_record(const mt::MediaRecord &next,
+                                  const FrameHeader &first_frame) {
+    if (next.event == mt::RecordEvent::end) {
+        return;
+    }
+    auto mismatch = [&](const std::string &found) {
+        throw std::runtime_error(
+            format("resume position mismatch: the medium {} where slice {} "
+                   "(global_seq {}) is to start; position the tape after the "
+                   "filemark that ends the previous slice (use --force to "
+                   "override)",
+                   found, first_frame.slice_seq_num,
+                   first_frame.global_frame_seq_num));
+    };
+    if (next.event == mt::RecordEvent::filemark) {
+        mismatch("has an empty tape file");
+    }
+    if (!has_frame_magic(next.record.data(), next.record.size())) {
+        mismatch("has data that is not a NeoTape frame");
+    }
+    auto const *raw = reinterpret_cast<const uint8_t *>(next.record.data());
+    std::optional<CheckedFrame> frame;
+    try {
+        frame = check_frame(raw, next.record.size());
+    } catch (const std::exception &error) {
+        mismatch(format("has an unreadable frame ({})", error.what()));
+    }
+    if (!frame->hash_ok) {
+        mismatch("has a frame that fails hash verification");
+    }
+    if (frame->header.archive_uuid != first_frame.archive_uuid) {
+        mismatch(format("has archive {}", frame->header.archive_uuid));
+    }
+    if (frame->header.global_frame_seq_num !=
+        first_frame.global_frame_seq_num) {
+        mismatch(format("has global_seq {} of this archive",
+                        frame->header.global_frame_seq_num));
+    }
+}
+
 void render_progress(Session &state, RateSampler &sampler, size_t capacity) {
     uint64_t input, output, frames, queued;
     FrameHeader last;
@@ -292,9 +491,30 @@ void verify_tape_resume_position(mt::TapeDevice &device,
             "tape is positioned inside a tape file; expected position right "
             "after a filemark (use --force to override)");
     }
-    if (st.bot()) {
-        if (first_frame.slice_seq_num == 0 &&
-            first_frame.global_frame_seq_num == 0) {
+    if (st.fileno() < 0) {
+        throw std::runtime_error(
+            "the drive does not report the tape file number; cannot verify "
+            "resume position (use --force to override)");
+    }
+    // The drive reports block -1 when it does not know the block number,
+    // for example after MTBSF or MTEOM. The check then applies to the start
+    // of the reported tape file, and the tape is left there.
+    int const fileno = st.fileno();
+    bool const starts_archive = first_frame.slice_seq_num == 0 &&
+                                first_frame.global_frame_seq_num == 0;
+    auto inspect = [&](auto movement) {
+        try {
+            return inspect_and_return(device, fileno, movement);
+        } catch (const mt::Error &error) {
+            throw std::runtime_error(
+                format("cannot read the medium around the resume position: {} "
+                       "(use --force to override)",
+                       error.what()));
+        }
+    };
+
+    if (starts_archive) {
+        if (st.bot()) {
             if (!st.eod()) {
                 throw std::runtime_error(
                     "tape at BOT contains existing data; use --erase or "
@@ -302,45 +522,50 @@ void verify_tape_resume_position(mt::TapeDevice &device,
             }
             return;
         }
-        if (first_frame.slice_seq_num > 0 && first_frame.volume_seq_num > 1) {
+    } else if (fileno <= 2) {
+        // A recovery bundle and one empty tape file are two tape files at
+        // most, so a later position is not in the start of the volume.
+        VolumeStart const start =
+            inspect([&] { return read_volume_start(device); });
+        if (fileno <= start.last_file) {
+            if (fileno < start.first_file) {
+                throw std::runtime_error(
+                    "tape is at BOT and begins with a recovery bundle; "
+                    "position the tape after the bundle (use --force to "
+                    "override)");
+            }
+            if (first_frame.volume_seq_num <= 1) {
+                throw std::runtime_error(
+                    format("tape holds no frame before this position, but "
+                           "archiver is resuming slice {} on volume 1 (use "
+                           "--force to override)",
+                           first_frame.slice_seq_num));
+            }
+            validate_volume_start_record(start.record, first_frame);
             return;
         }
-        throw std::runtime_error(
-            format("tape is at BOT, but archiver is resuming slice {} on "
-                   "volume 1 (use --force to override)",
-                   first_frame.slice_seq_num));
     }
 
-    device.space_back_filemarks(1);
-    try {
+    mt::MediaRecord const prev = inspect([&] {
+        device.space_back_filemarks(1);
         device.space_back_records(1);
-    } catch (const mt::Error &) {
-        try {
-            device.space_fwd(1);
-        } catch (...) {
-        }
-        throw std::runtime_error(
-            "preceding tape file has no records; cannot verify resume position "
-            "(use --force to override)");
-    }
-    mt::MediaRecord const prev_rec = device.read_record();
-    device.space_fwd(1);
-    if (prev_rec.event != mt::RecordEvent::record) {
+        return device.read_record();
+    });
+    if (prev.event != mt::RecordEvent::record) {
         throw std::runtime_error(
             "unable to read final record before filemark (use --force to "
             "override)");
     }
-    validate_preceding_resume_record(prev_rec.record, first_frame, true);
+    validate_preceding_resume_record(prev.record, first_frame, true);
 }
 
 void verify_spool_resume_position(const std::filesystem::path &spool_root,
                                   const FrameHeader &first_frame) {
     auto const files = scan_spool_files(spool_root);
+    bool const starts_archive = first_frame.slice_seq_num == 0 &&
+                                first_frame.global_frame_seq_num == 0;
     if (files.empty()) {
-        if ((first_frame.slice_seq_num == 0 &&
-             first_frame.global_frame_seq_num == 0) ||
-            (first_frame.slice_seq_num > 0 &&
-             first_frame.volume_seq_num > 1)) {
+        if (starts_archive || first_frame.volume_seq_num > 1) {
             return;
         }
         throw std::runtime_error(
@@ -350,6 +575,16 @@ void verify_spool_resume_position(const std::filesystem::path &spool_root,
     }
 
     const std::filesystem::path &last_file = files.back();
+    // A writer that does not resume leaves an empty first tape file when the
+    // first item of the volume is a slice boundary. A spool that holds only
+    // this file is at the start of a continuation volume.
+    std::error_code size_error;
+    if (!starts_archive && first_frame.volume_seq_num > 1 &&
+        files.size() == 1 && spool_file_number(last_file) == 0 &&
+        std::filesystem::file_size(last_file, size_error) == 0 &&
+        !size_error) {
+        return;
+    }
     std::ifstream input(last_file, std::ios::binary | std::ios::ate);
     if (!input) {
         throw std::runtime_error(
@@ -440,7 +675,13 @@ write_volume(int fd, RecordSink &sink, const std::vector<SignifyPublicKey> &keys
             if (!message)
                 throw std::runtime_error("unexpected disconnect");
             Pending item;
+            bool discard = false;
             if (message->type == MessageType::tape_eof) {
+                // A filemark is a write, and `before_first_write` checks the
+                // position with the first frame. A resumed writer starts at
+                // a tape file boundary, so a slice boundary before that
+                // frame adds nothing and is not written.
+                discard = before_first_write && !verified_start;
                 item.filemark = true;
             } else if (message->type == MessageType::frame_record) {
                 item.bytes = std::move(message->payload);
@@ -502,6 +743,8 @@ write_volume(int fd, RecordSink &sink, const std::vector<SignifyPublicKey> &keys
                         "received unrequested item from source");
                 }
                 --state.granted_credits;
+                if (discard)
+                    continue;
                 if (!item.filemark) {
                     if (state.slot_limit == 1 &&
                         item.header.channel_type != ChannelType::ARCHIVE_END) {
@@ -540,6 +783,7 @@ write_volume(int fd, RecordSink &sink, const std::vector<SignifyPublicKey> &keys
         std::rethrow_exception(state.error);
     if (receive_error)
         std::rethrow_exception(receive_error);
+    discard_until_close(fd);
     if (state.status == SessionStatus::volume_full)
         return {WriteStatus::volume_full, state.frames,
                 state.last.global_frame_seq_num};

@@ -460,3 +460,25 @@ TEST_CASE("format: replay identity ignores only the volume ordinal",
     REQUIRE(neotape::compute_logical_frame_hash(record.data(), record.size()) ==
             blake3_of(canonical));
 }
+
+TEST_CASE("format: created_utc text forms", "[unit][format]") {
+    // 0x8000000000000000 is the on-media value for an unspecified time.
+    int64_t const unspecified = std::numeric_limits<int64_t>::min();
+    REQUIRE(neotape::created_utc_unspecified == unspecified);
+    REQUIRE(neotape::format_created_utc(unspecified) == "unspecified");
+    REQUIRE(neotape::format_created_utc(0) == "1970-01-01T00:00:00Z");
+
+    REQUIRE(neotape::parse_created_utc_arg("none") == unspecified);
+    REQUIRE(neotape::parse_created_utc_arg("0") == 0);
+    REQUIRE(neotape::parse_created_utc_arg("-86400") == -86400);
+    REQUIRE(neotape::parse_created_utc_arg("2026-11-30T20:30:00Z") ==
+            1796070600);
+
+    // The numeric form of the unspecified value is not a time.
+    REQUIRE_THROWS(neotape::parse_created_utc_arg("-9223372036854775808"));
+    for (const char *bad : {"2025-02-29T00:00:00Z", "2026-11-30 20:30:00Z",
+                            "tomorrow"}) {
+        CAPTURE(bad);
+        REQUIRE_THROWS(neotape::parse_created_utc_arg(bad));
+    }
+}

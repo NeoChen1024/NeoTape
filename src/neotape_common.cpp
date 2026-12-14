@@ -264,6 +264,11 @@ std::vector<uint8_t> hex_decode_lower(string_view text, string_view name) {
     return out;
 }
 
+bool is_lower_hex(string_view text, std::size_t size) {
+    return text.size() == size &&
+           text.find_first_not_of("0123456789abcdef") == string_view::npos;
+}
+
 uint64_t parse_uint(string_view text, string_view name, uint64_t minimum,
                     uint64_t maximum) {
     uint64_t value = 0;
@@ -378,41 +383,29 @@ string format_utc_iso8601(int64_t epoch_seconds) {
                   date.month, date.day, hour, minute, second);
 }
 
-string format_created_utc(int64_t created_utc) {
-    if (created_utc == std::numeric_limits<int64_t>::min()) {
-        return "unspecified";
+std::optional<int64_t> parse_utc_iso8601(string_view text) {
+    if (text.size() != 20 || text[4] != '-' || text[7] != '-' ||
+        text[10] != 'T' || text[13] != ':' || text[16] != ':' ||
+        text[19] != 'Z') {
+        return std::nullopt;
     }
-    return format_utc_iso8601(created_utc);
-}
-
-int64_t parse_created_utc_arg(string_view text) {
-    if (text == "none") {
-        return std::numeric_limits<int64_t>::min();
+    unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (!parse_fixed_digits(text, 0, 4, year) ||
+        !parse_fixed_digits(text, 5, 2, month) ||
+        !parse_fixed_digits(text, 8, 2, day) ||
+        !parse_fixed_digits(text, 11, 2, hour) ||
+        !parse_fixed_digits(text, 14, 2, minute) ||
+        !parse_fixed_digits(text, 17, 2, second) || month < 1 ||
+        month > 12 || day < 1 ||
+        day > days_in_month(static_cast<int64_t>(year), month) ||
+        hour > 23 || minute > 59 || second > 59) {
+        throw std::invalid_argument(
+            format("invalid UTC ISO-8601 timestamp: {}", text));
     }
-    if (text.size() == 20 && text[4] == '-' && text[7] == '-' &&
-        text[10] == 'T' && text[13] == ':' && text[16] == ':' &&
-        text[19] == 'Z') {
-        unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-        if (!parse_fixed_digits(text, 0, 4, year) ||
-            !parse_fixed_digits(text, 5, 2, month) ||
-            !parse_fixed_digits(text, 8, 2, day) ||
-            !parse_fixed_digits(text, 11, 2, hour) ||
-            !parse_fixed_digits(text, 14, 2, minute) ||
-            !parse_fixed_digits(text, 17, 2, second) || month < 1 ||
-            month > 12 || day < 1 ||
-            day > days_in_month(static_cast<int64_t>(year), month) ||
-            hour > 23 || minute > 59 || second > 59) {
-            throw std::invalid_argument(
-                format("invalid UTC ISO-8601 timestamp: {}", text));
-        }
-        int64_t const days = days_from_civil(static_cast<int64_t>(year), month, day);
-        return days * 86400 + static_cast<int64_t>(hour) * 3600 +
-               static_cast<int64_t>(minute) * 60 +
-               static_cast<int64_t>(second);
-    }
-    return parse_int64(text, "created-utc",
-                       std::numeric_limits<int64_t>::min() + 1,
-                       std::numeric_limits<int64_t>::max());
+    int64_t const days = days_from_civil(static_cast<int64_t>(year), month, day);
+    return days * 86400 + static_cast<int64_t>(hour) * 3600 +
+           static_cast<int64_t>(minute) * 60 +
+           static_cast<int64_t>(second);
 }
 
 void ensure_utf8_ctype_locale() {

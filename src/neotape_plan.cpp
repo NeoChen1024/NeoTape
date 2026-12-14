@@ -120,20 +120,17 @@ void validate_blake3_field(string_view field, char kind) {
     if (kind != 'f') {
         throw std::runtime_error("unexpected blake3 digest for non-regular file");
     }
-    if (field.size() != 64) {
-        throw std::runtime_error("invalid blake3 digest length");
-    }
-    for (char const c : field) {
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-            throw std::runtime_error("invalid blake3 digest character");
-        }
+    if (!is_lower_hex(field, 64)) {
+        throw std::runtime_error(
+            "blake3 digest is not 64 lowercase hex characters");
     }
 }
 
 void validate_ext_field(string_view ext, char kind) {
-    constexpr string_view canonical_order = "lfadnx";
+    constexpr string_view canonical_order = "lkfadnx";
     size_t prev_pos = 0;
-    bool has_l = false, has_a = false, has_d = false, has_n = false;
+    bool has_l = false, has_k = false, has_a = false, has_d = false,
+         has_n = false;
     for (size_t i = 0; i < ext.size(); ++i) {
         char const flag = ext[i];
         size_t const pos = canonical_order.find(flag);
@@ -145,12 +142,17 @@ void validate_ext_field(string_view ext, char kind) {
         }
         prev_pos = pos;
         has_l = has_l || flag == 'l';
+        has_k = has_k || flag == 'k';
         has_a = has_a || flag == 'a';
         has_d = has_d || flag == 'd';
         has_n = has_n || flag == 'n';
     }
     if (has_l != (kind == 'h' || kind == 'l')) {
         throw std::runtime_error("ext 'l' flag mismatches entry kind");
+    }
+    if (has_k && (kind == 'h' || kind == 'd')) {
+        throw std::runtime_error(
+            "ext 'k' flag not permitted for hardlinks and directories");
     }
     if (has_d && kind != 'd') {
         throw std::runtime_error("ext 'd' flag only permitted for directories");
@@ -240,14 +242,6 @@ ParsedMainRecord parse_main_record(string_view text) {
     };
 }
 
-bool unsigned_bytes_less(string_view a, string_view b) {
-    return std::lexicographical_compare(
-        reinterpret_cast<const unsigned char *>(a.data()),
-        reinterpret_cast<const unsigned char *>(a.data() + a.size()),
-        reinterpret_cast<const unsigned char *>(b.data()),
-        reinterpret_cast<const unsigned char *>(b.data() + b.size()));
-}
-
 string decode_hex_string(string_view hex, string_view name) {
     vector<uint8_t> const bytes = hex_decode_lower(hex, name);
     return string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
@@ -273,7 +267,7 @@ vector<PlanXattr> parse_xattr_subrecord(string_view payload) {
         if (name.find('\0') != string::npos) {
             throw std::runtime_error("xattr name contains NUL");
         }
-        if (!out.empty() && !unsigned_bytes_less(out.back().name, name)) {
+        if (!out.empty() && !plan_xattr_name_less(out.back().name, name)) {
             throw std::runtime_error("unsorted or duplicate xattr name");
         }
         string value = decode_hex_string(item.substr(colon + 1), "xattr value");
@@ -297,6 +291,18 @@ void apply_sub_record(PlannedEntry &entry, char sub_kind, string_view text) {
             throw std::runtime_error("expected /link/ sub-entry record");
         }
         entry.link_target.assign(text.substr(prefix.size()));
+        return;
+    }
+    case 'k': {
+        constexpr string_view prefix = "/nlink/";
+        if (!text.starts_with(prefix)) {
+            throw std::runtime_error("expected /nlink/ sub-entry record");
+        }
+        entry.nlink =
+            parse_canonical_uint(text.substr(prefix.size()), "link count");
+        if (entry.nlink < 2) {
+            throw std::runtime_error("link count below 2 in /nlink/ record");
+        }
         return;
     }
     case 'f': {
@@ -378,6 +384,9 @@ string build_ext_string(const PlannedEntry &e) {
     if (!e.link_target.empty()) {
         ext.push_back('l');
     }
+    if (e.nlink > 1) {
+        ext.push_back('k');
+    }
     if (!e.fflags_text.empty()) {
         ext.push_back('f');
     }
@@ -410,6 +419,14 @@ string encode_hex_bytes(string_view raw) {
 }
 
 } // namespace
+
+bool plan_xattr_name_less(string_view a, string_view b) {
+    return std::lexicographical_compare(
+        reinterpret_cast<const unsigned char *>(a.data()),
+        reinterpret_cast<const unsigned char *>(a.data() + a.size()),
+        reinterpret_cast<const unsigned char *>(b.data()),
+        reinterpret_cast<const unsigned char *>(b.data() + b.size()));
+}
 
 NulLfRecord read_nul_lf_record(std::istream &input, std::string &text) {
     if (!std::getline(input, text, '\0'))
@@ -462,10 +479,6 @@ std::optional<PlanRecord> PlanReader::next() {
         if (!valid)
             throw std::runtime_error("non-contiguous plan slice or file number");
 
-        if (!previous_ || entry.slice != previous_->slice) {
-            slice_linkable_paths_.clear();
-        }
-
         for (char const sub_kind : parsed.ext) {
             std::string sub_record;
             NulLfRecord const sub_framing =
@@ -478,15 +491,6 @@ std::optional<PlanRecord> PlanReader::next() {
             if (sub_framing != NulLfRecord::record)
                 throw std::runtime_error("unterminated sub-entry plan record");
             apply_sub_record(entry, sub_kind, sub_record);
-        }
-
-        if (entry.kind == 'h') {
-            if (!slice_linkable_paths_.contains(entry.link_target)) {
-                throw std::runtime_error(
-                    "hardlink target has not appeared in current slice");
-            }
-        } else if (entry.kind != 'd') {
-            slice_linkable_paths_.insert(entry.path);
         }
 
         previous_ = entry;
@@ -528,6 +532,9 @@ void write_plan_record(FILE *output, const PlanRecord &record) {
         throw std::invalid_argument("unexpected rdev on non-device plan entry");
     }
     validate_blake3_field(e.blake3_hex, e.kind);
+    if (e.nlink == 0) {
+        throw std::invalid_argument("plan entry link count must not be 0");
+    }
     string const ext = build_ext_string(e);
 
     auto sanitize_name = [](const string &value) -> string {
@@ -549,6 +556,9 @@ void write_plan_record(FILE *output, const PlanRecord &record) {
 
     if (!e.link_target.empty()) {
         write_terminated_record(output, "/link/" + e.link_target);
+    }
+    if (e.nlink > 1) {
+        write_terminated_record(output, format("/nlink/{}", e.nlink));
     }
     if (!e.fflags_text.empty()) {
         if (e.fflags_text.find('/') != string::npos ||
@@ -578,7 +588,7 @@ void write_plan_record(FILE *output, const PlanRecord &record) {
     if (!e.xattrs.empty()) {
         vector<PlanXattr> sorted = e.xattrs;
         std::ranges::sort(sorted, [](const PlanXattr &a, const PlanXattr &b) {
-            return unsigned_bytes_less(a.name, b.name);
+            return plan_xattr_name_less(a.name, b.name);
         });
         string line = "/xattr/";
         for (size_t i = 0; i < sorted.size(); ++i) {

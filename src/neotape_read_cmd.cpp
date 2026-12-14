@@ -18,7 +18,6 @@
 #include <iostream>
 #include <memory>
 #include <optional>
-#include <poll.h>
 #include <unistd.h>
 #include <vector>
 
@@ -29,6 +28,7 @@ using neotape::usage_error;
 
 using neotape::connect_to_server;
 using neotape::FdGuard;
+using neotape::socket_readable;
 using neotape::tcp::Message;
 using neotape::tcp::MessageType;
 using std::format;
@@ -83,16 +83,6 @@ Options parse_args(int argc, char **argv) {
     }
 
     return opts;
-}
-
-bool socket_readable(int fd) {
-    pollfd pfd{fd, POLLIN, 0};
-    for (;;) {
-        int const ready = ::poll(&pfd, 1, 0);
-        if (ready < 0 && errno == EINTR)
-            continue;
-        return ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
-    }
 }
 
 } // namespace

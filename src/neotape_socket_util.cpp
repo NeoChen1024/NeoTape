@@ -8,6 +8,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
@@ -147,6 +148,16 @@ int connect_to_server(const std::string &addr) {
         }
     }
     return fd;
+}
+
+bool socket_readable(int fd) {
+    pollfd pfd{fd, POLLIN, 0};
+    for (;;) {
+        int const ready = ::poll(&pfd, 1, 0);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        return ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+    }
 }
 
 void send_error(int client, const char *text) {

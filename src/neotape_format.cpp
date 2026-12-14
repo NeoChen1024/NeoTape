@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string_view>
@@ -371,6 +372,28 @@ std::string payload_kind_name(PayloadKind kind) {
     return "unknown";
 }
 
+std::string format_created_utc(int64_t created_utc) {
+    if (created_utc == created_utc_unspecified) {
+        return "unspecified";
+    }
+    return format_utc_iso8601(created_utc);
+}
+
+int64_t parse_created_utc_arg(std::string_view text) {
+    if (text == "none") {
+        return created_utc_unspecified;
+    }
+    if (auto const seconds = parse_utc_iso8601(text)) {
+        return *seconds;
+    }
+    // The value of `created_utc_unspecified` is not a valid time.
+    return parse_int64(text, "created-utc", created_utc_unspecified + 1,
+                       std::numeric_limits<int64_t>::max());
+}
+
+namespace {
+
+// The frame hash of a record as if its `volume_seq_num` were the given value.
 Hash frame_hash_with_volume_seq(const uint8_t *data, std::size_t size,
                                 uint64_t volume_seq_num) {
     if (size < fixed_header_size)
@@ -389,6 +412,8 @@ Hash frame_hash_with_volume_seq(const uint8_t *data, std::size_t size,
     blake3_hasher_finalize(&hasher, hash.data(), hash.size());
     return hash;
 }
+
+} // namespace
 
 Hash compute_logical_frame_hash(const uint8_t *data, std::size_t size) {
     return frame_hash_with_volume_seq(data, size, 0);

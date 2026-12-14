@@ -42,6 +42,14 @@ template <typename T> class ClosableQueue {
         return item;
     }
 
+    // True if pop() returns without a wait: an item is present or the queue
+    // is closed. With one consumer, a true result holds until that consumer
+    // calls pop().
+    bool ready() const {
+        std::scoped_lock lock(mtx_);
+        return closed_ || !queue_.empty();
+    }
+
     void close() {
         std::scoped_lock const lock(mtx_);
         closed_ = true;

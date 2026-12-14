@@ -81,7 +81,9 @@ Neither pipeline may have more than `max_replay_window = 1024` unacknowledged `f
    order, sends `ack_frame(seq)` asynchronously as each record is committed,
    and replenishes credits with `next_frame(credit)` as local buffer space frees up.
 5. On `tape_eof` from Archiver: Writer queues/writes a filemark at that stream
-   position and continues receiving subsequent slices.
+   position and continues receiving subsequent slices. A Writer that resumes
+   an archive starts at a tape file boundary. It discards a `tape_eof` that
+   arrives before the first `frame_record` of the connection.
 6. On `archive_end` (`frame_record` with `archive_end` channel): Archiver
    consumes `1` credit, discards any remaining unused credits, sends no further
    items, and awaits acknowledgements through `archive_end`. Writer drains
@@ -96,6 +98,17 @@ Neither pipeline may have more than `max_replay_window = 1024` unacknowledged `f
 7. On physical EOT (tape drive reports write failure): Writer sends ACKs only
    for records that were completely committed. It does not acknowledge the
    incomplete record and exits non-zero.
+8. Closing sequence: After its last `ack_frame` in step 6 or step 7, Writer
+   closes its sending direction and reads until Archiver closes the
+   connection. Writer discards the items that it reads in this state.
+   Archiver can have sent those items before it read the last `ack_frame`.
+   If Writer closes with such items unread, Archiver can get a connection
+   error before it reads the last ACKs. Archiver MUST accept every
+   `ack_frame` that it received before the connection ended, also after a
+   send to Writer failed. If Archiver does not accept an ACK, the next volume
+   starts with records that the previous volume holds. While Archiver has no
+   item to send, it MUST continue to read the connection, so that Writer
+   does not wait for an item.
 
 ### Reading pipeline (Extractor = Server, Reader = Client)
 

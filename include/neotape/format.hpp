@@ -94,14 +94,17 @@ bool has_frame_magic(const void *data, std::size_t size);
 
 std::string channel_type_name(ChannelType type);
 std::string payload_kind_name(PayloadKind kind);
+// `created_utc` for display: UTC ISO-8601, or "unspecified".
+std::string format_created_utc(int64_t created_utc);
+// `created_utc` from a command-line value: "none", UTC ISO-8601
+// (`YYYY-MM-DDTHH:MM:SSZ`) or epoch seconds.
+int64_t parse_created_utc_arg(std::string_view text);
 // BLAKE3 over the canonical image of a complete record.
 Hash compute_frame_hash(const uint8_t *data, std::size_t size);
 // Volume-independent logical frame hash (`volume_seq_num` zeroed in addition
 // to `signature` and `frame_hash`), used for replay equivalence and
 // `archive_digest`.
 Hash compute_logical_frame_hash(const uint8_t *data, std::size_t size);
-Hash frame_hash_with_volume_seq(const uint8_t *data, std::size_t size,
-                                uint64_t volume_seq_num);
 // `BLAKE3(chain || logical_frame_hash)` step of the archive digest chain.
 Hash advance_archive_digest(const Hash &chain, const Hash &logical_frame_hash);
 uint32_t decoded_block_size(const FrameHeader &header);

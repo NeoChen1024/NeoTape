@@ -482,8 +482,13 @@ int main(int argc, char **argv) {
         neotape::RecordSink sink(output.get(), opts.max_volume_bytes,
                                  recovery_bundle_bytes);
         std::function<void(const neotape::FrameHeader &)> before_first_write;
-        if (opts.resume_mode && !opts.force) {
+        if (opts.resume_mode) {
             before_first_write = [&](const neotape::FrameHeader &first_frame) {
+                // --force skips the check, not the rules for a resumed
+                // volume that write_volume ties to this callback.
+                if (opts.force) {
+                    return;
+                }
                 if (opts.target.kind == TargetLocator::tape) {
                     neotape::verify_tape_resume_position(*output, first_frame);
                 } else if (opts.target.kind == TargetLocator::spool) {

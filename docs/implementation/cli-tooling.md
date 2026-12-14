@@ -77,8 +77,9 @@ next volume is another spool directory.
 
 A plan-driven archive that was interrupted can be continued from the start of
 a slice instead of from the beginning. The archiver records what it needs in
-a resume file; the operator positions the medium; the writer does not look at
-the position.
+a resume file. The operator positions the medium. The writer checks the
+position before it writes, unless `--force` is given; see
+[Position check](#position-check).
 
 ```sh
 # First run: home.resume does not exist yet and is created.
@@ -123,16 +124,52 @@ planned regular file fails to open, changes size, or fails an optional
 512-byte pax alignment by default, or aborts immediately when `-E, --strict`
 is passed.
 
+### Position check
+
 `neotape-write --resume-mode` cannot be combined with `--erase`, `--append`,
-or `--recovery-bundle`. Unless `-F, --force` is also given, it verifies the
-medium position before committing any resumed record: on tape, it checks BOT /
-spaces back across the preceding filemark to inspect the final record and then
-returns to the exact starting position; on a spool, it inspects the last record
-of the highest-numbered `.NTS` file. When resuming `slice > 0`, the preceding
-record must belong to the same `archive_uuid`, end `slice - 1` with `END`, and
-have `global_frame_seq_num + 1 == first_global_seq` (unless restarting a fresh
-continuation volume at BOT/`files.empty()`). Remove the files of the interrupted
-slice on a spool before running `--resume-mode`.
+or `--recovery-bundle`. The writer checks the position of the medium before
+it writes the first resumed record. `-F, --force` skips the check.
+
+On a spool, the writer inspects the last record of the highest-numbered
+`.NTS` file. Remove the files of the interrupted slice before the run. An
+empty spool is the start of a volume. A spool that holds only an empty
+`NT000000.NTS` is also the start of a volume.
+
+On tape, the position must be the start of a tape file, and the drive must
+report the tape file number. The writer reads the records that it needs and
+then returns to the start of that tape file. If the writer cannot confirm the
+position after the check, it stops and reports that the position is unknown.
+
+For a slice after slice 0, the check accepts these positions:
+
+| Position | Condition |
+| --- | --- |
+| After a tape file of this archive | The last record of that tape file has the same `archive_uuid`, ends the previous slice with `END`, and has the `global_frame_seq_num` before the first resumed frame. |
+| Start of a volume | The volume number is 2 or more. After the start of the volume, the medium is blank, or it holds the interrupted copy of the first resumed frame. |
+
+The start of a volume is the group of tape files before the first slice of
+the volume. These tape files hold no frame:
+
+- A recovery bundle. The first tape file is a recovery bundle if its first
+  record starts with a POSIX `ustar` header.
+- One empty tape file. A writer without `--resume-mode` leaves this tape
+  file if the first item of the volume is a slice boundary.
+
+A position in the start of a volume is BOT, the position after the recovery
+bundle, or the position after the empty tape file. The writer does not write
+at BOT of a tape that starts with a recovery bundle. If the writer starts
+before the empty tape file, it writes over that tape file.
+
+For slice 0 at BOT, the check accepts the tape only if the drive reports end
+of data. Away from BOT, the check accepts the position after a complete
+archive with another UUID, or after a tape file that does not end with a
+NeoTape frame.
+
+If the archiver sends a slice boundary before the first frame, a writer with
+`--resume-mode` does not write it. This occurs when the previous volume ended
+with the last frame of a slice. The position check accepts only a tape file
+boundary, so the medium needs no filemark there. This rule also applies with
+`--force`. Nothing then confirms that the position is a tape file boundary.
 
 ### Resume file
 
@@ -166,9 +203,17 @@ record before it sends its first frame. A final record without its terminator
 is the trace of a crash and is ignored; any other malformed record is an
 error.
 
-`neotape-scan --resume-output <file>` rebuilds a resume file from the medium
-when the original is lost. It needs a source that holds exactly one archive
-and leaves `plan_blake3` empty.
+`neotape-scan --resume-output <file>` rebuilds a resume file from the media
+when the original is lost. A `/slice/` record holds totals from the start of
+the archive, so the scan reads every record from global frame 0:
+
+- Give one `--source` for each volume, in volume order.
+- The sources together must hold exactly one archive.
+- If the first source does not start at global frame 0, the scan stops with
+  an error and writes no file.
+
+The scan leaves `plan_blake3` empty. If the first frame of a slice is on two
+volumes, the record names the later volume, as the archiver does.
 
 ## Raw byte-stream store
 
@@ -338,8 +383,9 @@ build/dev/bin/neotape-scan --source tape:/dev/nst0 -v
 ```
 
 `-r, --resume-output <file>` additionally writes a
-[resume file](#resume-file) for the archive on the source: its identity, and
-a slice start for every tape file that opens with the first frame of a slice.
+[resume file](#resume-file) for the archive on the sources. Only this mode
+accepts more than one `--source`; see [Resume file](#resume-file) for the
+rules.
 
 ## Dump tool
 

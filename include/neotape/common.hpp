@@ -7,6 +7,7 @@
 #include <format>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -53,13 +54,15 @@ uint64_t parse_size(std::string_view text, std::string_view name,
 std::string hex_encode(std::span<const uint8_t> bytes);
 std::vector<uint8_t> hex_decode_lower(std::string_view text,
                                       std::string_view name);
+// Whether `text` is exactly `size` characters of `0-9a-f`.
+bool is_lower_hex(std::string_view text, std::size_t size);
 std::string humanize_number(std::size_t number);
 int64_t current_utc_seconds();
-// Locale-independent UTC ISO-8601 (`%FT%TZ`). `format_created_utc` renders
-// INT64_MIN as "unspecified".
+// Locale-independent UTC ISO-8601 (`%FT%TZ`).
 std::string format_utc_iso8601(int64_t epoch_seconds);
-std::string format_created_utc(int64_t created_utc);
-int64_t parse_created_utc_arg(std::string_view text);
+// Epoch seconds of a `YYYY-MM-DDTHH:MM:SSZ` text. Returns std::nullopt if the
+// text does not have that shape; throws if a field is out of range.
+std::optional<int64_t> parse_utc_iso8601(std::string_view text);
 void ensure_utf8_ctype_locale();
 
 struct SourceSpec {

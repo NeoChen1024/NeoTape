@@ -1,3 +1,5 @@
+#include "neotape/frame_builder.hpp"
+
 #include "support/checks.hpp"
 #include "support/process.hpp"
 #include "support/temp_directory.hpp"
@@ -11,7 +13,10 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
+#include <map>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -70,6 +75,69 @@ void restore_spool(const fs::path &socket, const fs::path &spool,
                         "--connect", "unix://" + socket.string()}},
         30s));
     require_success(extractor.wait(30s));
+}
+
+// Checks the hardlink rules of docs/spec/09-plan-metadata.md on the plan
+// bytes, without the plan reader of the implementation: the target of each
+// `h` record is the path of an earlier record of the same slice that is
+// neither `h` nor `d`, and that record has a link count of 2 or more.
+// Returns the number of `h` records.
+size_t require_hardlinks_within_slice(const std::string &plan) {
+    std::vector<std::string> records;
+    for (size_t start = 0; start < plan.size();) {
+        size_t const end = plan.find(std::string("\0\n", 2), start);
+        REQUIRE(end != std::string::npos);
+        records.push_back(plan.substr(start, end - start));
+        start = end + 2;
+    }
+    size_t index = 0;
+    if (!records.empty() && records.front().starts_with("/chdir/"))
+        ++index;
+    // Path to link count; the count is 1 for a record without `/nlink/`.
+    std::map<std::string, uint64_t> linkable;
+    std::string slice;
+    size_t links = 0;
+    while (index < records.size()) {
+        // /<slice>/<file_num>/<kind>/<ext>/ and ten more fields, then the
+        // path, which can contain '/'.
+        const std::string &record = records[index];
+        std::vector<std::string> fields;
+        size_t at = 1;
+        for (int field = 0; field < 14; ++field) {
+            size_t const next = record.find('/', at);
+            REQUIRE(next != std::string::npos);
+            fields.push_back(record.substr(at, next - at));
+            at = next + 1;
+        }
+        std::string const path = record.substr(at);
+        if (fields[0] != slice) {
+            slice = fields[0];
+            linkable.clear();
+        }
+        std::string target;
+        uint64_t link_count = 1;
+        for (char const sub : fields[3]) {
+            ++index;
+            REQUIRE(index < records.size());
+            if (sub == 'l') {
+                REQUIRE(records[index].starts_with("/link/"));
+                target = records[index].substr(6);
+            } else if (sub == 'k') {
+                REQUIRE(records[index].starts_with("/nlink/"));
+                link_count = std::stoull(records[index].substr(7));
+            }
+        }
+        if (fields[2] == "h") {
+            CAPTURE(path, target, slice);
+            REQUIRE(linkable.contains(target));
+            REQUIRE(linkable[target] >= 2);
+            ++links;
+        } else if (fields[2] != "d") {
+            linkable[path] = link_count;
+        }
+        ++index;
+    }
+    return links;
 }
 
 } // namespace
@@ -431,6 +499,227 @@ TEST_CASE("an interrupted plan-driven archive resumes from a slice start",
     REQUIRE(fs::equivalent(output / "file0.bin", output / "link.bin"));
 }
 
+TEST_CASE("a resume file rebuilt from two volumes continues the archive",
+          "[integration][plan][resume][multi-volume][socket]") {
+    TemporaryDirectory temporary;
+    fs::path const input = temporary.path() / "input";
+    fs::path const plan = temporary.path() / "plan";
+    fs::path const volume_one = temporary.path() / "volume-one";
+    fs::path const volume_two = temporary.path() / "volume-two";
+    fs::path const resume = temporary.path() / "resume";
+    fs::path const rebuilt = temporary.path() / "rebuilt";
+    fs::path const restored = temporary.path() / "restored.pax";
+    fs::path const archiver_socket = temporary.path() / "archiver.sock";
+    fs::path const extractor_socket = temporary.path() / "extractor.sock";
+    fs::create_directory(input);
+    std::vector<std::string> names;
+    for (int i = 0; i < 6; ++i) {
+        names.push_back("file" + std::to_string(i) + ".bin");
+        write_pattern(input / names.back(), 1024 * 1024 + 4096 * i);
+    }
+
+    std::vector<std::string> plan_command{
+        NEOTAPE_PLAN,   "-C", input.string(), "-o", plan.string(),
+        "--slice-size", "1M"};
+    plan_command.insert(plan_command.end(), names.begin(), names.end());
+    require_success(Process::run(ProcessOptions{plan_command}, 60s));
+
+    std::vector<std::string> const archive_command{
+        NEOTAPE_ARCHIVER,
+        "--listen",
+        "unix://" + archiver_socket.string(),
+        "--plan",
+        plan.string(),
+        "--volume-block-size",
+        "64K",
+        "--archive-name",
+        "resume-volumes",
+        "--resume-file"};
+    auto write_to = [&](const fs::path &spool,
+                        std::vector<std::string> extra) {
+        std::vector<std::string> command{
+            NEOTAPE_WRITE, "--source", "unix://" + archiver_socket.string(),
+            "--target", "spool:" + spool.string()};
+        command.insert(command.end(), extra.begin(), extra.end());
+        return Process::run(ProcessOptions{command}, 60s);
+    };
+    {
+        auto command = archive_command;
+        command.push_back(resume.string());
+        Process archiver{ProcessOptions{command}};
+        REQUIRE(wait_for_unix_socket(archiver_socket, archiver, 5s));
+        // Each volume holds about two slices. The second capacity limit
+        // stands in for the failure: it stops the writer inside a slice.
+        for (const fs::path &spool : {volume_one, volume_two}) {
+            ProcessResult const writer =
+                write_to(spool, {"--max-volume-bytes", "2200K"});
+            INFO(writer.standard_error);
+            REQUIRE(writer.exit_code == 3);
+        }
+        archiver.terminate();
+    }
+    fs::remove(archiver_socket);
+
+    // A resume point holds totals from the start of the archive. A later
+    // volume alone cannot supply them.
+    ProcessResult const partial = Process::run(
+        ProcessOptions{{NEOTAPE_SCAN, "--source",
+                        "spool:" + volume_two.string(), "--resume-output",
+                        rebuilt.string()}},
+        30s);
+    INFO(partial.standard_error);
+    REQUIRE(partial.exit_code == 1);
+    REQUIRE_FALSE(fs::exists(rebuilt));
+
+    require_success(Process::run(
+        ProcessOptions{{NEOTAPE_SCAN, "--source",
+                        "spool:" + volume_one.string(), "--source",
+                        "spool:" + volume_two.string(), "--resume-output",
+                        rebuilt.string()}},
+        30s));
+    // The archiver recorded these records while it built the archive.
+    std::string const recorded = read_file(resume);
+    std::string const scanned = read_file(rebuilt);
+    size_t const recorded_slices = recorded.find("/slice/");
+    size_t const scanned_slices = scanned.find("/slice/");
+    REQUIRE(recorded_slices != std::string::npos);
+    REQUIRE(scanned_slices != std::string::npos);
+    REQUIRE(recorded.substr(recorded_slices) == scanned.substr(scanned_slices));
+
+    // /slice/<slice>/<global_seq>/<volume>/...: the interrupted slice
+    // starts on the second volume, after slices that both volumes hold.
+    std::string const last_record =
+        recorded.substr(recorded.rfind("/slice/") + 7);
+    size_t const slice_end = last_record.find('/');
+    size_t const seq_end = last_record.find('/', slice_end + 1);
+    size_t const volume_end = last_record.find('/', seq_end + 1);
+    uint64_t const resume_slice = std::stoull(last_record.substr(0, slice_end));
+    REQUIRE(last_record.substr(seq_end + 1, volume_end - seq_end - 1) == "2");
+    REQUIRE(resume_slice >= 3);
+
+    // Position the medium: drop the slice that was being written.
+    size_t removed = 0;
+    for (const auto &path : neotape::test::spool_files(volume_two)) {
+        if (neotape::test::first_slice_seq_num(path) == resume_slice) {
+            fs::remove(path);
+            ++removed;
+        }
+    }
+    REQUIRE(removed == 1);
+
+    {
+        auto command = archive_command;
+        command.push_back(rebuilt.string());
+        Process archiver{ProcessOptions{command}};
+        REQUIRE(wait_for_unix_socket(archiver_socket, archiver, 5s));
+        require_success(write_to(volume_two, {"--resume-mode"}));
+        require_success(archiver.wait(60s));
+    }
+
+    Process extractor(ProcessOptions{{NEOTAPE_EXTRACTOR, "--listen",
+                                      "unix://" + extractor_socket.string(),
+                                      "-o", restored.string()}});
+    REQUIRE(wait_for_unix_socket(extractor_socket, extractor, 5s));
+    for (const fs::path &spool : {volume_one, volume_two}) {
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_READ, "--source", "spool:" + spool.string(),
+                            "--connect",
+                            "unix://" + extractor_socket.string()}},
+            60s));
+    }
+    require_success(extractor.wait(60s));
+
+    fs::path const output = temporary.path() / "restored-output";
+    extract_pax(restored, output);
+    for (const std::string &name : names) {
+        CAPTURE(name);
+        REQUIRE(read_file(input / name) == read_file(output / name));
+    }
+}
+
+TEST_CASE("scan --resume-output reports the volume of the last copy of a "
+          "slice start",
+          "[integration][resume][multi-volume]") {
+    // A writer can commit the first frame of a slice at the end of a volume
+    // while its ACK does not reach the archiver. The archiver then sends
+    // the frame again for the next volume and records that volume when the
+    // ACK arrives. The volumes here have that layout.
+    TemporaryDirectory temporary;
+    fs::path const volume_one = temporary.path() / "volume-one";
+    fs::path const volume_two = temporary.path() / "volume-two";
+    neotape::FrameBuilder builder(4096, "00000000-0000-4000-8000-000000000321",
+                                  "replayed-start");
+    // Two frames for each slice.
+    std::vector<std::byte> const payload(builder.payload_capacity() + 16,
+                                         std::byte{0x5a});
+    auto frames_of = [&](uint64_t slice) {
+        builder.begin_channel(slice);
+        auto frames = builder.feed(payload);
+        for (auto &frame : builder.flush())
+            frames.push_back(std::move(frame));
+        REQUIRE(frames.size() == 2);
+        return frames;
+    };
+    auto const slice0 = frames_of(0);
+    auto const slice1 = frames_of(1);
+    auto write_tape_file =
+        [](const fs::path &spool, unsigned number, uint64_t volume,
+           std::initializer_list<const neotape::BuiltFrame *> frames) {
+            fs::create_directories(spool);
+            std::ofstream out(spool / std::format("NT{:06}.NTS", number),
+                              std::ios::binary);
+            for (const neotape::BuiltFrame *frame : frames) {
+                auto record = frame->record;
+                neotape::patch_volume_seq_num(record, volume);
+                out.write(reinterpret_cast<const char *>(record.data()),
+                          static_cast<std::streamsize>(record.size()));
+            }
+            REQUIRE(out.good());
+        };
+    write_tape_file(volume_one, 0, 1, {&slice0[0], &slice0[1]});
+    write_tape_file(volume_one, 1, 1, {&slice1[0]});
+    write_tape_file(volume_two, 0, 2, {&slice1[0], &slice1[1]});
+
+    // The fields of the only /slice/ record:
+    // /slice/<slice>/<global_seq>/<volume>/<content_bytes>/<chain_blake3>
+    auto slice_record = [&](std::vector<std::string> sources) {
+        fs::path const output = temporary.path() / "rebuilt";
+        std::vector<std::string> command{NEOTAPE_SCAN, "--resume-output",
+                                         output.string()};
+        for (const std::string &source : sources) {
+            command.emplace_back("--source");
+            command.push_back("spool:" + source);
+        }
+        require_success(Process::run(ProcessOptions{command}, 30s));
+        std::string const text = read_file(output);
+        size_t const start = text.find("/slice/");
+        REQUIRE(start != std::string::npos);
+        REQUIRE(text.find("/slice/", start + 1) == std::string::npos);
+        std::string const record =
+            text.substr(start + 7, text.find('\0', start) - start - 7);
+        std::vector<std::string> fields;
+        std::istringstream stream(record);
+        for (std::string field; std::getline(stream, field, '/');)
+            fields.push_back(field);
+        REQUIRE(fields.size() == 5);
+        return fields;
+    };
+    auto const first_copy = slice_record({volume_one.string()});
+    auto const both = slice_record({volume_one.string(), volume_two.string()});
+
+    // Slice 1 starts at global frame 2, after the payload of slice 0.
+    REQUIRE(first_copy[0] == "1");
+    REQUIRE(first_copy[1] == "2");
+    REQUIRE(first_copy[2] == "1");
+    REQUIRE(first_copy[3] == std::to_string(payload.size()));
+    REQUIRE(both[2] == "2");
+    // The repeated frame changes the volume only.
+    REQUIRE(both[0] == first_copy[0]);
+    REQUIRE(both[1] == first_copy[1]);
+    REQUIRE(both[3] == first_copy[3]);
+    REQUIRE(both[4] == first_copy[4]);
+}
+
 TEST_CASE("a resume file without slice records restarts the same archive",
           "[integration][plan][resume][socket]") {
     TemporaryDirectory temporary;
@@ -498,6 +787,46 @@ TEST_CASE("a resume file without slice records restarts the same archive",
     INFO(refused.standard_error);
     REQUIRE(refused.exit_code == 1);
     REQUIRE(read_file(resume) == completed);
+}
+
+TEST_CASE("planner keeps each hardlink record in the slice of its target",
+          "[integration][plan][hardlink]") {
+    TemporaryDirectory temporary;
+    fs::path const input = temporary.path() / "input";
+    fs::path const plan = temporary.path() / "plan";
+    fs::create_directory(input);
+    // Three targets of 96 KiB with 128 KiB slices: the targets cannot share
+    // one slice, and every link is listed after all targets.
+    std::vector<std::string> names;
+    for (const char *name : {"a", "b", "c"}) {
+        names.push_back(std::string(name) + ".bin");
+        write_pattern(input / names.back(), 96 * 1024);
+    }
+    for (const char *name : {"a", "b", "c"}) {
+        names.push_back(std::string(name) + "-link.bin");
+        fs::create_hard_link(input / (std::string(name) + ".bin"),
+                             input / names.back());
+    }
+    std::vector<std::string> command{NEOTAPE_PLAN, "-C", input.string(), "-o",
+                                     plan.string(), "-s",  "128K"};
+    command.insert(command.end(), names.begin(), names.end());
+    require_success(Process::run(ProcessOptions{command}, 30s));
+
+    // The default metadata buffer holds this tree, so no link becomes a
+    // standalone entry.
+    std::string const plan_bytes = read_file(plan);
+    REQUIRE(require_hardlinks_within_slice(plan_bytes) == 3);
+    // Each of the three targets has two names, and no other record has a
+    // link count.
+    size_t counts = 0, counts_of_two = 0;
+    for (size_t at = plan_bytes.find("/nlink/"); at != std::string::npos;
+         at = plan_bytes.find("/nlink/", at + 1)) {
+        ++counts;
+        counts_of_two +=
+            plan_bytes.compare(at, 10, std::string("/nlink/2\0\n", 10)) == 0;
+    }
+    REQUIRE(counts == 3);
+    REQUIRE(counts_of_two == 3);
 }
 
 TEST_CASE("planner emits self-contained standalone entries when eviction splits "

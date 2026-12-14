@@ -89,10 +89,9 @@ std::optional<string> FrameValidator::check_replay(const CheckedFrame &frame,
 }
 
 std::optional<string> FrameValidator::validate(const CheckedFrame &frame,
-                                               const uint8_t *data,
-                                               bool allow_bad_hash) {
+                                               const uint8_t *data) {
     archive_digest_warned_ = false;
-    return validate_impl(frame, data, allow_bad_hash, false);
+    return validate_impl(frame, data, false, false);
 }
 
 std::optional<string>

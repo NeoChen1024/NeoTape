@@ -40,7 +40,9 @@ void verify_spool_resume_position(const std::filesystem::path &spool_root,
 // Throws on failure. One output thread owns every record write and ACK,
 // including archive_end; the receiver owns validation and bounded enqueueing.
 // `before_first_write`, if set, runs once after validating the first frame and
-// before any record is queued for writing.
+// before any record or filemark is queued for writing. A tape_eof that arrives
+// before that frame is then discarded: nothing has checked the position, and
+// a writer that sets this callback starts at a tape file boundary.
 WriteResult
 write_volume(int socket, RecordSink &sink,
              const std::vector<SignifyPublicKey> &keys, size_t output_buffer_size,

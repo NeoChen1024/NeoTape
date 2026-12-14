@@ -44,11 +44,15 @@ Responsibilities:
   | Non-file (dir, symlink, …) | `order_queue` as `InlineBytes`         |
   | Small file (< 4 MiB)       | `work_queue` + `order_queue` as `WorkerResult` |
   | Large file (> 4 MiB)       | `order_queue` as `LargeEntry`           |
+  | Planned hardlink            | `order_queue` as `PlannedHardlink`      |
 - Non-file entries are serialised inline (the walker calls `serialize_entry`
   itself) and enqueued as `InlineBytes`.
 - Small files: the walker first pushes a `WorkItem` onto `work_queue`, then
   pushes a `WorkerResult` marker onto `order_queue`.
 - Large files: the walker pushes a `LargeEntry` directly onto `order_queue`.
+- Planned hardlinks: the plan reader pushes the entry itself as a
+  `PlannedHardlink`. The serializer writes it, because the result depends on
+  the entries before it.
 
 ### 2. Serializer thread
 
@@ -63,6 +67,15 @@ Responsibilities:
 - For `LargeEntry`: calls `stream_large_entry` directly, streaming the
   entry into `bb1` via the `BBSink` accumulator without buffering the
   whole file in memory.
+- For `PlannedHardlink`: writes the hardlink entry. If the target is not in
+  the archive, the serializer applies the rule for skipped hardlink targets
+  in [Plan metadata](../spec/09-plan-metadata.md).
+
+The serializer keeps one record for each planned regular file of the current
+slice that is not in the archive and has a link count of 2 or more in the
+plan. The record holds the entry of the file with its planned metadata, size
+and hash. A file with one link cannot be the target of a hardlink entry, so
+the serializer keeps no record for it.
 
 The serializer uses a single ordered stream; there is no generation counter or
 multi-source polling.  A `PaxPipeline` owner provides `request_cancel()` for

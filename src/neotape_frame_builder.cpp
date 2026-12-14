@@ -199,12 +199,6 @@ void FrameRetentionBuffer::mark_trailing_tape_eof(uint64_t global_seq_num) {
     }
 }
 
-const std::vector<std::byte> *
-FrameRetentionBuffer::get(uint64_t global_seq_num) const {
-    const RetainedFrame *f = find(global_seq_num);
-    return f != nullptr ? &f->record : nullptr;
-}
-
 const RetainedFrame *
 FrameRetentionBuffer::find(uint64_t global_seq_num) const {
     for (const auto &f : frames_) {

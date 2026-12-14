@@ -147,7 +147,7 @@ class CatalogStreambuf : public std::streambuf {
         for (;;) {
             auto media = reader_->next();
             if (media.event == RecordEvent::filemark) {
-                if (saw_frame_)
+                if (saw_frame_on_volume_)
                     saw_filemark_after_frame = true;
                 continue;
             }
@@ -160,6 +160,7 @@ class CatalogStreambuf : public std::streambuf {
                         "--source volumes in order");
                 }
                 saw_filemark_after_frame = false;
+                saw_frame_on_volume_ = false;
                 validator_.begin_connection();
                 reader_.emplace(opts_.sources[++source_index_]);
                 continue;
@@ -171,13 +172,14 @@ class CatalogStreambuf : public std::streambuf {
             record_ = std::move(media.record);
             auto const *data =
                 reinterpret_cast<const uint8_t *>(record_.data());
-            if (!saw_frame_ &&
+            if (!saw_frame_on_volume_ &&
                 !neotape::has_frame_magic(data, record_.size())) {
                 // Recovery bundle or other foreign tape file ahead of the
-                // archive.
+                // frames. Each volume can have one.
                 reader_->skip_file();
                 continue;
             }
+            saw_frame_on_volume_ = true;
 
             CheckedFrame const frame =
                 neotape::check_frame(data, record_.size());
@@ -227,6 +229,9 @@ class CatalogStreambuf : public std::streambuf {
     neotape::FrameValidator validator_;
     vector<std::byte> record_;
     bool saw_frame_ = false;
+    // Reset for each source: a foreign tape file can precede the frames on
+    // every volume.
+    bool saw_frame_on_volume_ = false;
     bool ended_ = false;
     bool warned_unverified_ = false;
 };

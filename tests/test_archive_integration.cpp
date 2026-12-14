@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <vector>
 
 namespace {
@@ -285,4 +286,64 @@ TEST_CASE("pipelined reader stops at archive_end when a second archive follows "
     require_success(extractor.wait(30s));
     require_contains(read_res, "forwarded_frames=3 ");
     REQUIRE(read_bytes(first_out) == read_bytes(first_in));
+}
+
+TEST_CASE("reader keeps at most 1024 frames without an ACK in flight",
+          "[integration][protocol][reader][socket]") {
+    TemporaryDirectory temporary;
+    fs::path const input = temporary.path() / "input.bin";
+    fs::path const spool = temporary.path() / "spool";
+    fs::path const store_socket = temporary.path() / "store.sock";
+    fs::path const extract_socket = temporary.path() / "extract.sock";
+    // 1100 frames of 4 KiB: more than the limit of 1024 from
+    // docs/spec/07-tcp-protocol.md.
+    constexpr size_t limit = 1024;
+    write_pattern(input, 1100 * (4096 - 512));
+    Process store(ProcessOptions{
+        {NEOTAPE_RAW_STORE, "--listen", "unix://" + store_socket.string(),
+         "--input", input.string(), "-b", "4K"}});
+    REQUIRE(wait_for_unix_socket(store_socket, store, 5s));
+    require_success(Process::run(
+        ProcessOptions{{NEOTAPE_WRITE, "--source",
+                        "unix://" + store_socket.string(), "--target",
+                        "spool:" + spool.string(), "--erase"}},
+        30s));
+    require_success(store.wait(30s));
+
+    // This test is the extractor: it grants more credit than the limit and
+    // sends no ACK.
+    neotape::FdGuard listener(
+        neotape::create_listener("unix://" + extract_socket.string()));
+    timeval timeout{10, 0};
+    REQUIRE(::setsockopt(listener.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)) == 0);
+    Process reader(ProcessOptions{
+        {NEOTAPE_READ, "--source", "spool:" + spool.string(), "--connect",
+         "unix://" + extract_socket.string()}});
+    int const accepted = ::accept(listener.fd, nullptr, nullptr);
+    REQUIRE(accepted >= 0);
+    neotape::FdGuard connection(accepted);
+    REQUIRE(::setsockopt(connection.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)) == 0);
+    neotape::tcp::write_message(connection.fd,
+                                neotape::tcp::next_frame_message(2000));
+
+    size_t frames = 0;
+    while (frames < limit) {
+        auto const message = neotape::tcp::read_message(connection.fd);
+        REQUIRE(message.has_value());
+        REQUIRE(message->type == neotape::tcp::MessageType::frame_record);
+        ++frames;
+    }
+    // The reader now waits for an ACK. The close ends it, and what it sent
+    // beyond the limit, if anything, is still in the socket.
+    ::shutdown(connection.fd, SHUT_WR);
+    while (auto const message = neotape::tcp::read_message(connection.fd)) {
+        if (message->type == neotape::tcp::MessageType::frame_record)
+            ++frames;
+    }
+    REQUIRE(frames == limit);
+    ProcessResult const ended = reader.wait(30s);
+    REQUIRE_FALSE(ended.timed_out);
+    REQUIRE(ended.exit_code != 0);
 }

@@ -31,17 +31,10 @@ implemented. Normative format and protocol rules remain in
 ## Workflow & Tooling Extensions
 
 - [ ] **Off-Media Archive Summary Report**
-  Define and implement a standard off-media report emitted by
-  `neotape-archiver` / `neotape-raw-store` recording archive identity,
-  `total_slices`, `total_content_bytes`, `archive_digest`, and the per-slice
-  `(start_volume_seq, end_volume_seq, volume_tape_file_offset,
-  start_global_frame_seq, end_global_frame_seq)` placement map. See
+  Define and implement the report. See
   [docs/spec/11-future-extensions.md](docs/spec/11-future-extensions.md#off-media-archive-summary-report-todo).
 - [ ] **Partial Restore tooling (`neotape-extractor` / `neotape-read`)**
-  Add slice-selection options to extract specific `slice_seq_num` ranges (with
-  automatic 1024-byte zero tar EOA appended when extracting a non-final
-  `payload_pax` slice) and fast `MTFSF` tape-file seeking driven by the
-  off-media summary report or on-media headers. See
+  Add slice selection and tape-file seeking. See
   [docs/spec/11-future-extensions.md](docs/spec/11-future-extensions.md#partial-restore-tooling).
 - [ ] **High-level multi-volume orchestrator**
   Provide a thin wrapper CLI or script over the composable low-level binaries

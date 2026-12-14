@@ -68,7 +68,7 @@ further `/` or `\n` bytes.
 | 1 | `<slice>` | Slice number (`0..2^64-1` decimal, 0-based, no leading zeroes except `0`). |
 | 2 | `<file_num>` | Entry index within `<slice>` (`0..2^64-1` decimal, 0-based, no leading zeroes except `0`). |
 | 3 | `<kind>` | Entry type: `f` regular, `h` hardlink, `d` directory, `l` symlink, `c` char device, `b` block device, `p` FIFO, `s` socket. |
-| 4 | `<ext>` | Sub-entry indicator string (possibly empty `""`): subset of `lfadnx` in strictly canonical order (`l`, `f`, `a`, `d`, `n`, `x`) with no duplicate letters. See [Sub-Entry Records](#sub-entry-records). |
+| 4 | `<ext>` | Sub-entry indicator string (possibly empty `""`): subset of `lkfadnx` in strictly canonical order (`l`, `k`, `f`, `a`, `d`, `n`, `x`) with no duplicate letters. See [Sub-Entry Records](#sub-entry-records). |
 | 5 | `<mode>` | Permission and special-mode bits (`S_ISUID \| S_ISGID \| S_ISVTX \| 0777`) in octal (`0000`–`7777`). File-type bits (`S_IFMT`) MUST NOT be included. Writers MUST emit 4 octal digits; readers MUST accept 1 to 4 octal digits in `0..07777`. |
 | 6 | `<size>` | Apparent file size in bytes (`0..2^64-1` decimal). MUST be `0` for every `<kind>` other than `f` (including `h`). |
 | 7 | `<mtime>` | Modification time as `<sec>` or `<sec>.<nsec>`, or `""` when unset. `<sec>` is a signed decimal integer in `-2^63..2^63-1`; `.<nsec>` is 9 ASCII digits (`000000000`–`999999999`) representing nanoseconds forward from `<sec>` (writers SHOULD omit `.<nsec>` when `0`). Empty `""` denotes unset and is distinct from Unix epoch `0`. |
@@ -93,6 +93,7 @@ Sub-entry records MUST NOT appear anywhere else in the stream.
 | `<ext>` letter | Record syntax | Constraints |
 | --- | --- | --- |
 | `l` | `/link/<target_path>\0\n` | Mandatory when `<kind>` is `h` or `l`; prohibited for all other `<kind>` values. `<target_path>` is non-empty opaque bytes after `/link/` up to `\0\n`. |
+| `k` | `/nlink/<count>\0\n` | The link count of the file (`st_nlink`) when the planner read it. `<count>` is a canonical decimal integer in `2..2^64-1`. Prohibited when the link count is 1. Prohibited when `<kind>` is `h` or `d`. |
 | `f` | `/fflags/<text>\0\n` | Non-empty comma-separated file-flag list (e.g. `nodump,uchg`), containing no `/`, `\n`, or NUL. Prohibited when the entry has no flags. |
 | `a` | `/acl:access/<text>\0\n` | Non-empty single-line compact POSIX.1e access ACL text after `/acl:access/`. Prohibited when only base `<mode>` permissions apply. |
 | `d` | `/acl:default/<text>\0\n` | Non-empty single-line compact POSIX.1e default ACL text after `/acl:default/`. Permitted only when `<kind> = d`. |
@@ -115,8 +116,14 @@ neither `h` nor `d`). Cross-slice hardlinks are prohibited:
   `<kind> = f` with its full `<size>`), and only subsequent occurrences within
   that same slice use `<kind> = h`.
 
-Readers MUST reject any `<kind> = h` record whose target has not already
-appeared in the current slice.
+A planner MUST write the `k` sub-entry for an entry that is the target of a
+`<kind> = h` record. The archiver uses the link count to find the entries that
+later `h` records can name.
+
+A planner MUST NOT write a `<kind> = h` record whose target is not an earlier
+entry of the same slice. A reader does not check this rule, because the check
+keeps every path of a slice in memory. If a plan breaks the rule, the slice
+with the `h` record is not self-contained.
 
 ## Ordering and Structural Validation
 
@@ -158,6 +165,12 @@ When creating a `payload_pax` archive from a plan:
      file (`actual > <size>`) is truncated to `<size>` bytes; a truncated or
      mid-read-failed file (`actual < <size>`) is zero-padded (`0x00`) to
      `<size>` bytes; a `<blake3>` mismatch is reported as a warning.
+     If the skipped file has the `k` sub-entry and is the target of
+     `<kind> = h` records, no pax entry can name it. The archiver then
+     stores the first of these `h` entries that it can open as a regular
+     file. This regular file has the path of the `h` entry. Its other fields, with `<size>`, `<blake3>` and the `ext`
+     metadata, are those of the skipped target. The later `h` entries of
+     that target name this regular file as their hardlink target.
    - **Strict mode (optional):** Any open error, read error, byte-count
      mismatch, or `<blake3>` mismatch MUST immediately abort archiving as a
      fatal error.

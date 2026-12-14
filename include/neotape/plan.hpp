@@ -7,7 +7,6 @@
 #include <istream>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace neotape {
@@ -29,6 +28,9 @@ struct PlanXattr {
     bool operator==(const PlanXattr &) const = default;
 };
 
+// The order of xattr names in a plan record: unsigned byte order.
+bool plan_xattr_name_less(std::string_view a, std::string_view b);
+
 struct PlannedEntry {
     uint64_t slice = 0, file_num = 0;
     char kind = '?';
@@ -49,6 +51,9 @@ struct PlannedEntry {
     std::string acl_default_text;
     std::string acl_nfs4_text;
     std::vector<PlanXattr> xattrs;
+    // The link count of the file when the planner read it, if that count is
+    // 2 or more. Later hardlink records of the slice can then name the entry.
+    uint64_t nlink = 1;
 };
 struct PlanRecord {
     std::optional<std::string> chdir_dir;
@@ -80,7 +85,6 @@ class PlanReader {
     std::filesystem::path path_;
     uint64_t record_num_ = 0;
     std::optional<PlannedEntry> previous_;
-    std::unordered_set<std::string> slice_linkable_paths_;
 };
 void write_plan_record(FILE *output, const PlanRecord &record);
 } // namespace neotape
