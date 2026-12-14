@@ -112,6 +112,9 @@ RecordReader::RecordReader(const MediaLocator &source) {
         throw std::invalid_argument("record reader requires tape or spool");
 }
 
+RecordReader::RecordReader(std::unique_ptr<mt::TapeDevice> device)
+    : device_(std::move(device)) {}
+
 MediaRecord RecordReader::next() {
     if (ended_)
         return {};

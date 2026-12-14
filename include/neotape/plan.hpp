@@ -7,6 +7,7 @@
 #include <istream>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace neotape {
@@ -85,6 +86,9 @@ class PlanReader {
     std::filesystem::path path_;
     uint64_t record_num_ = 0;
     std::optional<PlannedEntry> previous_;
+    // Paths of the entries of the current slice that have a link count.
+    // Only these entries can be the target of a hardlink record.
+    std::unordered_set<std::string> slice_link_targets_;
 };
 void write_plan_record(FILE *output, const PlanRecord &record);
 } // namespace neotape

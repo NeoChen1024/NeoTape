@@ -9,11 +9,12 @@
 namespace neotape {
 
 struct TcpArchiverOptions {
-    // log_label, payload_kind, and on_ack are owned by run_tcp_archiver. A
-    // resumed archive sets archive_uuid, first_global_seq,
-    // initial_content_bytes, and initial_archive_digest together with
-    // pax.first_slice.
+    // log_label and on_ack are owned by run_tcp_archiver. A resumed archive
+    // sets archive_uuid, first_global_seq, initial_content_bytes, and
+    // initial_archive_digest together with pax.first_slice.
     VolumeServerOptions server;
+    std::string archive_name;
+    int64_t created_utc = created_utc_unspecified;
     uint64_t initial_content_bytes = 0;
     Hash initial_archive_digest{};
     // Store pax.plan_path as the archive catalog at the start of slice 0.

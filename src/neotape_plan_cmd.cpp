@@ -1055,6 +1055,23 @@ class PlannerScanner {
     }
 };
 
+// A plan reader opens each planned path from the base directory of the plan.
+// The planner strips the leading '/' of an absolute source, so such a path
+// names the source only when the base directory is '/'. Any other base
+// directory gives a path that names no file, or a different file.
+void require_plan_path_names_source(const neotape::SourceSpec &spec,
+                                    const fs::path &source) {
+    fs::path const from_base =
+        fs::absolute(spec.archive_prefix.empty() ? "." : spec.archive_prefix)
+            .lexically_normal();
+    if (from_base == spec.open_path)
+        return;
+    fail(format("source {} has the plan path '{}', which does not name it "
+                "from the base directory {}; use -C / with an absolute source",
+                source.string(), spec.archive_prefix,
+                fs::current_path().string()));
+}
+
 void run_plan(Options &opts) {
     neotape::StdioFile output =
         opts.output_path == "-"
@@ -1073,6 +1090,7 @@ void run_plan(Options &opts) {
     sources.reserve(opts.sources.size());
     for (const fs::path &source : opts.sources) {
         sources.push_back(neotape::make_source_spec(source.generic_string()));
+        require_plan_path_names_source(sources.back(), source);
     }
 
     vector<uint64_t> slice_sizes;

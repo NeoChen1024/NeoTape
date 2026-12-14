@@ -91,10 +91,9 @@ Options parse_args(int argc, char **argv) {
                 opts.created_utc = neotape::parse_created_utc_arg(optarg);
                 break;
             case 'r':
-                opts.retention_frame_count =
-                    static_cast<uint64_t>(neotape::parse_uint(
-                        optarg, "retention frame count", 1,
-                        neotape::max_replay_window));
+                opts.retention_frame_count = static_cast<uint64_t>(
+                    neotape::parse_uint(optarg, "retention frame count", 1,
+                                        neotape::max_replay_window));
                 break;
             case 'd':
                 opts.debug = true;
@@ -144,12 +143,10 @@ Options parse_args(int argc, char **argv) {
 
 void produce_raw_frames(FILE *input, const string &archive_uuid,
                         const Options &opts, int64_t created_utc,
-                        bool signed_frames,
-                        neotape::VolumeRecordQueue &queue) {
-    neotape::FrameBuilder builder(opts.volume_block_size, archive_uuid,
-                                  opts.archive_name, created_utc,
-                                  neotape::PayloadKind::RAW, 0, 0, {},
-                                  signed_frames);
+                        bool signed_frames, neotape::VolumeRecordQueue &queue) {
+    neotape::FrameBuilder builder(
+        opts.volume_block_size, archive_uuid, opts.archive_name, created_utc,
+        neotape::PayloadKind::RAW, 0, 0, {}, signed_frames);
     std::vector<std::byte> buf(1024ULL * 1024ULL);
     for (;;) {
         size_t const n = std::fread(buf.data(), 1, buf.size(), input);
@@ -171,14 +168,7 @@ void produce_raw_frames(FILE *input, const string &archive_uuid,
                                                       .global_seq_num = 0,
                                                       .tape_eof = true,
                                                       .done = false});
-    neotape::push_record(queue,
-                         neotape::VolumeRecord{
-                             .record = {},
-                             .global_seq_num = builder.next_global_seq_num(),
-                             .tape_eof = false,
-                             .done = true,
-                             .end_summary = builder.end_summary(),
-                         });
+    neotape::push_archive_end(queue, builder);
 }
 
 neotape::VolumeServerSummary run_raw_store(FILE *input, const Options &opts) {
@@ -187,9 +177,6 @@ neotape::VolumeServerSummary run_raw_store(FILE *input, const Options &opts) {
     neotape::VolumeServerOptions server_opts;
     server_opts.listen_address = opts.listen_address;
     server_opts.volume_block_size = opts.volume_block_size;
-    server_opts.archive_name = opts.archive_name;
-    server_opts.created_utc = created_utc;
-    server_opts.payload_kind = neotape::PayloadKind::RAW;
     server_opts.retention_frame_count = opts.retention_frame_count;
     server_opts.log_label = "neotape-raw-store";
     if (opts.sign_secret_key_file.has_value()) {

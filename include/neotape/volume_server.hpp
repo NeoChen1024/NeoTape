@@ -14,12 +14,13 @@
 
 namespace neotape {
 
+// One item from the producer: a frame, a slice boundary (`tape_eof`), or the
+// archive_end record (`done`), which is the last item.
 struct VolumeRecord {
     std::vector<std::byte> record;
     uint64_t global_seq_num = 0;
     bool tape_eof = false;
     bool done = false;
-    ArchiveEndSummary end_summary{};
 };
 
 // The queue from the producer of an archive to the volume server. The server
@@ -51,6 +52,8 @@ class VolumeRecordQueue {
 // stopped consuming.
 void push_record(VolumeRecordQueue &queue, VolumeRecord record);
 void push_frames(VolumeRecordQueue &queue, std::vector<BuiltFrame> frames);
+// Ends the archive: pushes the archive_end record of `builder`.
+void push_archive_end(VolumeRecordQueue &queue, const FrameBuilder &builder);
 
 struct VolumeServeResult {
     bool archive_complete = false;
@@ -87,9 +90,6 @@ struct VolumeServerSummary {
 struct VolumeServerOptions {
     std::string listen_address;
     uint32_t volume_block_size = 4 * 1024 * 1024;
-    std::string archive_name;
-    int64_t created_utc = created_utc_unspecified;
-    PayloadKind payload_kind = PayloadKind::RAW;
     uint64_t initial_volume_seq_num = 1;
     uint64_t retention_frame_count = 256;
     std::string log_label;
@@ -107,8 +107,7 @@ using VolumeProducer = std::function<void(const std::string &archive_uuid,
 
 VolumeServeResult
 serve_volume_client(int client, const VolumeServerOptions &opts,
-                    const std::string &archive_uuid, VolumeServeState &state,
-                    FrameRetentionBuffer &retention,
+                    VolumeServeState &state, FrameRetentionBuffer &retention,
                     VolumeRecordQueue &frame_queue,
                     const std::function<std::string()> &get_error_text);
 

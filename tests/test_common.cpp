@@ -1,8 +1,11 @@
+#include "neotape/bounded_buffer.hpp"
 #include "neotape/common.hpp"
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 TEST_CASE("unsigned numeric arguments reject malformed and out-of-range input",
           "[unit][cli]") {
@@ -103,4 +106,20 @@ TEST_CASE("display escaping keeps UTF-8 text and escapes unsafe bytes",
     // Neighbouring ordinary punctuation U+2010 and U+2030 stay readable.
     REQUIRE(escape_bytes_for_diagnostic("\xe2\x80\x90\xe2\x80\xb0") ==
             "\xe2\x80\x90\xe2\x80\xb0");
+}
+
+TEST_CASE("bounded buffer does not keep the spare allocation of a chunk",
+          "[unit][common]") {
+    // A producer that reserves a large chunk and fills little of it must not
+    // make the buffer hold more memory than about twice its counted bytes.
+    neotape::BoundedBuffer buffer(1024);
+    std::vector<std::byte> chunk;
+    chunk.reserve(1024 * 1024);
+    chunk.assign(100, std::byte{0x5a});
+    REQUIRE(buffer.push(std::move(chunk)));
+    REQUIRE(buffer.size_bytes() == 100);
+
+    auto const held = buffer.pop();
+    REQUIRE(held == std::vector<std::byte>(100, std::byte{0x5a}));
+    REQUIRE(held.capacity() <= 200);
 }

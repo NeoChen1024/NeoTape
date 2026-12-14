@@ -59,6 +59,10 @@ Responsibilities:
 **One instance.**  Consumes `order_queue` in strict FIFO sequence order and
 pushes ordered output into the `BoundedBuffer` (`bb1`).
 
+`bb1` limits the content bytes that it holds. `bb1` copies a chunk whose
+allocation is more than twice its content, so the limit also bounds the memory
+of the queued chunks.
+
 Responsibilities:
 
 - For `InlineBytes`: pushes the pre-serialised bytes directly to `bb1`.
@@ -184,6 +188,10 @@ memory. The pax writer consumes the plan one record at a time through
 `PlanReader`, the archiver copies it into the slice 0 catalog through a
 fixed-size buffer, and the extractor writes catalog payloads out frame by
 frame. New consumers of the plan or the catalog must stream it the same way.
+
+`PlanReader` keeps one set of paths: the entries of the current slice that have
+a link count. `PlanReader` needs this set to check hardlink targets. The set is
+empty again at each slice start.
 
 ## Shutdown sequence
 

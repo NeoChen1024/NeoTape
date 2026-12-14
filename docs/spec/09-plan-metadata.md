@@ -52,6 +52,8 @@ follow such a symlink.
 This directive is emitted whenever the user specified `-C <dir>` on the command
 line. `/chdir/` MUST appear at most once and MUST be the first record in the
 stream. All subsequent entry records are resolved relative to this directory.
+If the stream has no `/chdir/` record, the archiver resolves entry records
+relative to its own working directory.
 
 ### Main Entry Record
 
@@ -120,10 +122,10 @@ A planner MUST write the `k` sub-entry for an entry that is the target of a
 `<kind> = h` record. The archiver uses the link count to find the entries that
 later `h` records can name.
 
-A planner MUST NOT write a `<kind> = h` record whose target is not an earlier
-entry of the same slice. A reader does not check this rule, because the check
-keeps every path of a slice in memory. If a plan breaks the rule, the slice
-with the `h` record is not self-contained.
+A reader MUST reject a `<kind> = h` record whose `<target_path>` is not the
+`<filepath>` of an earlier entry of the same slice that has the `k` sub-entry.
+For this check, a reader keeps the `<filepath>` of each entry of the current
+slice that has the `k` sub-entry.
 
 ## Ordering and Structural Validation
 
@@ -165,12 +167,12 @@ When creating a `payload_pax` archive from a plan:
      file (`actual > <size>`) is truncated to `<size>` bytes; a truncated or
      mid-read-failed file (`actual < <size>`) is zero-padded (`0x00`) to
      `<size>` bytes; a `<blake3>` mismatch is reported as a warning.
-     If the skipped file has the `k` sub-entry and is the target of
-     `<kind> = h` records, no pax entry can name it. The archiver then
-     stores the first of these `h` entries that it can open as a regular
-     file. This regular file has the path of the `h` entry. Its other fields, with `<size>`, `<blake3>` and the `ext`
-     metadata, are those of the skipped target. The later `h` entries of
-     that target name this regular file as their hardlink target.
+     If the skipped file is the target of `<kind> = h` records, no pax
+     entry can name it. The archiver then stores the first of these `h`
+     entries that it can open as a regular file. This regular file has the
+     path of the `h` entry. Its other fields, with `<size>`, `<blake3>` and
+     the `ext` metadata, are those of the skipped target. The later `h`
+     entries of that target name this regular file as their hardlink target.
    - **Strict mode (optional):** Any open error, read error, byte-count
      mismatch, or `<blake3>` mismatch MUST immediately abort archiving as a
      fatal error.

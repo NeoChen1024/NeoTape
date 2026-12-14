@@ -336,6 +336,64 @@ TEST_CASE("plan reader reads and validates the link count", "[unit][plan]") {
                             "/nlink/2\0\n"s));
 }
 
+TEST_CASE("plan reader accepts a hardlink only to an earlier entry of the "
+          "slice that has a link count",
+          "[unit][plan]") {
+    auto read_all = [](const std::string &content) {
+        std::istringstream in(content);
+        neotape::PlanReader reader(in, "mem");
+        size_t entries = 0;
+        while (auto record = reader.next())
+            entries += record->entry.has_value();
+        return entries;
+    };
+    // The records are written by hand from docs/spec/09-plan-metadata.md.
+    // Each rejected input differs from the accepted one only in the property
+    // under test.
+
+    // Two hardlinks to one target, and a second target in the next slice.
+    REQUIRE(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                     "/nlink/3\0\n"
+                     "/0/1/h/l/0644/0///0//0////b\0\n"
+                     "/link/a\0\n"
+                     "/0/2/h/l/0644/0///0//0////c\0\n"
+                     "/link/a\0\n"
+                     "/1/0/f/k/0644/0///0//0////a\0\n"
+                     "/nlink/3\0\n"
+                     "/1/1/h/l/0644/0///0//0////d\0\n"
+                     "/link/a\0\n"s) == 5);
+    // The target has no link count.
+    REQUIRE_THROWS(read_all("/0/0/f//0644/0///0//0////a\0\n"
+                            "/0/1/h/l/0644/0///0//0////b\0\n"
+                            "/link/a\0\n"s));
+    // The target is in the previous slice.
+    REQUIRE_THROWS(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                            "/nlink/3\0\n"
+                            "/1/0/h/l/0644/0///0//0////b\0\n"
+                            "/link/a\0\n"s));
+    // The target comes after the hardlink.
+    REQUIRE_THROWS(read_all("/0/0/h/l/0644/0///0//0////b\0\n"
+                            "/link/a\0\n"
+                            "/0/1/f/k/0644/0///0//0////a\0\n"
+                            "/nlink/3\0\n"s));
+    // The target is not an entry.
+    REQUIRE_THROWS(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                            "/nlink/3\0\n"
+                            "/0/1/h/l/0644/0///0//0////b\0\n"
+                            "/link/x\0\n"s));
+    // The target is another hardlink record.
+    REQUIRE_THROWS(read_all("/0/0/f/k/0644/0///0//0////a\0\n"
+                            "/nlink/3\0\n"
+                            "/0/1/h/l/0644/0///0//0////b\0\n"
+                            "/link/a\0\n"
+                            "/0/2/h/l/0644/0///0//0////c\0\n"
+                            "/link/b\0\n"s));
+    // The target is a directory.
+    REQUIRE_THROWS(read_all("/0/0/d//0755/0///0//0////a\0\n"
+                            "/0/1/h/l/0644/0///0//0////b\0\n"
+                            "/link/a\0\n"s));
+}
+
 TEST_CASE("spool filename grammar is 8.3, case-insensitive, and ignores "
           "unrelated files",
           "[unit][media]") {

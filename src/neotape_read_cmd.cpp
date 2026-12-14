@@ -108,16 +108,26 @@ int main(int argc, char **argv) {
         bool stop_reading_media = false;
         bool sent_archive_end = false;
 
+        // Tell the extractor why the connection ends. The extractor can
+        // already be gone, so a failed send does not change the outcome.
+        auto reject = [&](const string &text) {
+            try {
+                neotape::send_error(fd, text.c_str());
+            } catch (const std::exception &) {
+            }
+            fail(text);
+        };
+
         auto handle_message = [&](const Message &msg) {
             switch (msg.type) {
             case MessageType::next_frame: {
                 auto const credit =
                     neotape::tcp::parse_next_frame_credit(msg.payload);
                 if (!credit.has_value())
-                    fail("invalid next_frame credit payload");
+                    reject("invalid next_frame credit payload");
                 if (!stop_reading_media) {
                     if (*credit > UINT64_MAX - credits)
-                        fail("next_frame credit overflow");
+                        reject("next_frame credit overflow");
                     credits += *credit;
                 }
                 break;
@@ -126,7 +136,7 @@ int main(int argc, char **argv) {
                 if (msg.payload.size() != 8 || pending_acks.empty() ||
                     neotape::le64_from_bytes(msg.payload) !=
                         pending_acks.front()) {
-                    fail("ack_frame does not match the sent record");
+                    reject("ack_frame does not match the sent record");
                 }
                 pending_acks.pop_front();
                 break;
@@ -135,8 +145,8 @@ int main(int argc, char **argv) {
                 fail(neotape::error_payload_text(msg.payload,
                                                  "extractor reported error"));
             default:
-                fail(format("unexpected message type {}",
-                            static_cast<int>(msg.type)));
+                reject(format("unexpected message type {}",
+                              static_cast<int>(msg.type)));
             }
         };
 

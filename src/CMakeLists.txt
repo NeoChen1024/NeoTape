@@ -53,6 +53,13 @@ target_link_libraries(neotape_tape PUBLIC
     neotape_format
 )
 
+neotape_library(neotape_catalog_reader neotape_catalog.cpp)
+target_link_libraries(neotape_catalog_reader PUBLIC
+    neotape_tape
+    neotape_validation
+    neotape_signature
+)
+
 neotape_library(neotape_writer neotape_writer.cpp)
 target_link_libraries(neotape_writer PUBLIC
     neotape_common
@@ -150,6 +157,7 @@ neotape_executable(neotape_inspect neotape-inspect neotape_inspect_cmd.cpp
     neotape_validation
 )
 neotape_executable(neotape_catalog neotape-catalog neotape_catalog_cmd.cpp
+    neotape_catalog_reader
     neotape_common
     neotape_format
     neotape_plan_codec

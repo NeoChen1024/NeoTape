@@ -1,9 +1,9 @@
+#include "neotape/catalog.hpp"
 #include "neotape/common.hpp"
 #include "neotape/format.hpp"
 #include "neotape/media.hpp"
 #include "neotape/plan.hpp"
 #include "neotape/signature.hpp"
-#include "neotape/validate.hpp"
 
 #include <cstdlib>
 #include <format>
@@ -11,7 +11,6 @@
 #include <getopt.h>
 #include <iostream>
 #include <optional>
-#include <streambuf>
 #include <string>
 #include <vector>
 
@@ -20,11 +19,7 @@ namespace {
 using neotape::fail;
 using neotape::usage_error;
 
-using neotape::ChannelType;
-using neotape::CheckedFrame;
-using neotape::FrameHeader;
 using neotape::MediaLocator;
-using neotape::RecordEvent;
 using std::format;
 using std::string;
 using std::vector;
@@ -122,119 +117,6 @@ Options parse_args(int argc, char **argv) {
                           : OutputMode::raw;
     return opts;
 }
-
-// Presents the leading ch_metadata stream of an archive as a byte stream.
-// Reading stops at the stream's END frame, leaving a tape positioned right
-// after it; nothing beyond the catalog is read.
-class CatalogStreambuf : public std::streambuf {
-  public:
-    explicit CatalogStreambuf(const Options &opts)
-        : opts_(opts), reader_(std::in_place, opts.sources.front()) {}
-
-  protected:
-    int_type underflow() override {
-        while (!ended_) {
-            load_frame();
-            if (gptr() != egptr())
-                return traits_type::to_int_type(*gptr());
-        }
-        return traits_type::eof();
-    }
-
-  private:
-    void load_frame() {
-        bool saw_filemark_after_frame = false;
-        for (;;) {
-            auto media = reader_->next();
-            if (media.event == RecordEvent::filemark) {
-                if (saw_frame_on_volume_)
-                    saw_filemark_after_frame = true;
-                continue;
-            }
-            if (media.event == RecordEvent::end) {
-                if (!saw_frame_)
-                    throw std::runtime_error("no NeoTape frame found");
-                if (source_index_ + 1 >= opts_.sources.size()) {
-                    throw std::runtime_error(
-                        "catalog ends before its END frame; pass subsequent "
-                        "--source volumes in order");
-                }
-                saw_filemark_after_frame = false;
-                saw_frame_on_volume_ = false;
-                validator_.begin_connection();
-                reader_.emplace(opts_.sources[++source_index_]);
-                continue;
-            }
-            if (saw_filemark_after_frame) {
-                throw std::runtime_error(
-                    "catalog ends at filemark before its END frame");
-            }
-            record_ = std::move(media.record);
-            auto const *data =
-                reinterpret_cast<const uint8_t *>(record_.data());
-            if (!saw_frame_on_volume_ &&
-                !neotape::has_frame_magic(data, record_.size())) {
-                // Recovery bundle or other foreign tape file ahead of the
-                // frames. Each volume can have one.
-                reader_->skip_file();
-                continue;
-            }
-            saw_frame_on_volume_ = true;
-
-            CheckedFrame const frame =
-                neotape::check_frame(data, record_.size());
-            FrameHeader const &header = frame.header;
-            if (!saw_frame_) {
-                if (header.global_frame_seq_num != 0)
-                    throw std::runtime_error(
-                        format("this is not the start of an archive (global "
-                               "frame {}); the catalog is at the start of the "
-                               "first volume",
-                               header.global_frame_seq_num));
-                if (header.channel_type != ChannelType::CH_METADATA)
-                    throw std::runtime_error("archive has no catalog");
-                saw_frame_ = true;
-            } else if (header.channel_type != ChannelType::CH_METADATA) {
-                throw std::runtime_error("catalog ends before its END frame");
-            }
-            if (auto error = validator_.validate(frame, data))
-                throw std::runtime_error(*error);
-            if (validator_.last_was_replay) {
-                continue;
-            }
-            auto const signature = neotape::validate_frame_signature(
-                header, opts_.verify_keys, opts_.require_signed);
-            if (signature.error)
-                throw std::runtime_error(*signature.error);
-            if (signature.status ==
-                    neotape::FrameSignatureStatus::signed_unverified &&
-                !warned_unverified_) {
-                std::cerr << "neotape-catalog: warning: signed frames are not "
-                             "authenticated because no public key is "
-                             "configured\n";
-                warned_unverified_ = true;
-            }
-
-            ended_ = neotape::has_frame_flag_end(header.flags);
-            char *const payload = reinterpret_cast<char *>(record_.data()) +
-                                  neotape::fixed_header_size;
-            setg(payload, payload, payload + header.frame_payload_size);
-            return;
-        }
-    }
-
-    const Options &opts_;
-    std::size_t source_index_ = 0;
-    std::optional<neotape::RecordReader> reader_;
-    neotape::FrameValidator validator_;
-    vector<std::byte> record_;
-    bool saw_frame_ = false;
-    // Reset for each source: a foreign tape file can precede the frames on
-    // every volume.
-    bool saw_frame_on_volume_ = false;
-    bool ended_ = false;
-    bool warned_unverified_ = false;
-};
 
 string format_mtime(const std::optional<neotape::PlanTimestamp> &mtime) {
     return mtime ? neotape::format_utc_iso8601(mtime->sec) : "unspecified";
@@ -342,7 +224,12 @@ int main(int argc, char **argv) {
                 fail(format("open {}: cannot read", *opts.plan_path));
             run(opts, plan, *opts.plan_path, output);
         } else {
-            CatalogStreambuf buffer(opts);
+            neotape::CatalogStreambuf buffer(
+                opts.sources.size(),
+                [&](std::size_t index) {
+                    return neotape::RecordReader(opts.sources[index]);
+                },
+                opts.verify_keys, opts.require_signed);
             std::istream catalog(&buffer);
             // Frame errors must reach the catch below, not turn into EOF.
             catalog.exceptions(std::ios::badbit);

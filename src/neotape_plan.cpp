@@ -493,6 +493,17 @@ std::optional<PlanRecord> PlanReader::next() {
             apply_sub_record(entry, sub_kind, sub_record);
         }
 
+        if (previous_ && entry.slice != previous_->slice)
+            slice_link_targets_.clear();
+        if (entry.kind == 'h') {
+            if (!slice_link_targets_.contains(entry.link_target))
+                throw std::runtime_error(
+                    "hardlink target is not an earlier entry of the slice "
+                    "that has a link count");
+        } else if (entry.nlink > 1) {
+            slice_link_targets_.insert(entry.path);
+        }
+
         previous_ = entry;
         return parsed.record;
     } catch (const std::exception &error) {

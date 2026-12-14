@@ -7,6 +7,11 @@ BoundedBuffer::BoundedBuffer(size_t capacity_bytes)
 BoundedBuffer::~BoundedBuffer() = default;
 
 bool BoundedBuffer::push(std::vector<std::byte> item) {
+    // The limit counts content bytes. An item that keeps a much larger
+    // allocation would let the buffer hold many times its limit in memory.
+    if (item.capacity() / 2 > item.size()) {
+        item = std::vector<std::byte>(item.begin(), item.end());
+    }
     std::unique_lock lock(mtx_);
     not_full_.wait(lock,
                    [this] { return total_bytes_ < capacity_ || closed_; });

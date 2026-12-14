@@ -261,6 +261,12 @@ slice 0, so the plan must be a regular file that stays unchanged while the
 archiver runs. `--plan-write-mode no` leaves the catalog out; `slice0` is the
 default.
 
+The plan stores each source path without a leading `/`. A plan reader opens
+that path from the `-C` directory. If the plan has no `-C` directory, the plan
+reader uses its own working directory. `neotape-plan` rejects a source whose
+plan path does not name the source from that directory. Use `-C /` with an
+absolute source.
+
 `neotape-plan` freezes file permissions, timestamps, ownership, device numbers,
 symlinks, hardlink targets within each slice, file flags, POSIX.1e/NFSv4 ACLs,
 and extended attributes; pass `-H, --hash` to record full-file BLAKE3 digests

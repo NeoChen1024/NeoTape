@@ -27,12 +27,13 @@ void patch_volume_seq_num(std::vector<std::byte> &record,
                           const SignifySecretKey *signer = nullptr);
 
 // Build a complete archive_end record.
-std::vector<std::byte> build_archive_end_record(
-    uint32_t block_size, uint64_t volume_seq_num,
-    const std::string &archive_uuid, const std::string &archive_name,
-    int64_t created_utc, PayloadKind payload_kind, uint64_t global_seq_num,
-    const ArchiveEndSummary &summary = {},
-    const SignifySecretKey *signer = nullptr);
+std::vector<std::byte>
+build_archive_end_record(uint32_t block_size, uint64_t volume_seq_num,
+                         const std::string &archive_uuid,
+                         const std::string &archive_name, int64_t created_utc,
+                         PayloadKind payload_kind, uint64_t global_seq_num,
+                         const ArchiveEndSummary &summary = {},
+                         const SignifySecretKey *signer = nullptr);
 
 // ── Frame retention buffer ───────────────────────────────────────────
 
@@ -115,9 +116,7 @@ class FrameBuilder {
         return total_content_bytes_;
     }
 
-    [[nodiscard]] const Hash &archive_digest() const {
-        return archive_digest_;
-    }
+    [[nodiscard]] const Hash &archive_digest() const { return archive_digest_; }
 
     [[nodiscard]] ArchiveEndSummary end_summary() const {
         return ArchiveEndSummary{
@@ -126,6 +125,11 @@ class FrameBuilder {
             .archive_digest = archive_digest_,
         };
     }
+
+    // The archive_end record that follows the frames built so far. It has
+    // the identity of those frames and their summary. The volume server
+    // assigns its volume_seq_num. Throws if payload bytes wait for flush().
+    [[nodiscard]] BuiltFrame build_archive_end() const;
 
   private:
     BuiltFrame build_frame(std::span<const std::byte> payload, bool is_final);

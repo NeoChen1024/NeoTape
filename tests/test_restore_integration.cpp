@@ -190,6 +190,56 @@ TEST_CASE("planner preserves hardlinks in generated pax slices",
     REQUIRE(fs::equivalent(output / "a.txt", output / "b.txt"));
 }
 
+TEST_CASE("planner accepts an absolute source only with the base directory /",
+          "[integration][plan]") {
+    TemporaryDirectory temporary;
+    fs::path const source = temporary.path() / "source";
+    fs::path const other_base = temporary.path() / "base";
+    fs::path const plan = temporary.path() / "plan";
+    fs::create_directory(source);
+    std::ofstream(source / "a.txt") << "the scanned file\n";
+    REQUIRE(source.is_absolute());
+
+    // The planner strips the leading '/' of the source. From `other_base`
+    // that path names this decoy, not the scanned file.
+    fs::path const decoy = other_base / source.relative_path() / "a.txt";
+    fs::create_directories(decoy.parent_path());
+    std::ofstream(decoy) << "another file\n";
+
+    SECTION("without -C, the planner rejects the source") {
+        auto const result = Process::run(
+            ProcessOptions{{NEOTAPE_PLAN, "-o", plan.string(), source.string()}},
+            30s);
+        REQUIRE_FALSE(result.timed_out);
+        REQUIRE(result.exit_code != 0);
+    }
+    SECTION("with another base directory, the planner rejects the source") {
+        auto const result = Process::run(
+            ProcessOptions{{NEOTAPE_PLAN, "-C", other_base.string(), "-o",
+                            plan.string(), source.string()}},
+            30s);
+        REQUIRE_FALSE(result.timed_out);
+        REQUIRE(result.exit_code != 0);
+    }
+    SECTION("with -C /, the pax slice holds the scanned file") {
+        require_success(Process::run(
+            ProcessOptions{{NEOTAPE_PLAN, "-C", "/", "-o", plan.string(),
+                            source.string()}},
+            30s));
+        fs::path const prefix = temporary.path() / "planned-";
+        // The working directory of the writer differs from the base
+        // directory, so the /chdir/ record must select the files.
+        ProcessOptions writer{{NEOTAPE_MT_PAX, "--plan", plan.string(),
+                               "--slice-output-prefix", prefix.string()}};
+        writer.working_directory = other_base;
+        require_success(Process::run(std::move(writer), 60s));
+        fs::path const output = temporary.path() / "output";
+        extract_pax(temporary.path() / "planned-000000.pax", output);
+        REQUIRE(read_file(output / source.relative_path() / "a.txt") ==
+                "the scanned file\n");
+    }
+}
+
 TEST_CASE("two volumes restore one continuous archive",
           "[integration][restore][multi-volume][socket]") {
     TemporaryDirectory temporary;

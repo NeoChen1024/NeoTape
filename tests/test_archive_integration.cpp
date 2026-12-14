@@ -6,6 +6,7 @@
 #include "support/temp_directory.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -343,6 +344,66 @@ TEST_CASE("reader keeps at most 1024 frames without an ACK in flight",
             ++frames;
     }
     REQUIRE(frames == limit);
+    ProcessResult const ended = reader.wait(30s);
+    REQUIRE_FALSE(ended.timed_out);
+    REQUIRE(ended.exit_code != 0);
+}
+
+TEST_CASE("reader answers a protocol violation with an error message",
+          "[integration][protocol][reader][socket]") {
+    // docs/spec/07-tcp-protocol.md: a message is 1 type byte, an 8-byte
+    // little-endian length and the payload. Type 1 is next_frame, 4 is
+    // error and 5 is ack_frame. The bytes are written by hand, so the test
+    // does not depend on the encoder of the reader.
+    auto const violation = GENERATE(
+        // next_frame with a 3-byte payload
+        std::vector<uint8_t>{1, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0},
+        // next_frame with credit 0
+        std::vector<uint8_t>{1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        // ack_frame for a frame that the reader did not send
+        std::vector<uint8_t>{5, 8, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0,
+                             0},
+        // frame_record, which an extractor never sends
+        std::vector<uint8_t>{2, 0, 0, 0, 0, 0, 0, 0, 0});
+    CAPTURE(violation);
+
+    TemporaryDirectory temporary;
+    fs::path const spool = temporary.path() / "spool";
+    fs::path const extract_socket = temporary.path() / "extract.sock";
+    fs::create_directory(spool);
+
+    neotape::FdGuard listener(
+        neotape::create_listener("unix://" + extract_socket.string()));
+    timeval timeout{10, 0};
+    REQUIRE(::setsockopt(listener.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)) == 0);
+    Process reader(ProcessOptions{
+        {NEOTAPE_READ, "--source", "spool:" + spool.string(), "--connect",
+         "unix://" + extract_socket.string()}});
+    int const accepted = ::accept(listener.fd, nullptr, nullptr);
+    REQUIRE(accepted >= 0);
+    neotape::FdGuard connection(accepted);
+    REQUIRE(::setsockopt(connection.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)) == 0);
+    REQUIRE(::send(connection.fd, violation.data(), violation.size(),
+                   MSG_NOSIGNAL) == static_cast<ssize_t>(violation.size()));
+
+    std::vector<uint8_t> reply;
+    uint8_t buffer[256];
+    for (;;) {
+        ssize_t const n = ::recv(connection.fd, buffer, sizeof(buffer), 0);
+        REQUIRE(n >= 0);
+        if (n == 0)
+            break;
+        reply.insert(reply.end(), buffer, buffer + n);
+    }
+    REQUIRE(reply.size() > 9);
+    REQUIRE(reply[0] == 4);
+    uint64_t length = 0;
+    for (int i = 8; i >= 1; --i)
+        length = (length << 8) | reply[static_cast<size_t>(i)];
+    REQUIRE(length == reply.size() - 9);
+
     ProcessResult const ended = reader.wait(30s);
     REQUIRE_FALSE(ended.timed_out);
     REQUIRE(ended.exit_code != 0);

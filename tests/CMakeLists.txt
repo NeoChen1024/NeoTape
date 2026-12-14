@@ -26,7 +26,8 @@ if(BUILD_TESTING)
     target_link_options(test_tape_reader PRIVATE "-Wl,--wrap=read" "-Wl,--wrap=ioctl")
     neotape_unit_test(test_tape_io test_tape_io.cpp neotape_writer neotape_test_support)
     target_link_options(test_tape_io PRIVATE "-Wl,--wrap=write" "-Wl,--wrap=close")
-    neotape_unit_test(test_common test_common.cpp neotape_common)
+    neotape_unit_test(test_common test_common.cpp neotape_common
+        neotape_bounded_buffer)
     neotape_unit_test(test_resume test_resume.cpp
         neotape_resume neotape_test_support)
     neotape_unit_test(test_pax_pipeline test_pax_pipeline.cpp
@@ -38,6 +39,7 @@ if(BUILD_TESTING)
     neotape_unit_test(test_format test_format.cpp neotape_format NeoTape::Blake3)
     neotape_unit_test(test_validate test_validate.cpp neotape_validation neotape_frame_builder)
     neotape_unit_test(test_volume_server test_volume_server.cpp neotape_volume_server)
+    neotape_unit_test(test_catalog test_catalog.cpp neotape_catalog_reader)
     neotape_unit_test(test_signature test_signature.cpp
         neotape_frame_builder neotape_signature NeoTape::Signify)
     target_compile_definitions(test_signature PRIVATE

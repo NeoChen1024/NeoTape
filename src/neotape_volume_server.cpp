@@ -164,10 +164,17 @@ void push_frames(VolumeRecordQueue &queue, std::vector<BuiltFrame> frames) {
     }
 }
 
+void push_archive_end(VolumeRecordQueue &queue, const FrameBuilder &builder) {
+    BuiltFrame end = builder.build_archive_end();
+    push_record(queue, VolumeRecord{.record = std::move(end.record),
+                                    .global_seq_num = end.global_seq_num,
+                                    .tape_eof = false,
+                                    .done = true});
+}
+
 VolumeServeResult
 serve_volume_client(int client, const VolumeServerOptions &opts,
-                    const string &archive_uuid, VolumeServeState &state,
-                    FrameRetentionBuffer &retention,
+                    VolumeServeState &state, FrameRetentionBuffer &retention,
                     VolumeRecordQueue &frame_queue,
                     const std::function<string()> &get_error_text) {
     bool volume_committed = false;
@@ -192,8 +199,7 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
     // Process one client control message: -1 = error/disconnect, 0 = continue,
     // 1 = archive_end acknowledged.
     auto handle_request = [&](const Message &req) -> int {
-        if (archive_end_seq.has_value() &&
-            req.type != MessageType::ack_frame &&
+        if (archive_end_seq.has_value() && req.type != MessageType::ack_frame &&
             req.type != MessageType::next_frame) {
             send_error(client, "unexpected request after archive end");
             return -1;
@@ -359,30 +365,17 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
                         client, Message{MessageType::tape_eof, {}});
                     continue;
                 }
-                if (next->done) {
-                    uint64_t const ae_seq = next->global_seq_num;
-                    auto ae_record = build_archive_end_record(
-                        opts.volume_block_size, state.next_volume_seq_num,
-                        archive_uuid, opts.archive_name, opts.created_utc,
-                        opts.payload_kind, ae_seq, next->end_summary,
-                        opts.frame_signer ? &*opts.frame_signer : nullptr);
-                    retention.add(ae_seq, ae_record);
-                    archive_end_seq = ae_seq;
-                    peer_credits = 0;
-                    neotape::tcp::write_message(
-                        client, Message{MessageType::frame_record,
-                                        std::move(ae_record)});
-                    ++frames_served;
-                    ++next_send_seq;
-                    continue;
-                }
-
                 seq = next->global_seq_num;
                 if (seq != next_send_seq) {
                     send_error(client, "requested frame is no longer retained");
                     return disconnected();
                 }
-                --peer_credits;
+                if (next->done) {
+                    archive_end_seq = seq;
+                    peer_credits = 0;
+                } else {
+                    --peer_credits;
+                }
                 record = std::move(next->record);
                 retention.add(seq, record);
             }
@@ -391,9 +384,9 @@ serve_volume_client(int client, const VolumeServerOptions &opts,
                 send_error(client, "frame size mismatch");
                 return disconnected();
             }
-            patch_volume_seq_num(
-                record, state.next_volume_seq_num,
-                opts.frame_signer ? &*opts.frame_signer : nullptr);
+            patch_volume_seq_num(record, state.next_volume_seq_num,
+                                 opts.frame_signer ? &*opts.frame_signer
+                                                   : nullptr);
             NEOTAPE_DEBUG("{}: sending frame global_seq={}\n", opts.log_label,
                           seq);
             neotape::tcp::write_message(
@@ -487,9 +480,8 @@ VolumeServerSummary run_volume_server(const VolumeServerOptions &opts,
                           opts.log_label, state.next_volume_seq_num);
 
             uint64_t const committed_before = state.next_unacked_global_frame();
-            VolumeServeResult const result =
-                serve_volume_client(client, opts, archive_uuid, state,
-                                    retention, frame_queue, get_error_text);
+            VolumeServeResult const result = serve_volume_client(
+                client, opts, state, retention, frame_queue, get_error_text);
             summary.frame_transmissions += result.frame_transmissions;
             uint64_t const committed_after = state.next_unacked_global_frame();
             summary.committed_frames = committed_after - opts.first_global_seq;

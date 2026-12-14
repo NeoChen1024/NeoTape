@@ -2,9 +2,9 @@
 #include "neotape/tcp_protocol.hpp"
 #include "neotape/volume_server.hpp"
 
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
-#include <array>
 #include <chrono>
 #include <csignal>
 #include <future>
@@ -71,10 +71,9 @@ class ServerThread {
     std::thread thread_;
 };
 
-neotape::VolumeServerOptions options(std::string archive_name) {
+neotape::VolumeServerOptions options() {
     neotape::VolumeServerOptions opts;
     opts.volume_block_size = 4096;
-    opts.archive_name = std::move(archive_name);
     opts.log_label = "test";
     return opts;
 }
@@ -84,9 +83,8 @@ neotape::VolumeServeResult serve(const neotape::VolumeServerOptions &opts,
                                  neotape::VolumeRecordQueue &queue) {
     neotape::VolumeServeState state;
     neotape::FrameRetentionBuffer retention(opts.retention_frame_count);
-    return neotape::serve_volume_client(
-        server, opts, "00000000-0000-4000-8000-000000000123", state, retention,
-        queue, [] { return std::string(); });
+    return neotape::serve_volume_client(server, opts, state, retention, queue,
+                                        [] { return std::string(); });
 }
 } // namespace
 
@@ -98,7 +96,7 @@ TEST_CASE("volume server ends only the connection on a peer failure",
     uint8_t const garbage[9] = {0x7f, 0, 0, 0, 0, 0, 0, 0, 0};
     REQUIRE(::write(sockets.client(), garbage, sizeof garbage) ==
             sizeof garbage);
-    auto const result = serve(options("archive"), sockets.server(), queue);
+    auto const result = serve(options(), sockets.server(), queue);
     REQUIRE_FALSE(result.archive_complete);
     REQUIRE_FALSE(result.volume_committed);
 }
@@ -107,17 +105,17 @@ TEST_CASE("volume server propagates a local fault instead of retrying",
           "[unit][server]") {
     SocketPair sockets;
     neotape::VolumeRecordQueue queue;
-    // The producer is done; serving builds archive_end, whose header
-    // cannot carry an over-long label.
-    neotape::push_record(queue, neotape::VolumeRecord{.record = {},
-                                                      .global_seq_num = 0,
-                                                      .tape_eof = false,
-                                                      .done = true});
+    // The producer hands over a record that is not a frame. The server
+    // cannot give it a volume number.
+    neotape::push_record(
+        queue, neotape::VolumeRecord{.record = std::vector<std::byte>(4096),
+                                     .global_seq_num = 0,
+                                     .tape_eof = false,
+                                     .done = false});
     neotape::tcp::write_message(sockets.client(),
                                 neotape::tcp::next_frame_message(1));
-    REQUIRE_THROWS_WITH(
-        serve(options(std::string(100, 'x')), sockets.server(), queue),
-        Catch::Matchers::ContainsSubstring("archive label"));
+    REQUIRE_THROWS_WITH(serve(options(), sockets.server(), queue),
+                        Catch::Matchers::ContainsSubstring("magic"));
 }
 
 TEST_CASE("volume server rejects empty or zero-credit next_frame",
@@ -130,7 +128,7 @@ TEST_CASE("volume server rejects empty or zero-credit next_frame",
             sockets.client(),
             Message{MessageType::next_frame,
                     std::vector<std::byte>(len, std::byte{0})});
-        auto const result = serve(options("archive"), sockets.server(), queue);
+        auto const result = serve(options(), sockets.server(), queue);
         REQUIRE_FALSE(result.archive_complete);
         REQUIRE_FALSE(result.volume_committed);
         auto const reply = neotape::tcp::read_message(sockets.client());
@@ -143,33 +141,25 @@ TEST_CASE("volume server streams multiple items from one credit grant and "
           "flushes unused credit at archive_end",
           "[unit][server]") {
     SocketPair sockets;
-    auto const opts = options("batch");
+    auto const opts = options();
     std::string const uuid = "00000000-0000-4000-8000-000000000123";
-    neotape::FrameBuilder builder(opts.volume_block_size, uuid,
-                                  opts.archive_name);
+    neotape::FrameBuilder builder(opts.volume_block_size, uuid, "batch");
     std::array<std::byte, 16> const payload{std::byte{0x42}};
     neotape::VolumeRecordQueue queue;
     neotape::push_frames(queue, builder.feed(payload));
     neotape::push_frames(queue, builder.flush());
-    neotape::push_record(queue, {.record = {},
-                                 .global_seq_num = 0,
-                                 .tape_eof = true,
-                                 .done = false,
-                                 .end_summary = {}});
-    neotape::push_record(queue, {.record = {},
-                                 .global_seq_num = builder.next_global_seq_num(),
-                                 .tape_eof = false,
-                                 .done = true,
-                                 .end_summary = builder.end_summary()});
+    neotape::push_record(
+        queue,
+        {.record = {}, .global_seq_num = 0, .tape_eof = true, .done = false});
+    neotape::push_archive_end(queue, builder);
 
     // Grant 10 credits up front: server sends frame 0, tape_eof, and
     // archive_end (frame 1), discards the remaining 7 credits, and completes
     // cleanly once ACKs 0 and 1 arrive (even if another pipelined next_frame
     // was already in flight).
     neotape::VolumeServeResult result;
-    ServerThread server_thread(sockets, [&] {
-        result = serve(opts, sockets.server(), queue);
-    });
+    ServerThread server_thread(
+        sockets, [&] { result = serve(opts, sockets.server(), queue); });
     neotape::tcp::write_message(sockets.client(),
                                 neotape::tcp::next_frame_message(10));
 
@@ -197,10 +187,9 @@ TEST_CASE("volume server streams multiple items from one credit grant and "
 
 TEST_CASE("volume server replays pipelined tape_eof after unacked slice end",
           "[unit][server]") {
-    auto const opts = options("replay-eof");
+    auto const opts = options();
     std::string const uuid = "00000000-0000-4000-8000-000000000124";
-    neotape::FrameBuilder builder(opts.volume_block_size, uuid,
-                                  opts.archive_name);
+    neotape::FrameBuilder builder(opts.volume_block_size, uuid, "replay-eof");
     std::array<std::byte, 16> const p0{std::byte{0x11}};
     std::array<std::byte, 16> const p1{std::byte{0x22}};
 
@@ -208,24 +197,16 @@ TEST_CASE("volume server replays pipelined tape_eof after unacked slice end",
     builder.begin_channel(0);
     neotape::push_frames(queue, builder.feed(p0));
     neotape::push_frames(queue, builder.flush());
-    neotape::push_record(queue, {.record = {},
-                                 .global_seq_num = 0,
-                                 .tape_eof = true,
-                                 .done = false,
-                                 .end_summary = {}});
+    neotape::push_record(
+        queue,
+        {.record = {}, .global_seq_num = 0, .tape_eof = true, .done = false});
     builder.begin_channel(1);
     neotape::push_frames(queue, builder.feed(p1));
     neotape::push_frames(queue, builder.flush());
-    neotape::push_record(queue, {.record = {},
-                                 .global_seq_num = 0,
-                                 .tape_eof = true,
-                                 .done = false,
-                                 .end_summary = {}});
-    neotape::push_record(queue, {.record = {},
-                                 .global_seq_num = builder.next_global_seq_num(),
-                                 .tape_eof = false,
-                                 .done = true,
-                                 .end_summary = builder.end_summary()});
+    neotape::push_record(
+        queue,
+        {.record = {}, .global_seq_num = 0, .tape_eof = true, .done = false});
+    neotape::push_archive_end(queue, builder);
 
     neotape::FrameRetentionBuffer retention(opts.retention_frame_count);
     neotape::VolumeServeState state{};
@@ -234,9 +215,9 @@ TEST_CASE("volume server replays pipelined tape_eof after unacked slice end",
         SocketPair first;
         neotape::VolumeServeResult r1;
         ServerThread server_thread(first, [&] {
-            r1 = neotape::serve_volume_client(
-                first.server(), opts, uuid, state, retention, queue,
-                [] { return std::string{}; });
+            r1 = neotape::serve_volume_client(first.server(), opts, state,
+                                              retention, queue,
+                                              [] { return std::string{}; });
         });
         // Exactly the three items read below. With a larger grant the server
         // may or may not send the next item before the shutdown, so what
@@ -259,7 +240,7 @@ TEST_CASE("volume server replays pipelined tape_eof after unacked slice end",
     SocketPair second;
     neotape::VolumeServeResult r2;
     ServerThread second_thread(second, [&] {
-        r2 = neotape::serve_volume_client(second.server(), opts, uuid, state,
+        r2 = neotape::serve_volume_client(second.server(), opts, state,
                                           retention, queue,
                                           [] { return std::string{}; });
     });
@@ -295,15 +276,14 @@ TEST_CASE("volume server replays pipelined tape_eof after unacked slice end",
 TEST_CASE("volume server accepts an ACK that arrives while it sends the next "
           "frame",
           "[unit][server]") {
-    auto opts = options("late-ack");
+    auto opts = options();
     // One frame is larger than the socket buffer, so the server stays inside
     // the send of a frame until the client reads all of it.
     opts.volume_block_size = 1024 * 1024;
     std::vector<uint64_t> acked;
     opts.on_ack = [&](uint64_t seq, uint64_t) { acked.push_back(seq); };
     std::string const uuid = "00000000-0000-4000-8000-000000000125";
-    neotape::FrameBuilder builder(opts.volume_block_size, uuid,
-                                  opts.archive_name);
+    neotape::FrameBuilder builder(opts.volume_block_size, uuid, "late-ack");
     std::vector<std::byte> const payload(opts.volume_block_size * 3 / 2,
                                          std::byte{0x33});
     neotape::VolumeRecordQueue queue;
@@ -323,8 +303,8 @@ TEST_CASE("volume server accepts an ACK that arrives while it sends the next "
 
     neotape::VolumeServeResult result;
     ServerThread server_thread(sockets, [&] {
-        result = neotape::serve_volume_client(sockets.server(), opts, uuid,
-                                              state, retention, queue,
+        result = neotape::serve_volume_client(sockets.server(), opts, state,
+                                              retention, queue,
                                               [] { return std::string{}; });
     });
     neotape::tcp::write_message(sockets.client(),
@@ -334,8 +314,8 @@ TEST_CASE("volume server accepts an ACK that arrives while it sends the next "
     // The start of the second frame. The server looked for client messages
     // before it began this send, and it cannot complete the send.
     std::array<std::byte, 64> start{};
-    REQUIRE(::recv(sockets.client(), start.data(), start.size(),
-                   MSG_WAITALL) == static_cast<ssize_t>(start.size()));
+    REQUIRE(::recv(sockets.client(), start.data(), start.size(), MSG_WAITALL) ==
+            static_cast<ssize_t>(start.size()));
 
     // The writer commits the first frame, sends its ACK and stops reading.
     neotape::tcp::write_message(
@@ -354,10 +334,9 @@ TEST_CASE("volume server accepts an ACK that arrives while it sends the next "
 TEST_CASE("volume server sees a writer half-close while it waits for the "
           "producer",
           "[unit][server]") {
-    auto opts = options("half-close");
+    auto opts = options();
     std::string const uuid = "00000000-0000-4000-8000-000000000126";
-    neotape::FrameBuilder builder(opts.volume_block_size, uuid,
-                                  opts.archive_name);
+    neotape::FrameBuilder builder(opts.volume_block_size, uuid, "half-close");
     std::array<std::byte, 16> const payload{std::byte{0x44}};
     // The producer has one frame ready and then nothing more.
     neotape::VolumeRecordQueue queue;
@@ -373,7 +352,7 @@ TEST_CASE("volume server sees a writer half-close while it waits for the "
     auto returned = served.get_future();
     ServerThread server_thread(sockets, [&] {
         served.set_value(neotape::serve_volume_client(
-            sockets.server(), opts, uuid, state, retention, queue,
+            sockets.server(), opts, state, retention, queue,
             [] { return std::string{}; }));
     });
 
@@ -388,8 +367,8 @@ TEST_CASE("volume server sees a writer half-close while it waits for the "
         Message{MessageType::ack_frame, neotape::uint64_to_le_bytes(0)});
     ::shutdown(sockets.client(), SHUT_WR);
 
-    bool const in_time =
-        returned.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    bool const in_time = returned.wait_for(std::chrono::seconds(10)) ==
+                         std::future_status::ready;
     // A server that still waits for the producer returns when the queue
     // closes, so that the thread can be joined.
     queue.close();
@@ -403,10 +382,9 @@ TEST_CASE("volume server sees a writer half-close while it waits for the "
 
 TEST_CASE("volume server rejects an ACK for a frame that it has not sent",
           "[unit][server]") {
-    auto const opts = options("early-ack");
+    auto const opts = options();
     std::string const uuid = "00000000-0000-4000-8000-000000000127";
-    neotape::FrameBuilder builder(opts.volume_block_size, uuid,
-                                  opts.archive_name);
+    neotape::FrameBuilder builder(opts.volume_block_size, uuid, "early-ack");
     // Two frames are ready; the client grants credit for one.
     std::vector<std::byte> const payload(builder.payload_capacity() + 16,
                                          std::byte{0x55});
@@ -421,8 +399,8 @@ TEST_CASE("volume server rejects an ACK for a frame that it has not sent",
     SocketPair sockets;
     neotape::VolumeServeResult result;
     ServerThread server_thread(sockets, [&] {
-        result = neotape::serve_volume_client(sockets.server(), opts, uuid,
-                                              state, retention, queue,
+        result = neotape::serve_volume_client(sockets.server(), opts, state,
+                                              retention, queue,
                                               [] { return std::string{}; });
     });
     neotape::tcp::write_message(sockets.client(),
@@ -461,19 +439,17 @@ bool server_took_input(const SocketPair &sockets) {
 
 TEST_CASE("volume server sends a record that arrives while it waits",
           "[unit][server]") {
-    auto const opts = options("late-record");
+    auto const opts = options();
     std::string const uuid = "00000000-0000-4000-8000-000000000128";
-    neotape::FrameBuilder builder(opts.volume_block_size, uuid,
-                                  opts.archive_name);
+    neotape::FrameBuilder builder(opts.volume_block_size, uuid, "late-record");
     std::array<std::byte, 16> const payload{std::byte{0x66}};
     neotape::VolumeRecordQueue queue;
     neotape::FrameRetentionBuffer retention(opts.retention_frame_count);
     neotape::VolumeServeState state{};
     SocketPair sockets;
     ServerThread server_thread(sockets, [&] {
-        neotape::serve_volume_client(sockets.server(), opts, uuid, state,
-                                     retention, queue,
-                                     [] { return std::string{}; });
+        neotape::serve_volume_client(sockets.server(), opts, state, retention,
+                                     queue, [] { return std::string{}; });
     });
     neotape::tcp::write_message(sockets.client(),
                                 neotape::tcp::next_frame_message(1));
@@ -490,7 +466,7 @@ TEST_CASE("volume server sends a record that arrives while it waits",
 
 TEST_CASE("volume server ends when the producer closes while it waits",
           "[unit][server]") {
-    auto const opts = options("late-close");
+    auto const opts = options();
     std::string const uuid = "00000000-0000-4000-8000-000000000129";
     neotape::VolumeRecordQueue queue;
     neotape::FrameRetentionBuffer retention(opts.retention_frame_count);
@@ -500,7 +476,7 @@ TEST_CASE("volume server ends when the producer closes while it waits",
     auto returned = served.get_future();
     ServerThread server_thread(sockets, [&] {
         served.set_value(neotape::serve_volume_client(
-            sockets.server(), opts, uuid, state, retention, queue,
+            sockets.server(), opts, state, retention, queue,
             [] { return std::string{"producer failed"}; }));
     });
     neotape::tcp::write_message(sockets.client(),
@@ -508,8 +484,8 @@ TEST_CASE("volume server ends when the producer closes while it waits",
     REQUIRE(server_took_input(sockets));
 
     queue.close();
-    bool const in_time =
-        returned.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    bool const in_time = returned.wait_for(std::chrono::seconds(10)) ==
+                         std::future_status::ready;
     // The destructor of the server thread ends a server that still waits.
     REQUIRE(in_time);
     REQUIRE_FALSE(returned.get().archive_complete);

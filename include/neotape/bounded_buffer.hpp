@@ -8,6 +8,9 @@
 
 namespace neotape {
 
+// A queue of byte chunks with a limit on the bytes that it holds. push()
+// blocks while the held bytes are at or above the limit. The allocation of a
+// held chunk is at most twice its size.
 class BoundedBuffer {
   public:
     explicit BoundedBuffer(size_t capacity_bytes);

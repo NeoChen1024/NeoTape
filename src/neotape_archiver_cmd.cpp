@@ -227,10 +227,10 @@ setup_resume(const Options &opts, neotape::TcpArchiverOptions &server_opts) {
             path, ResumeHeader{
                       .archive_uuid = *server.archive_uuid,
                       .block_size_kib = server.volume_block_size / 1024,
-                      .created_utc = server.created_utc,
+                      .created_utc = server_opts.created_utc,
                       .sign_key_id = key_id,
                       .plan_blake3 = plan_hash,
-                      .archive_name = server.archive_name,
+                      .archive_name = server_opts.archive_name,
                   });
     }
 
@@ -277,8 +277,8 @@ setup_resume(const Options &opts, neotape::TcpArchiverOptions &server_opts) {
     }
 
     server.archive_uuid = header.archive_uuid;
-    server.archive_name = header.archive_name;
-    server.created_utc = header.created_utc;
+    server_opts.archive_name = header.archive_name;
+    server_opts.created_utc = header.created_utc;
     server.volume_block_size = header.block_size_kib * 1024;
     if (point) {
         server.first_global_seq = point->global_seq;
@@ -314,8 +314,8 @@ int main(int argc, char **argv) {
         server_opts.server.listen_address = opts.listen_address;
         if (opts.volume_block_size)
             server_opts.server.volume_block_size = *opts.volume_block_size;
-        server_opts.server.archive_name = opts.archive_name.value_or("archive");
-        server_opts.server.created_utc =
+        server_opts.archive_name = opts.archive_name.value_or("archive");
+        server_opts.created_utc =
             opts.created_utc.value_or(neotape::current_utc_seconds());
         server_opts.server.retention_frame_count = opts.retention_frame_count;
         server_opts.pax = opts.pax;

@@ -506,6 +506,47 @@ TEST_CASE("validate: volume can begin at every content position",
     }
 }
 
+TEST_CASE("frame builder builds the archive_end of its own frames",
+          "[unit][validation]") {
+    constexpr uint32_t block_size = 4096, capacity = block_size - 512;
+    auto identity = make_content_header(0, 0, 0, 0, 0);
+    neotape::FrameBuilder builder(block_size, identity.archive_uuid, "seed",
+                                  test_created_utc, PayloadKind::PAX);
+    std::vector<std::byte> source(capacity * 2 + 123, std::byte{0x5a});
+    auto records = builder.feed(source);
+    // The last 123 bytes wait for flush(). An archive_end at this point
+    // would leave them out of the archive.
+    REQUIRE_THROWS_AS(builder.build_archive_end(), std::logic_error);
+    for (auto &frame : builder.flush())
+        records.push_back(std::move(frame));
+    REQUIRE(records.size() == 3);
+
+    auto ending = builder.build_archive_end();
+    REQUIRE(ending.global_seq_num == 3);
+
+    // The volume server gives each record its volume number. A reader then
+    // accepts the frames and the archive_end as one archive.
+    FrameValidator validator;
+    for (auto &frame : records) {
+        neotape::patch_volume_seq_num(frame.record, 1);
+        REQUIRE_FALSE(feed(validator, frame.record));
+    }
+    neotape::patch_volume_seq_num(ending.record, 1);
+    REQUIRE_FALSE(feed(validator, ending.record));
+
+    FrameHeader const header = check(ending.record).header;
+    REQUIRE(header.channel_type == ChannelType::ARCHIVE_END);
+    REQUIRE(header.archive_uuid == identity.archive_uuid);
+    REQUIRE(header.archive_label == "seed");
+    REQUIRE(header.created_utc == test_created_utc);
+    REQUIRE(header.payload_kind == PayloadKind::PAX);
+    REQUIRE(header.global_frame_seq_num == 3);
+    auto const summary =
+        neotape::decode_archive_end_sideband(header.sideband_data);
+    REQUIRE(summary.total_slices == 1);
+    REQUIRE(summary.total_content_bytes == source.size());
+}
+
 TEST_CASE("validate: built metadata stream followed by content in slice 0",
           "[unit][validation]") {
     constexpr uint32_t block_size = 4096, capacity = block_size - 512;

@@ -33,6 +33,8 @@ using mt::RecordEvent;
 class RecordReader {
   public:
     explicit RecordReader(const MediaLocator &source);
+    // Reads `device` from its current position.
+    explicit RecordReader(std::unique_ptr<mt::TapeDevice> device);
     MediaRecord next();
     void skip_file(); // first-record-only scan; never drain the file to skip it
   private:

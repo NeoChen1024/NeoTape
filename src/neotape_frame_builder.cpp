@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstring>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace neotape {
@@ -130,6 +131,18 @@ std::vector<BuiltFrame> FrameBuilder::flush() {
     return out;
 }
 
+BuiltFrame FrameBuilder::build_archive_end() const {
+    if (!pending_.empty()) {
+        throw std::logic_error(
+            "archive_end requested while payload bytes are not flushed");
+    }
+    return BuiltFrame{
+        build_archive_end_record(block_size_, 0, archive_uuid_, archive_name_,
+                                 created_utc_, payload_kind_,
+                                 global_frame_seq_num_, end_summary()),
+        global_frame_seq_num_};
+}
+
 BuiltFrame FrameBuilder::build_frame(std::span<const std::byte> payload,
                                      bool is_final) {
     assert(payload.size() <= payload_capacity());
@@ -199,8 +212,7 @@ void FrameRetentionBuffer::mark_trailing_tape_eof(uint64_t global_seq_num) {
     }
 }
 
-const RetainedFrame *
-FrameRetentionBuffer::find(uint64_t global_seq_num) const {
+const RetainedFrame *FrameRetentionBuffer::find(uint64_t global_seq_num) const {
     for (const auto &f : frames_) {
         if (f.global_seq_num == global_seq_num) {
             return &f;
