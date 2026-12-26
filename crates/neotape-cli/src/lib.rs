@@ -9,7 +9,6 @@ pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_VOLUME_FULL: u8 = 3;
 
 /// Temporary placeholder entrypoint for binaries not yet migrated to Rust.
-#[must_use]
 pub fn unimplemented_bin(name: &str) -> ExitCode {
     eprintln!("{name}: Rust implementation pending");
     ExitCode::from(EXIT_ERROR)

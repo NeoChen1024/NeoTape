@@ -1,1 +1,760 @@
-// Module stub for Phase 1.
+//! Shared frame, sequence, replay, signature, and `archive_end` conformance validator
+//! (`docs/spec/04-validation.md`).
+
+use std::collections::{HashMap, VecDeque};
+
+use thiserror::Error;
+
+use crate::common::hex_encode;
+use crate::format::{
+    ArchiveEndSideband, ArchivePrefix, ChannelType, FIXED_HEADER_SIZE, FormatError, FrameHeader,
+    Hash, chain_archive_digest_step, compute_logical_frame_hash, decode_header, derive_frame_hash,
+    extract_archive_prefix,
+};
+use crate::protocol::MAX_REPLAY_WINDOW;
+use crate::signature::{TrustedKeyRing, signature_key_id, verify_frame_hash_signature};
+
+/// Validation operating mode (`04-validation.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationMode {
+    /// Strict conformance validation (e.g. `neotape-inspect`, writing pipeline).
+    Normal,
+    /// Normal restore mode permitting the Advisory Metadata Exception for damaged
+    /// `ch_metadata` frames when no trusted-key check fails.
+    Restore,
+    /// Best-effort recovery mode: keeps frame-level integrity and signature policy,
+    /// relaxes archive identity and sequence continuity.
+    Salvage,
+}
+
+/// Signature enforcement mode (`04-validation.md#signature-validation-modes`).
+#[derive(Debug, Clone)]
+pub enum SignaturePolicy {
+    /// No trusted keys configured; accept structurally valid signed frames as unverified.
+    IntegrityOnly,
+    /// Verify every signed frame against `TrustedKeyRing`; unsigned frames allowed.
+    Verify(TrustedKeyRing),
+    /// Require every frame (including `ch_metadata` and `archive_end`) to be signed and valid.
+    RequireSigned(TrustedKeyRing),
+}
+
+impl SignaturePolicy {
+    #[must_use]
+    pub fn keyring(&self) -> Option<&TrustedKeyRing> {
+        match self {
+            Self::IntegrityOnly => None,
+            Self::Verify(ring) | Self::RequireSigned(ring) => Some(ring),
+        }
+    }
+
+    #[must_use]
+    pub fn requires_signed(&self) -> bool {
+        matches!(self, Self::RequireSigned(_))
+    }
+}
+
+/// Cryptographic signature verification status for an accepted frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureStatus {
+    Unsigned,
+    SignedUnverified,
+    Verified,
+}
+
+/// Result of validating one raw NeoTape record.
+#[derive(Debug, Clone)]
+pub enum FrameDecision {
+    /// Frame passed validation and is either a new logical frame or a verified replay.
+    Accepted {
+        header: FrameHeader,
+        logical_hash: Hash,
+        is_replay: bool,
+        signature_status: SignatureStatus,
+        warnings: Vec<String>,
+    },
+    /// Restore-mode Advisory Metadata Exception downgraded a `ch_metadata` integrity failure.
+    AdvisoryMetadataDropped {
+        header: FrameHeader,
+        warning: String,
+    },
+    /// Salvage mode skipped a corrupted or unparseable record.
+    SalvageSkipped { warning: String },
+}
+
+/// Fatal validation failure returned outside salvage/advisory exceptions.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ValidationError {
+    #[error("frame format error: {0}")]
+    Format(#[from] FormatError),
+    #[error("signature validation failed: {0}")]
+    Signature(String),
+    #[error("archive identity mismatch: {0}")]
+    IdentityMismatch(String),
+    #[error("sequence continuity error: {0}")]
+    Sequence(String),
+    #[error("replay verification failed: {0}")]
+    Replay(String),
+    #[error("slice/channel ordering error: {0}")]
+    ChannelOrdering(String),
+    #[error("archive_end validation failed: {0}")]
+    ArchiveEnd(String),
+    #[error("invalid validator configuration: {0}")]
+    Configuration(String),
+}
+
+#[derive(Debug, Clone)]
+struct ChannelState {
+    next_seq: u64,
+    ended: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveReplay {
+    next_expected_global_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ArchiveIdentity {
+    prefix: ArchivePrefix,
+    uid: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveLifecycle {
+    Open,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamOrigin {
+    FromStart,
+    MidArchive,
+}
+
+/// Stateful NeoTape stream validator enforcing `docs/spec/04-validation.md`.
+#[derive(Debug)]
+pub struct FrameValidator {
+    mode: ValidationMode,
+    sig_policy: SignaturePolicy,
+    origin: StreamOrigin,
+
+    pinned_uid: Option<[u8; 32]>,
+    identity: Option<ArchiveIdentity>,
+
+    next_global_seq: u64,
+    current_slice: Option<u64>,
+    slice_channels: HashMap<ChannelType, ChannelState>,
+
+    total_content_bytes: u64,
+    digest_chain: Hash,
+    had_advisory_metadata_failure: bool,
+    lifecycle: ArchiveLifecycle,
+
+    replay_window: VecDeque<(u64, Hash)>,
+    active_replay: Option<ActiveReplay>,
+}
+
+impl FrameValidator {
+    /// Create a validator starting from frame 0 of a stream.
+    pub fn new(
+        mode: ValidationMode,
+        sig_policy: SignaturePolicy,
+    ) -> Result<Self, ValidationError> {
+        if let SignaturePolicy::RequireSigned(ref ring) = sig_policy
+            && ring.is_empty()
+        {
+            return Err(ValidationError::Configuration(
+                "require-signed mode requires at least one trusted public key".to_owned(),
+            ));
+        }
+        Ok(Self {
+            mode,
+            sig_policy,
+            origin: StreamOrigin::FromStart,
+            pinned_uid: None,
+            identity: None,
+            next_global_seq: 0,
+            current_slice: None,
+            slice_channels: HashMap::new(),
+            total_content_bytes: 0,
+            digest_chain: [0u8; 32],
+            had_advisory_metadata_failure: false,
+            lifecycle: ArchiveLifecycle::Open,
+            replay_window: VecDeque::with_capacity(
+                usize::try_from(MAX_REPLAY_WINDOW).expect("1024 fits in usize"),
+            ),
+            active_replay: None,
+        })
+    }
+
+    /// Create a mid-archive validator (for continuation-volume writers that do not see
+    /// `global_frame_seq_num = 0`). Frame-local `archive_end` rules are still enforced
+    /// without claiming whole-archive summary verification.
+    pub fn new_mid_archive(
+        mode: ValidationMode,
+        sig_policy: SignaturePolicy,
+    ) -> Result<Self, ValidationError> {
+        let mut v = Self::new(mode, sig_policy)?;
+        v.origin = StreamOrigin::MidArchive;
+        Ok(v)
+    }
+
+    #[must_use]
+    pub fn archive_closed(&self) -> bool {
+        self.lifecycle == ArchiveLifecycle::Closed
+    }
+
+    #[must_use]
+    pub fn has_identity(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    #[must_use]
+    pub fn next_global_seq(&self) -> u64 {
+        self.next_global_seq
+    }
+
+    #[must_use]
+    pub fn total_content_bytes(&self) -> u64 {
+        self.total_content_bytes
+    }
+
+    #[must_use]
+    pub fn archive_digest(&self) -> Hash {
+        self.digest_chain
+    }
+
+    /// Pin an expected `archive_uid` (for example after 104-byte `auth_response`
+    /// verification) so any frame belonging to another archive is rejected immediately.
+    pub fn pin_archive_uid(&mut self, uid: [u8; 32]) {
+        self.pinned_uid = Some(uid);
+    }
+
+    /// Confirm that every open channel in the active slice reached `END = 1`.
+    pub fn check_current_slice_complete(&self) -> Result<(), ValidationError> {
+        let slice = self.current_slice.unwrap_or(0);
+        for (ch, state) in &self.slice_channels {
+            if !state.ended {
+                return Err(ValidationError::ChannelOrdering(format!(
+                    "slice {slice} channel {ch:?} did not reach END"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_for_new_archive(&mut self) {
+        self.identity = None;
+        self.next_global_seq = 0;
+        self.current_slice = None;
+        self.slice_channels.clear();
+        self.total_content_bytes = 0;
+        self.digest_chain = [0u8; 32];
+        self.had_advisory_metadata_failure = false;
+        self.lifecycle = ArchiveLifecycle::Open;
+        self.replay_window.clear();
+        self.active_replay = None;
+        self.origin = StreamOrigin::FromStart;
+    }
+
+    fn check_signature(&self, header: &FrameHeader) -> Result<SignatureStatus, ValidationError> {
+        if !header.is_signed() {
+            if self.sig_policy.requires_signed() {
+                return Err(ValidationError::Signature(format!(
+                    "unsigned frame rejected in require-signed mode at global_seq={}",
+                    header.global_frame_seq_num
+                )));
+            }
+            return Ok(SignatureStatus::Unsigned);
+        }
+
+        let key_id = signature_key_id(&header.signature);
+        let Some(keyring) = self.sig_policy.keyring() else {
+            return Ok(SignatureStatus::SignedUnverified);
+        };
+        let key = keyring.get(&key_id).ok_or_else(|| {
+            ValidationError::Signature(format!(
+                "no trusted public key for key_id={} at global_seq={}",
+                hex_encode(&key_id),
+                header.global_frame_seq_num
+            ))
+        })?;
+        if !verify_frame_hash_signature(&header.signature, &header.frame_hash, key) {
+            return Err(ValidationError::Signature(format!(
+                "Ed25519 verification failed for key_id={} at global_seq={}",
+                hex_encode(&key_id),
+                header.global_frame_seq_num
+            )));
+        }
+        Ok(SignatureStatus::Verified)
+    }
+
+    fn record_replay_hash(&mut self, global_seq: u64, logical_hash: Hash) {
+        let cap = usize::try_from(MAX_REPLAY_WINDOW).expect("1024 fits in usize");
+        if self.replay_window.len() == cap {
+            self.replay_window.pop_front();
+        }
+        self.replay_window.push_back((global_seq, logical_hash));
+    }
+
+    fn lookup_replay_hash(&self, global_seq: u64) -> Option<Hash> {
+        self.replay_window
+            .iter()
+            .find(|(seq, _)| *seq == global_seq)
+            .map(|(_, h)| *h)
+    }
+
+    /// Validate a single complete NeoTape record.
+    pub fn validate_record(&mut self, record: &[u8]) -> Result<FrameDecision, ValidationError> {
+        if self.mode == ValidationMode::Salvage {
+            return Ok(self.validate_salvage(record));
+        }
+
+        // Step 1: Parse header and verify framing/padding/hash.
+        let header = decode_header(record)?;
+        let expected_size = header.record_size();
+        if record.len() != expected_size {
+            return Err(ValidationError::Format(FormatError::RecordSizeMismatch {
+                actual: record.len(),
+                expected: expected_size,
+            }));
+        }
+        let payload_end = FIXED_HEADER_SIZE
+            + usize::try_from(header.frame_payload_size).expect("u32 fits in usize");
+        let padding_ok = !record[payload_end..].iter().any(|&b| b != 0);
+        let logical_hash = compute_logical_frame_hash(record)?;
+        let computed_frame_hash = derive_frame_hash(header.volume_seq_num, &logical_hash);
+        let hash_ok = computed_frame_hash == header.frame_hash;
+
+        if !padding_ok || !hash_ok {
+            let reason = if padding_ok {
+                FormatError::FrameHashMismatch
+            } else {
+                FormatError::NonZeroPayloadPadding
+            };
+            // Advisory Metadata Exception applies ONLY in Restore mode for unambiguously
+            // identified ch_metadata frames when no trusted-key check is bypassed.
+            if self.mode == ValidationMode::Restore
+                && header.channel_type == ChannelType::Metadata
+                && !(header.is_signed() && self.sig_policy.keyring().is_some())
+                && !self.sig_policy.requires_signed()
+                && self.can_accept_advisory_metadata_drop(&header, record)?
+            {
+                let prefix = extract_archive_prefix(record)?;
+                self.advance_logical_state_for_dropped_metadata(&header, prefix, logical_hash)?;
+                return Ok(FrameDecision::AdvisoryMetadataDropped {
+                    header,
+                    warning: format!(
+                        "downgraded advisory ch_metadata integrity failure ({reason}) and dropped payload"
+                    ),
+                });
+            }
+            return Err(ValidationError::Format(reason));
+        }
+
+        // Step 2: Signature policy check (always after frame_hash passes).
+        let signature_status = self.check_signature(&header)?;
+
+        // Step 3: Archive identity & multi-archive boundary check.
+        let prefix = extract_archive_prefix(record)?;
+        let mut warnings = Vec::new();
+        self.check_or_init_identity(&header, prefix, &mut warnings)?;
+
+        // Step 4: Replay detection and suppression.
+        if let Some(is_replay_decision) =
+            self.check_replay(&header, logical_hash, signature_status, &mut warnings)?
+        {
+            return Ok(is_replay_decision);
+        }
+
+        // Step 5: Logical sequence, slice/channel ordering, and archive_end checks.
+        self.advance_logical_frame(&header, logical_hash, &mut warnings)?;
+
+        Ok(FrameDecision::Accepted {
+            header,
+            logical_hash,
+            is_replay: false,
+            signature_status,
+            warnings,
+        })
+    }
+
+    fn validate_salvage(&mut self, record: &[u8]) -> FrameDecision {
+        let header = match decode_header(record) {
+            Ok(h) => h,
+            Err(e) => {
+                return FrameDecision::SalvageSkipped {
+                    warning: format!("salvage skipped invalid header: {e}"),
+                };
+            }
+        };
+        let expected_size = header.record_size();
+        if record.len() != expected_size {
+            return FrameDecision::SalvageSkipped {
+                warning: format!(
+                    "salvage skipped record size mismatch ({} != {expected_size})",
+                    record.len()
+                ),
+            };
+        }
+        let payload_end = FIXED_HEADER_SIZE
+            + usize::try_from(header.frame_payload_size).expect("u32 fits in usize");
+        if record[payload_end..].iter().any(|&b| b != 0) {
+            return FrameDecision::SalvageSkipped {
+                warning: "salvage skipped record with non-zero payload padding".to_owned(),
+            };
+        }
+        let logical_hash = match compute_logical_frame_hash(record) {
+            Ok(h) => h,
+            Err(e) => {
+                return FrameDecision::SalvageSkipped {
+                    warning: format!("salvage hash error: {e}"),
+                };
+            }
+        };
+        let expected_hash = derive_frame_hash(header.volume_seq_num, &logical_hash);
+        if expected_hash != header.frame_hash {
+            return FrameDecision::SalvageSkipped {
+                warning: format!(
+                    "salvage skipped frame_hash mismatch at global_seq={}",
+                    header.global_frame_seq_num
+                ),
+            };
+        }
+        let signature_status = match self.check_signature(&header) {
+            Ok(s) => s,
+            Err(e) => {
+                return FrameDecision::SalvageSkipped {
+                    warning: format!("salvage skipped record failing signature policy: {e}"),
+                };
+            }
+        };
+        let mut warnings = Vec::new();
+        if header.has_base_archive() {
+            warnings.push(format!(
+                "archive depends on parent base_archive_uid={}; salvage extracts only this archive's ch_content",
+                hex_encode(&header.base_archive_uid)
+            ));
+        }
+        FrameDecision::Accepted {
+            header,
+            logical_hash,
+            is_replay: false,
+            signature_status,
+            warnings,
+        }
+    }
+
+    fn can_accept_advisory_metadata_drop(
+        &self,
+        header: &FrameHeader,
+        record: &[u8],
+    ) -> Result<bool, ValidationError> {
+        if self.lifecycle == ArchiveLifecycle::Closed || self.active_replay.is_some() {
+            return Ok(false);
+        }
+        let prefix = extract_archive_prefix(record)?;
+        if let Some(ref ident) = self.identity {
+            if prefix != ident.prefix || header.global_frame_seq_num != self.next_global_seq {
+                return Ok(false);
+            }
+        } else if self.origin == StreamOrigin::FromStart
+            && (header.global_frame_seq_num != 0 || header.slice_seq_num != 0)
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn advance_logical_state_for_dropped_metadata(
+        &mut self,
+        header: &FrameHeader,
+        prefix: ArchivePrefix,
+        logical_hash: Hash,
+    ) -> Result<(), ValidationError> {
+        let mut dummy_warnings = Vec::new();
+        self.check_or_init_identity(header, prefix, &mut dummy_warnings)?;
+        self.had_advisory_metadata_failure = true;
+        self.advance_logical_frame(header, logical_hash, &mut dummy_warnings)
+    }
+
+    fn check_or_init_identity(
+        &mut self,
+        header: &FrameHeader,
+        prefix: ArchivePrefix,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ValidationError> {
+        if self.lifecycle == ArchiveLifecycle::Closed {
+            if self
+                .identity
+                .as_ref()
+                .is_some_and(|id| id.uid == header.archive_uid)
+            {
+                if header.channel_type == ChannelType::ArchiveEnd
+                    && header.global_frame_seq_num + 1 == self.next_global_seq
+                {
+                    return Ok(());
+                }
+                return Err(ValidationError::ArchiveEnd(
+                    "new logical frame for already-closed archive_uid".to_owned(),
+                ));
+            }
+            if header.global_frame_seq_num != 0
+                || (header.channel_type != ChannelType::ArchiveEnd && header.slice_seq_num != 0)
+            {
+                return Err(ValidationError::Sequence(
+                    "new archive after archive_end must start at global_seq=0, slice_seq=0"
+                        .to_owned(),
+                ));
+            }
+            self.reset_for_new_archive();
+        }
+
+        if let Some(ref ident) = self.identity {
+            if prefix != ident.prefix {
+                return Err(ValidationError::IdentityMismatch(
+                    "archive-constant header prefix (0..160) changed within archive".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+
+        if let Some(pinned) = self.pinned_uid
+            && pinned != header.archive_uid
+        {
+            return Err(ValidationError::IdentityMismatch(format!(
+                "expected pinned archive_uid {}, got {}",
+                hex_encode(&pinned),
+                hex_encode(&header.archive_uid)
+            )));
+        }
+
+        if self.origin == StreamOrigin::FromStart {
+            if header.global_frame_seq_num != 0 {
+                return Err(ValidationError::Sequence(format!(
+                    "archive must start at global_frame_seq_num=0, got {}",
+                    header.global_frame_seq_num
+                )));
+            }
+        } else {
+            self.next_global_seq = header.global_frame_seq_num;
+        }
+
+        if header.has_base_archive() {
+            warnings.push(format!(
+                "archive depends on parent base_archive_uid={}; v1 readers process only this archive's ch_content without applying parent deltas",
+                hex_encode(&header.base_archive_uid)
+            ));
+        }
+        self.identity = Some(ArchiveIdentity {
+            prefix,
+            uid: header.archive_uid,
+        });
+        Ok(())
+    }
+
+    fn check_replay(
+        &mut self,
+        header: &FrameHeader,
+        logical_hash: Hash,
+        signature_status: SignatureStatus,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<FrameDecision>, ValidationError> {
+        let gseq = header.global_frame_seq_num;
+
+        if let Some(expected_gseq) = self.active_replay.as_ref().map(|r| r.next_expected_global_seq)
+        {
+            if gseq != expected_gseq {
+                return Err(ValidationError::Replay(format!(
+                    "replayed suffix out of order: expected global_seq={expected_gseq}, got {gseq}",
+                )));
+            }
+            if gseq < self.next_global_seq {
+                let Some(prior) = self.lookup_replay_hash(gseq) else {
+                    return Err(ValidationError::Replay(format!(
+                        "cannot verify replay at global_seq={gseq}: outside retained window"
+                    )));
+                };
+                if prior != logical_hash {
+                    return Err(ValidationError::Replay(format!(
+                        "conflicting replay payload at global_seq={gseq}"
+                    )));
+                }
+                let next_expected = expected_gseq + 1;
+                if next_expected == self.next_global_seq {
+                    self.active_replay = None;
+                } else {
+                    self.active_replay = Some(ActiveReplay {
+                        next_expected_global_seq: next_expected,
+                    });
+                }
+                return Ok(Some(FrameDecision::Accepted {
+                    header: header.clone(),
+                    logical_hash,
+                    is_replay: true,
+                    signature_status,
+                    warnings: std::mem::take(warnings),
+                }));
+            }
+            self.active_replay = None;
+            return Ok(None);
+        }
+
+        if gseq < self.next_global_seq {
+            let Some(prior) = self.lookup_replay_hash(gseq) else {
+                return Err(ValidationError::Replay(format!(
+                    "cannot verify replay at global_seq={gseq}: outside retained {MAX_REPLAY_WINDOW}-frame window"
+                )));
+            };
+            if prior != logical_hash {
+                return Err(ValidationError::Replay(format!(
+                    "conflicting replay payload at global_seq={gseq}"
+                )));
+            }
+            if gseq + 1 < self.next_global_seq {
+                self.active_replay = Some(ActiveReplay {
+                    next_expected_global_seq: gseq + 1,
+                });
+            }
+            return Ok(Some(FrameDecision::Accepted {
+                header: header.clone(),
+                logical_hash,
+                is_replay: true,
+                signature_status,
+                warnings: std::mem::take(warnings),
+            }));
+        }
+
+        Ok(None)
+    }
+
+    fn validate_slice_frame(
+        &mut self,
+        header: &FrameHeader,
+        logical_hash: Hash,
+    ) -> Result<(), ValidationError> {
+        let from_start = self.origin == StreamOrigin::FromStart;
+        match self.current_slice {
+            None => {
+                if from_start && header.slice_seq_num != 0 {
+                    return Err(ValidationError::Sequence(format!(
+                        "first slice must be slice_seq_num=0, got {}",
+                        header.slice_seq_num
+                    )));
+                }
+                self.current_slice = Some(header.slice_seq_num);
+            }
+            Some(cur) if header.slice_seq_num != cur => {
+                if header.slice_seq_num != cur + 1 {
+                    return Err(ValidationError::Sequence(format!(
+                        "slice_seq_num jump from {cur} to {}",
+                        header.slice_seq_num
+                    )));
+                }
+                self.check_current_slice_complete()?;
+                self.slice_channels.clear();
+                self.current_slice = Some(header.slice_seq_num);
+            }
+            Some(_) => {}
+        }
+
+        let slice = self.current_slice.expect("slice initialized above");
+        let ch = header.channel_type;
+        let state = self.slice_channels.entry(ch).or_insert(ChannelState {
+            next_seq: if from_start || header.channel_frame_seq_num == 0 {
+                0
+            } else {
+                header.channel_frame_seq_num
+            },
+            ended: false,
+        });
+        if state.ended {
+            return Err(ValidationError::ChannelOrdering(format!(
+                "frame after END for slice {slice} channel {ch:?}"
+            )));
+        }
+        if header.channel_frame_seq_num != state.next_seq {
+            return Err(ValidationError::Sequence(format!(
+                "channel_frame_seq_num mismatch in slice {slice} {ch:?}: expected {}, got {}",
+                state.next_seq, header.channel_frame_seq_num
+            )));
+        }
+        state.next_seq += 1;
+        if header.is_end() {
+            state.ended = true;
+        }
+        if ch == ChannelType::Content {
+            self.total_content_bytes = self
+                .total_content_bytes
+                .checked_add(u64::from(header.frame_payload_size))
+                .ok_or_else(|| {
+                    ValidationError::ArchiveEnd("total_content_bytes overflow".to_owned())
+                })?;
+        }
+        self.digest_chain = chain_archive_digest_step(&self.digest_chain, &logical_hash);
+        Ok(())
+    }
+
+    fn validate_archive_end_frame(
+        &mut self,
+        header: &FrameHeader,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ValidationError> {
+        self.check_current_slice_complete()?;
+        let sb = ArchiveEndSideband::decode(&header.sideband_data)?;
+        if self.origin == StreamOrigin::FromStart {
+            let expected_slices = self.current_slice.map_or(0, |s| s + 1);
+            if sb.total_slices != expected_slices {
+                return Err(ValidationError::ArchiveEnd(format!(
+                    "total_slices mismatch: header has {}, observed {expected_slices}",
+                    sb.total_slices
+                )));
+            }
+            if sb.total_content_bytes != self.total_content_bytes {
+                return Err(ValidationError::ArchiveEnd(format!(
+                    "total_content_bytes mismatch: header has {}, observed {}",
+                    sb.total_content_bytes, self.total_content_bytes
+                )));
+            }
+            if sb.archive_digest != self.digest_chain {
+                if self.had_advisory_metadata_failure && self.mode == ValidationMode::Restore {
+                    warnings.push(
+                        "archive_digest mismatch downgraded to warning due to earlier advisory ch_metadata failure"
+                            .to_owned(),
+                    );
+                } else {
+                    return Err(ValidationError::ArchiveEnd(
+                        "archive_digest mismatch".to_owned(),
+                    ));
+                }
+            }
+        }
+        self.lifecycle = ArchiveLifecycle::Closed;
+        Ok(())
+    }
+
+    fn advance_logical_frame(
+        &mut self,
+        header: &FrameHeader,
+        logical_hash: Hash,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ValidationError> {
+        if header.global_frame_seq_num != self.next_global_seq {
+            return Err(ValidationError::Sequence(format!(
+                "global_frame_seq_num gap: expected {}, got {}",
+                self.next_global_seq, header.global_frame_seq_num
+            )));
+        }
+        match header.channel_type {
+            ChannelType::Content | ChannelType::Metadata => {
+                self.validate_slice_frame(header, logical_hash)?;
+            }
+            ChannelType::ArchiveEnd => {
+                self.validate_archive_end_frame(header, warnings)?;
+            }
+        }
+        self.record_replay_hash(header.global_frame_seq_num, logical_hash);
+        self.next_global_seq += 1;
+        Ok(())
+    }
+}
