@@ -1,0 +1,13 @@
+doc-valid-idents = [
+    "NeoTape",
+    "BLAKE3",
+    "Ed25519",
+    "OpenBSD",
+    "PAX",
+    "USTAR",
+    "LTO",
+    "KiB",
+    "MiB",
+    "GiB",
+    "..",
+]

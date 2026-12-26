@@ -1,102 +1,86 @@
 # Recovery Bundle Implementation
 
-Status: implementation note.
+Status: target design for the Rust rewrite (to be implemented in Phase 3; the
+legacy C++ `bot_bundle` CMake target remains active until Phase 5 cutover).
 
-## Current Strategy
+## Planned Strategy
 
-NeoTape's current recovery-bundle implementation does not build a separate
-minimal restore utility.
+After the Rust rewrite, NeoTape will package a standalone, minimal C99 restore
+utility inside the optional BOT recovery bundle (`RECOVERY.TAR` / `bot.tar`).
 
-Instead, the recovery bundle is a tar archive of the NeoTape repository source
-tree, with build artifacts excluded. This avoids maintaining two independent
-restore implementations and keeps the recovery path aligned with the main
-codebase.
+This separates long-term emergency disaster recovery from the main Rust
+toolchain:
 
-The bundle is intended for operator-assisted recovery and source preservation,
-not for automatic execution by a reader.
+- The **main Rust workspace** provides the day-to-day CLI tools, multi-threaded
+  archiving, signing, catalog inspection, and socket pipelines.
+- The **minimal C99 rescue extractor** (`rescue/neotape_rescue.c`) requires
+  only a standard C99 compiler and the bundled portable BLAKE3 C files from
+  `3rdparty/BLAKE3/c/`. An operator can compile it decades later on an offline
+  host with a single `cc -O2` command (passing the portable BLAKE3 feature
+  macros `-DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2
+  -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0`, or using the bundled `Makefile`) and
+  pipe raw `ch_content` directly into `tar` or `bsdtar`.
 
-## CMake Target
+## Planned Scope of `rescue/neotape_rescue.c`
 
-The repository provides:
+The rescue tool stays intentionally narrow so it remains small, auditable, and
+easy to verify:
 
-```sh
-cmake --build --preset dev --target bot_bundle
-```
+- Reads NeoTape records from a tape device (handling filemarks and skipping an
+  optional BOT tar prefix until NeoTape magic matches) or from a spool
+  directory (`NT<file-num>.NTS` sorted numerically).
+- Validates the 512-byte `header_version = 1` fixed header, reserved zero
+  fields, zero payload padding, and single-pass BLAKE3 `logical_frame_hash` and
+  `frame_hash`.
+- Verifies archive identity consistency, warns prominently on stderr if
+  `base_archive_uid` is non-zero, and suppresses equivalent physical replays by
+  `global_frame_seq_num` and `logical_frame_hash`.
+- Requires a valid `archive_end` frame before reporting success, verifies
+  `total_slices`, `total_content_bytes`, and the `"NeoTape-chain\0"`
+  `archive_digest`, and exits non-zero if input ends before `archive_end`.
+- Emits verified `ch_content` payload bytes to stdout so an operator pipes the
+  stream directly to `bsdtar -xf -` or `tar -xf -` (using a UTF-8 locale such
+  as `LC_ALL=C.UTF-8` when extracting with `bsdtar`).
+- Supports multi-volume continuation across sequential operator runs or inputs.
 
-This writes:
+It intentionally omits archive creation, socket networking, catalog parsing,
+and signing creation.
 
-```text
-build/dev/output/bot.tar
-```
+## Continuous Cross-Implementation Verification
+
+To prevent drift between the main Rust implementation and the C99 rescue
+extractor, the automated test suite will compile `rescue/neotape_rescue.c` and
+execute it against Rust-generated multi-volume, replayed, and BOT-prefixed
+archives, comparing restored output against source data.
+
+## Planned Bundle Contents and Format
+
+The bundle builder (`rescue/build_bundle.sh`) will create a POSIX pax tar
+archive (`--format=pax`) containing:
+
+- `rescue/neotape_rescue.c`, `rescue/Makefile`, and `rescue/README.md`
+  (documenting the exact portable `cc -O2` command, BLAKE3 flags, and UTF-8
+  locale note for `bsdtar`)
+- Portable C sources from `3rdparty/BLAKE3/c/` (`blake3.c`, `blake3_dispatch.c`,
+  `blake3_portable.c`, `blake3.h`, `blake3_impl.h`)
+- Normative format specification documents from `docs/spec/`
 
 ## Writing the Bundle
 
-Pass the generated tar to a non-append writer invocation:
+Pass the generated tar to a non-append `neotape-write` invocation:
 
 ```sh
-build/dev/bin/neotape-write --source unix:///run/neotape/archive.sock \
+neotape-write --source unix:///run/neotape/archive.sock \
   --target tape:/dev/nst0 --erase \
-  --recovery-bundle build/dev/output/bot.tar
+  --recovery-bundle output/bot.tar
 ```
 
-For physical tape, recovery-bundle records use a block size separate from the
-NeoTape frame size. The default is 256 KiB; it can be overridden with
-`--recovery-bundle-block-size <SIZE>`. The writer zero-pads only the final
-bundle record and writes a filemark before switching to the volume's NeoTape
-frame size. It does not use the traditional 10 KiB tar record size.
+For physical tape, recovery-bundle records use a separate block size (default
+256 KiB). The writer zero-pads only the final bundle record and writes a
+filemark before switching to the archive's `volume_block_size_kib * 1024`
+record size.
 
-For a spool target, the writer preserves the tar byte-for-byte as
-`RECOVERY.TAR`. Readers ignore this file because it is outside the
-numbered `.NTS` stream. `--recovery-bundle` is incompatible with `--append`.
-
-## Bundle Contents
-
-The `bot_bundle` target archives the current repository working tree directly, so the
-contents of checked-out `3rdparty/` git submodules are included in the bundle.
-The tar is written in POSIX pax format (`--format=pax`), as required for
-recovery bundles by the format spec. The tar step excludes common build
-artifacts, VCS metadata, and local tooling state, mirroring the repository
-`.gitignore`:
-
-- `build/`
-- `output/`
-- `*.o`
-- `*.a`
-- `*.d`
-- `*/target/` (cargo/Rust build trees inside `3rdparty/` submodules)
-- `.cache/`
-- `.pi/`
-- `.codex/`
-- `.vscode/`
-- `.worktrees/`
-- `compile_commands.json`
-- VCS metadata via `--exclude-vcs` (`.git` in the repository and submodules)
-
-This means the bundle contains the source, docs, scripts, tests, and other
-project files needed to rebuild or inspect NeoTape later, without packaging the
-current compiled outputs. It also contains the checked-out third-party source
-trees needed to rebuild the project.
-
-## Rationale
-
-This design is deliberate:
-
-- it avoids implementing the restore path twice;
-- it keeps the recovery material close to the maintained code;
-- it preserves documentation and build scripts alongside the sources;
-- it reduces long-term divergence between a "main" implementation and a
-  separate emergency implementation.
-
-## Relationship to Spec
-
-The format spec (`docs/spec/06-spool-dir.md`, `docs/spec/10-appendix-layout-examples.md`)
-defines the optional recovery bundle as a plain pax archive named
-`RECOVERY.TAR`, placed at the spool root or written as the first tape
-file before the first slice; readers must skip it when locating the first
-NeoTape frame.
-
-The `bot_bundle` target conforms to the pax-format requirement via `--format=pax`.
-The file is produced as `build/dev/output/bot.tar`; when installed by
-`neotape-write` (see "Writing the Bundle"), a spool target stores it as
-`RECOVERY.TAR` and a tape target writes it as the first tape file at
-BOT, followed by a filemark.
+For a spool target, the writer stores the tar byte-for-byte as `RECOVERY.TAR`
+at the spool root. Readers ignore `RECOVERY.TAR` because it sits outside the
+numbered `NT<file-num>.NTS` stream. `--recovery-bundle` is incompatible with
+`--append`.

@@ -4,86 +4,88 @@ Status: normative.
 
 ## Metadata Trust Model
 
-Readers MUST treat optional recovery bundles and `ch_metadata` frame payloads as untrusted data.
+Readers MUST treat optional recovery bundles and `ch_metadata` payloads as
+untrusted data.
 
 ### Recovery Bundle
 
-The recovery bundle is not part of the NeoTape stream. Readers skip it when
+The recovery bundle is outside the NeoTape stream. Readers skip it when
 locating the first NeoTape frame and MUST NOT extract, interpret, or execute
-it. An operator who unpacks it does so with an ordinary tar tool and that
-tool's own path-safety options.
+it. An operator who unpacks it uses a standard tar tool with path-safety
+options.
 
 ### Catalog as Index
 
-In a plan-driven archive, entry metadata in `ch_content` is constructed from
-the plan ([09-plan-metadata.md](09-plan-metadata.md)), and that plan is stored
-as the slice 0 catalog. On the restore side, however, the catalog remains an
-advisory, untrusted index for listing and partial restore selection — its
-records never directly create or modify host files, and source-file read
-warnings during backup may leave `ch_content` omitting an unopenable file or
-zero-padding a truncated file. Readers MUST:
+In a plan-driven archive, `neotape-archiver` builds `ch_content` pax headers
+from the plan ([09-plan-metadata.md](09-plan-metadata.md)) and stores that plan
+as the slice 0 catalog. On restore, the catalog remains an advisory, untrusted
+index: its records never modify host files, and source-read warnings during
+backup may cause `ch_content` to skip an unopenable file or zero-pad a
+truncated file. Readers MUST:
 
-- Ignore `/chdir/` records, which name directories on the archiving host.
-- Present catalog paths so that control characters or text-direction controls
-  cannot make one path appear to be another.
-- Validate path safety before using catalog data for partial restore selection.
-- Treat catalog/payload discrepancies on restore by trusting `ch_content` payload entries.
-- Stay within bounded memory regardless of catalog size or record length.
+- Ignore `/chdir/` records when listing, and do not trust catalog metadata
+  records over the validated frame headers.
+- Escape control characters and bidirectional text controls when displaying
+  catalog paths.
+- Validate path safety before using catalog paths for partial restore
+  selection.
+- Trust `ch_content` payload entries whenever catalog and payload differ.
+- Keep memory usage bounded regardless of catalog size or record length.
 
 ## Compression and Confidentiality Boundary
 
-NeoTape intentionally omits built-in software compression and payload/metadata
-encryption. Frame headers, `ch_metadata` catalogs, `ch_content` payloads, and
-the socket protocol are plaintext by design, avoiding custom cryptographic
-framing, key-derivation parameters, or stream-cipher state that could hinder
-long-term archival recovery decades later.
+NeoTape omits built-in software compression and encryption. Frame headers,
+`ch_metadata` catalogs, `ch_content` payloads, and socket messages remain
+plaintext so emergency recovery decades later requires no custom stream cipher
+or compression layer.
 
-Deployments that require compression or confidentiality delegate each layer to
-its native mechanism:
+Deployments that require compression or confidentiality delegate to native
+layers:
 
-- **LTO tape media:** Use the tape drive's native hardware compression (SLDC)
-  and drive-level encryption (LTO-4+ AES-256-GCM). The drive compresses and
-  then encrypts physical datasets transparently without host CPU overhead while
-  preserving independent NeoTape frame boundaries for scanning and salvage.
-  When full-tape hardware encryption is active, any BOT `RECOVERY.TAR` bundle
-  on that cartridge is also encrypted on media; operators MUST store the media
-  encryption key and unencrypted recovery tooling independently of the
-  encrypted tape.
-- **Spool media:** Use underlying filesystem or block-device encryption and
-  compression (for example ZFS native encryption or LUKS).
-- **Network transport:** Tunnel remote socket connections over an authenticated,
-  encrypted channel (see [Transport Security](#transport-security)).
+- **LTO tape media**: enable drive hardware compression (SLDC) and drive
+  hardware encryption (LTO-4+ AES-256-GCM). If full-tape encryption is enabled,
+  any BOT `RECOVERY.TAR` bundle on that cartridge is encrypted too; operators
+  MUST store the media encryption key and unencrypted recovery tooling off
+  tape.
+- **Spool media**: use filesystem or block-device encryption and compression
+  (such as ZFS native encryption or LUKS).
+- **Network transport**: tunnel remote sockets over an authenticated, encrypted
+  channel ([07-tcp-protocol.md](07-tcp-protocol.md#security)).
 
-## Integrity vs. Authentication
+## Integrity and Authentication
 
-BLAKE3 (`frame_hash`) is used for per-frame integrity verification, not authentication.
+BLAKE3 (`logical_frame_hash` and `frame_hash`) provides integrity checking, not
+authentication.
 
-When the `SIGNED` flag is set and the signature verifies against a trusted
-public key, the frame is authentic and tamper-evident. The signature encoding
-is defined in [00-format-common.md](00-format-common.md#signing-sequence); the
-validation modes and their accept/reject rules are defined in
-[04-validation.md](04-validation.md#signature-validation-modes).
+When `SIGNED = 1` and `signature` verifies against a trusted public key, the
+frame is authentic and tamper-evident. Signing rules live in
+[00-format-common.md](00-format-common.md#signing-sequence); validation modes
+live in [04-validation.md](04-validation.md#signature-validation-modes).
 
 ## Executable Content
 
-If an archive contains a restore helper binary (e.g. as a recovery bundle member), the reader MUST NOT automatically execute it. Source code and specification text are preferred over binaries for long-term preservation.
+If a recovery bundle contains source code or binaries, readers MUST NOT execute
+them automatically. Plain C source code and specification text are preferred
+for long-term preservation.
 
 ## Payload Path Safety
 
-When restoring payload bytes through a downstream tool (e.g. bsdtar), path safety should be enforced by the downstream tool's security options, including:
+When restoring `ch_content` through a downstream tar tool (such as `bsdtar` or
+GNU `tar`), operators should enable path-safety options on the downstream tool:
 
-- Rejecting or remapping absolute paths.
-- Rejecting or remapping parent-directory traversal components.
-- Controlling ownership, permission, device node, xattr, and ACL restoration.
+- Reject or remap absolute paths.
+- Reject parent-directory traversal (`..`) components.
+- Control ownership, permission, and device-node restoration.
 
 ## Transport Security
 
-The socket protocol is plaintext. Its threat model, the optional
-challenge-response authentication of the Archiver, and the recommendation to
-tunnel connections that need confidentiality or mutual authentication are
-defined in [07-tcp-protocol.md](07-tcp-protocol.md#security).
+Socket transport security, one-way Archiver challenge-response authentication
+(with 104-byte `auth_response` bound to `archive_uid`), and tunnel
+recommendations live in [07-tcp-protocol.md](07-tcp-protocol.md#security).
 
-Signed frames protect integrity and authenticity regardless of transport.
-Neither signatures nor sequence validation prove archive freshness: a
-complete, valid old archive can be replayed unless the deployment checks an
-expected `archive_uuid` or applies another freshness policy.
+Challenge-response binding prevents an attacker who relays an auth challenge
+from substituting a different offline signed archive, but control messages
+(`ack_frame`, `tape_eof`, `next_frame`, and `error`) remain unauthenticated on
+plaintext sockets. When reading stored media without challenge-response, frame
+signatures do not prove archive freshness unless the operator checks an
+expected `archive_uid` or another freshness policy.

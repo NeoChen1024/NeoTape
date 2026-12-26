@@ -1,6 +1,13 @@
 # NeoTape — Agent guide
 
-NeoTape is an LTO-oriented, multi-volume backup container implemented in C++20.
+NeoTape is an LTO-oriented, multi-volume backup container.
+
+> **Rewrite transition (`rust-rewrite` branch)**: `docs/spec/` defines the
+> revised `header_version = 1` format and Plan v1 specification targeted by the
+> pure-Rust workspace under `crates/` (plus the planned standalone C99 rescue
+> extractor under `rescue/`). The legacy C++20 sources under `src/` and
+> `include/` implement the pre-rewrite layout (tagged `cpp-legacy` on `master`)
+> and remain in tree temporarily until cutover.
 
 ## Sources of truth
 

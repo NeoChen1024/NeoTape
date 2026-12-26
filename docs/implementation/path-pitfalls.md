@@ -1,135 +1,70 @@
-# Path handling pitfalls
+# Path Handling Pitfalls
 
-## bsdtar-compatible archive paths
+## Tar-Compatible Archive Paths
 
-NeoTape archive paths follow the bsdtar/GNU tar convention:
+NeoTape archive paths follow the `bsdtar` and GNU `tar` convention:
 
-- **Relative paths** are stored as typed (`c/b/b` → `c/b/b`).
-- **Absolute paths** only strip the leading `/` (`/tmp/foo` → `tmp/foo`).
-- **No prefix stripping.** There is no common-prefix or first-component removal.
+- **Relative paths** stay as typed (`c/b/b` stores `c/b/b`).
+- **Absolute paths** strip only the leading `/` (`/tmp/foo` stores `tmp/foo`).
+- **No prefix stripping**: the tool never removes a common prefix or first
+  component.
 
-The `SourceSpec` struct captures this as two fields: `archive_prefix` (the
-user argument with leading `/` stripped and trailing `/` removed) and
-`open_path` (the resolved absolute path for `openat`).
+`SourceSpec` stores two fields: `archive_prefix` (the user argument with
+leading and trailing `/` removed) and `open_path` (the path used to open and
+traverse source files).
 
-### What NOT to do
+### What Not to Do
 
-- Do NOT implement `drop_first_component` or any automatic prefix shortening.
-  Previous iterations tried to strip `a/b` from `a/b/c` → `c`, which is not how
-  tar works and breaks explicit user intent.
+- Do not strip a leading directory component automatically.
+- Do not prepend `./` to archive paths.
+- Do not resolve `-C <dir>` to an absolute path before writing `/chdir/`.
+  Store the raw `-C` argument bytes and pass them to `chdir` and
+  `/chdir/<raw>\0\n`.
 
-- Do NOT strip trailing slashes from the archive path. The `archive_prefix`
-  has its trailing slashes normalized (so `a/b/` has the same effect as `a/b`),
-  but the paths of children are always clean relative paths produced by
-  `lexically_relative` and do not need further processing.
+## `-C` (`--directory`) Behavior
 
-- Do NOT resolve `-C <dir>` to an absolute path.  The raw user argument is
-  stored and passed to `chdir`.  Plan metadata emits `/chdir/<raw>\0\n` as
-  typed.
+`-C` changes the working directory before scanning. It does not change the
+archive path prefix. Running with `-C /some/dir src/` opens files under
+`/some/dir/src` and stores them under `src/...`.
 
-## `-C` (`--directory`) chdir
+## `archive_path_for_source` Rules
 
-`-C` changes the working directory *before* scanning.  It does NOT alter the
-archive path prefix.  If you specify `-C /some/dir src/`, the archive prefix
-is `src/` and files are opened relative to `/some/dir`.
+- **Root entry** (the source argument itself): `archive_prefix` alone, with no
+  trailing `/` and no `./`.
+- **Child entry**: `archive_prefix / child_rel`, where `child_rel` is the clean
+  relative path from `open_path`.
 
-This matches GNU tar behaviour: `tar -C /tmp -cf - foo` stores `foo`, not
-`/tmp/foo`.
+## Pathnames Are Opaque Bytes
 
-## `archive_path_for_source` conventions
+On POSIX filesystems, a pathname is an arbitrary non-empty byte sequence
+without NUL bytes; it is not guaranteed to be valid UTF-8. NeoTape preserves
+pathname, symlink target, and hardlink target bytes verbatim in both Plan v1
+records and `payload_pax` streams.
 
-- **Root entry** (the path argument itself): result is `archive_prefix` alone
-  (no trailing `/`, no `./`).
-- **Child entry** (under the root): result is `archive_prefix / child_rel`,
-  where `child_rel` is `lexically_relative(entry_path, open_path)`.
+In Rust, keep filesystem names as `OsStr` / `OsString` / `PathBuf` / `&[u8]`
+and keep UTF-8 protocol fields (such as `archive_name`) as `str` / `String`.
+Never round-trip filesystem pathnames through `to_string_lossy()` before
+writing them into plans or pax headers.
 
-Do NOT prepend `./` or any other prefix.  Do not attempt to reconstruct the
-original command-line argument — the archive path is always a clean relative
-path.
+### Conditional `hdrcharset=BINARY` in PAX
 
-## Symlinks
+NeoTape's built-in POSIX pax encoder writes `hdrcharset=BINARY` in an entry's
+PAX extended header (`typeflag = 'x'`) **if and only if** at least one of
+`path`, `linkpath`, `uname`, or `gname` for that entry contains invalid UTF-8
+bytes:
 
-Trailing-slash checks were previously used to detect
-symlinks-to-directories added via libarchive.  This is no longer
-needed at the `SourceSpec` level — the chdir + `openat` approach handles this
-transparently.  If a trailing-slash-aware entry is needed by libarchive,
-handle it at the writer layer, not in shared path logic.
+- **Valid UTF-8 entries** omit `hdrcharset=BINARY`, matching standard POSIX
+  PAX defaults and maintaining maximum compatibility with `bsdtar`, GNU `tar`,
+  and other standard tar readers.
+- **Non-UTF-8 entries** (such as legacy CP932 or mixed-encoding trees) emit
+  `hdrcharset=BINARY` together with raw byte `path` / `linkpath` values so
+  compatible readers such as `bsdtar` recover the exact original bytes without
+  locale conversion or lossy replacement.
 
-## Pathnames are opaque bytes
+Plan v1 records follow the same rule: `/chdir/`, `<filepath>`, and `/link/`
+values are raw opaque bytes terminated by `\0\n`. Parsers never decode,
+normalize, or re-encode those bytes.
 
-On POSIX filesystems a pathname is a byte sequence, not necessarily text in
-the process locale or UTF-8. NeoTape therefore preserves filesystem pathname
-bytes exactly in its pax payload. This policy applies to entry pathnames and
-to pathname-valued link fields such as symlink and hardlink targets.
-
-The pax writers use libarchive with:
-
-```text
-xattrheader=ALL,hdrcharset=BINARY
-```
-
-`hdrcharset=BINARY` prevents libarchive from converting pathname bytes through
-the current locale. When a pax extended header is needed, libarchive records
-the binary charset marker so a compatible reader treats its `path` and link
-values as uninterpreted bytes. Valid UTF-8 names are not special-cased: their
-existing UTF-8 byte sequences are preserved by the same binary policy.
-
-Do not call `archive_entry_update_pathname_utf8`,
-`archive_entry_update_symlink_utf8`, `archive_entry_update_hardlink_utf8`, or
-equivalent implicit-conversion APIs on filesystem names. In particular, do not
-restore the former `mark_link_target_as_utf8` step. Use the byte-oriented
-`archive_entry_copy_*` interfaces and retain `std::filesystem::path::native()`
-or ordinary POSIX `char` data when comparing names.
-
-Plan files follow the same rule. The pathname remainder of an entry record is
-raw filesystem bytes; parsing must not validate, normalize, decode, or
-re-encode it. NUL remains impossible in a POSIX pathname and is also the plan
-record terminator. `/` remains the path-component separator. Treating content
-bytes as opaque does not change structural archive-path rules such as stripping
-the leading slash from an absolute source argument.
-
-Diagnostics and user interfaces must not assume these bytes are printable.
-Escape invalid or control bytes when displaying a path, and keep the original
-bytes available for filesystem operations and error identification. A display
-conversion must never be written back into archive metadata.
-
-### Why this is the default
-
-A real input tree exposed mixed UTF-8 and CP932 names. Forcing
-`hdrcharset=UTF-8` made libarchive attempt locale-dependent conversion during
-`archive_write_header`; ordinary failures produced warnings that the writer
-could turn into omitted entries, and one long run reported a fatal pathname
-allocation error. The exact trigger for that fatal `ENOMEM` was not reproduced,
-so it must not be documented as a proven charset-conversion bug. The important
-invariant is independent of that incident: guessing an encoding cannot be both
-lossless and correct for a mixed POSIX tree, whereas byte preservation is
-reversible.
-
-The regression test `mt-pax preserves opaque pathname and symlink target
-bytes` creates an invalid-UTF-8 filename and symlink target, archives them, and
-requires byte-identical names after extraction. The null-writer integration
-test also sends an archive containing such a pathname through the complete
-frame-validation path.
-
-### Portability tradeoff
-
-Consumers must understand pax `hdrcharset=BINARY` to recover non-UTF-8 names
-without conversion; libarchive/bsdtar does. Software that assumes every archive
-name is Unicode may reject or misdisplay these entries. That loss of text-level
-portability is intentional: NeoTape prioritizes exact restoration of the source
-filesystem namespace over guessing or silently replacing characters.
-
-This policy is scoped to filesystem names carried inside the pax payload. It
-does not change NeoTape fields that the format specification explicitly defines
-as UTF-8, such as `archive_label`.
-
-## History
-
-- **4-field SourceSpec** (original): `archive_path`, `open_path`, `original_arg`,
-  `trailing_slash`.  Over-engineered, had `drop_first_component` for prefix
-  stripping, and used symlink fixup logic that was confusing.
-- **2-field SourceSpec** (current): `archive_prefix`, `open_path`.  Simpler,
-  correct, matches tar semantics by construction.
-- **UTF-8-forced pax headers** (removed): pathname and link bytes were passed
-  through libarchive's charset conversion. The writer now uses the binary pax
-  charset and keeps those fields byte-opaque.
+Diagnostics and terminal output MUST escape control bytes, invalid UTF-8 bytes,
+and invisible or bidirectional text-reordering code points before printing
+paths to stderr or stdout. Display escaping never modifies archived metadata.

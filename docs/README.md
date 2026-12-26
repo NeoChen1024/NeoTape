@@ -6,7 +6,9 @@ implementation notes.
 ## Specification Precedence
 
 `docs/spec/` is the authoritative home of the current NeoTape format and
-protocol specification.
+protocol specification (targeting the Rust workspace under `crates/` on the
+`rust-rewrite` branch; legacy C++20 sources under `src/` implement the
+pre-rewrite layout tagged `cpp-legacy`).
 
 Use other directories for implementation-specific notes or historical material,
 not for normative format rules.

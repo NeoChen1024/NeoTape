@@ -2,33 +2,42 @@
 
 Status: normative.
 
-This document defines common NeoTape terms used by the active specification.
-Exact byte layouts and filesystem naming grammars live in their dedicated
-chapters; this chapter is intentionally conceptual.
+This document defines common NeoTape terms used across the active
+specification. Exact byte layouts and filesystem naming grammars live in their
+dedicated chapters.
 
 ## Hierarchy
 
 ### Archive
 
-A complete NeoTape backup set, identified by `archive_uuid` and optionally labeled by `archive_label`.
+A complete NeoTape backup set, identified by `archive_uid` and optionally
+labeled by `archive_name`.
 
 An Archive may span one or more backend volumes.
 
 ### Physical Medium
 
-A sequentially writable physical storage medium used to store NeoTape archive volumes.
+A sequentially writable storage medium that stores NeoTape archive volumes.
 
-For LTO deployments, a physical medium is normally one LTO tape medium. It may contain zero, one, or more complete archive instances. NeoTape does not store a medium-level descriptor in the archive stream; any non-NeoTape prefix before the first NeoTape frame is ignored by readers.
+For LTO deployments, a physical medium is usually one LTO tape cartridge. It
+may hold zero, one, or more complete archives. NeoTape writes no medium-level
+header; readers ignore any non-NeoTape prefix before the first NeoTape frame.
 
-### Backend Volume (or Volume for short)
+### Backend Volume (or Volume)
 
-A backend-defined physical or virtual container. It is not an authoritative logical record in the NeoTape stream. `volume_seq_num` is advisory and combines with `archive_label` to form an operator-facing display label (`${archive_label} #${volume_seq_num}`).
+A backend-defined physical or virtual container. It is not an authoritative
+logical record in the NeoTape stream. `volume_seq_num` is advisory and combines
+with `archive_name` to form an operator-facing label
+(`${archive_name} #${volume_seq_num}`).
 
 ### Tape File
 
-A logical tape file delimited by LTO filemarks.
+A logical tape region delimited by LTO filemarks.
 
-NeoTape uses tape files for coarse seekable boundaries such as slice tape files and the Archive End frame. Frames within a tape file are delimited by backend record boundaries or the decoded record size. `frame_payload_size` identifies meaningful payload bytes and does not locate the next frame.
+NeoTape uses tape files for coarse seekable boundaries such as slice tape files
+and the Archive End frame. Frames inside a tape file are delimited by backend
+record boundaries or the decoded record size. `frame_payload_size` counts
+meaningful payload bytes and does not locate the next frame.
 
 ### Slice
 
@@ -36,168 +45,200 @@ A writer-declared content grouping, identified by `slice_seq_num`.
 
 A slice carries at most one `ch_metadata` stream and at most one `ch_content`
 stream. At least one frame must be present. Frames of the two channels MAY
-appear in any order and MAY be interleaved. A slice MAY span backend volumes.
+appear in any order and MAY interleave. A slice MAY span backend volumes.
 
 ### Frame
 
 A fixed-size NeoTape transport record inside an archive volume.
 
-Each Frame occupies exactly one NeoTape record of `volume_block_size_kib * 1024` bytes. It consists of a 512-byte Frame Header followed by `frame_payload_size` meaningful bytes and zero padding to the end of the record. Frames are chained by explicit sequence numbers and length fields, not by parsing payload bytes.
+Each Frame occupies one NeoTape record of `volume_block_size_kib * 1024` bytes.
+It contains a 512-byte Frame Header, `frame_payload_size` payload bytes, and
+zero padding to the end of the record. Explicit sequence numbers and length
+fields chain frames together without parsing payload bytes.
 
 ### Channel
 
-Partitions a slice into `ch_metadata` and `ch_content`. Frames of different channels may be interleaved in any order. `channel_frame_seq_num` is scoped to `(slice_seq_num, channel_type)`, and `channel_frame_seq_num = 0` identifies the first frame of that channel in the slice.
+A stream partition within a slice: `ch_metadata` or `ch_content`. Frames of
+different channels may interleave in any order. `channel_frame_seq_num` is
+scoped to `(slice_seq_num, channel_type)`, and `channel_frame_seq_num = 0`
+marks the first frame of that channel in the slice.
 
-### ch_content
+### `ch_content`
 
-The ordered payload byte stream carried by `ch_content` frames for one slice. This is the only per-slice byte stream emitted by normal payload readers such as `neotape-extractor`.
+The ordered payload byte stream carried by `ch_content` frames of one slice.
+Normal payload readers such as `neotape-extractor` emit only `ch_content`
+bytes.
 
-### ch_metadata
+### `ch_metadata`
 
-Advisory metadata bytes carried by the `ch_metadata` frames of one slice. Its records may describe other slices; see [Archive Catalog](#archive-catalog). It is transport metadata for listing, diagnostics, partial restore, or acceleration. It is not part of the content stream and must not be required for basic restore correctness.
+Advisory metadata bytes carried by the `ch_metadata` frames of one slice. Its
+records may describe other slices; see [Archive Catalog](#archive-catalog). It
+supports listing, diagnostics, and slice selection. It is not part of the
+content stream and is not required for basic restore correctness.
 
-## Headers And Metadata
+## Headers and Metadata
 
 ### Frame Header
 
-The unified 512-byte fixed header at the start of every NeoTape frame. It records channel type, frame sequencing, payload size, archive identity, flags, an optional signature, and a `frame_hash` covering the entire frame. There is only one header layout — no separate Volume Header or Archive End Header exists.
+The unified 512-byte fixed header at byte 0 of every NeoTape frame. It stores
+archive identity, sequencing, channel type, payload size, flags, an optional
+signature, and `frame_hash`. There is only one header layout: no separate
+Volume Header or Archive End Header exists.
 
-The exact field widths, field order, and byte positions are defined in
+Exact field widths, order, and byte offsets live in
 [02-frame-header.md](02-frame-header.md).
 
 ### Archive End Frame
 
-The final clean archive-level frame, with `channel_type = archive_end`. An archive is not cleanly complete unless a valid Archive End frame is found with `CLEAN_END = 1`. It carries no frame payload (`frame_payload_size = 0`) and carries an archive-level summary commitment (`total_slices`, `total_content_bytes`, `archive_digest`) in `sideband_data`.
+The final clean archive-level control frame, with `channel_type = archive_end`.
+An archive is not cleanly complete unless a valid Archive End frame appears
+with `END = 1` and `SIDEBAND = 1`. It carries zero payload bytes
+(`frame_payload_size = 0`) and stores the archive summary commitment
+(`total_slices`, `total_content_bytes`, `archive_digest`) in `sideband_data`.
 
 ### Archive Catalog
 
-Optional metadata listing the planned slices and authoritative archived entry metadata of a plan-driven archive: the plan stream, carried as the leading `ch_metadata` run of slice 0 (see [09-plan-metadata.md](09-plan-metadata.md)). For readers, it serves as an advisory index for listing and slice selection and is not required for basic restore correctness.
+Optional metadata listing the planned slices and authoritative archived entry
+metadata of a plan-driven archive. The archiver writes the plan stream as the
+leading `ch_metadata` run of slice 0 (see
+[09-plan-metadata.md](09-plan-metadata.md)). For readers, the catalog is an
+advisory index and is not required for basic restore correctness.
 
 ## Payload Terms
 
 ### Payload
 
-The byte stream transported by NeoTape `ch_content` frames. `payload_kind` identifies the content format (`payload_raw` or `payload_pax`), while the framing layer itself transports opaque record bytes without parsing payload internals.
+The byte stream transported by `ch_content` frames. `payload_kind` identifies
+the content format (`payload_raw` or `payload_pax`), while the framing layer
+transports opaque bytes without parsing payload internals.
 
 ## Frame Flags
 
-### END
+### `END`
 
-Frame flag indicating the last frame of a channel within a slice.
+Frame flag indicating the final frame of a channel within the current slice, or
+marking `archive_end`.
 
-### SIGNED
+### `SIGNED`
 
-Frame flag indicating that the `signature` field holds a signature of this frame.
+Frame flag indicating that `signature` holds an Ed25519 signature for this
+frame.
 
-### SIDEBAND
+### `SIDEBAND`
 
-Frame flag indicating that `sideband_data` contains meaningful
-channel-type-specific data. In `header_version = 1`, `archive_end` requires
-`SIDEBAND = 1` and `ch_content` / `ch_metadata` require `SIDEBAND = 0`.
+Frame flag indicating that `sideband_data` holds channel-defined data. In
+`header_version = 1`, `archive_end` requires `SIDEBAND = 1`, while `ch_content`
+and `ch_metadata` require `SIDEBAND = 0`.
 
-### CLEAN_END
-
-Frame flag indicating a clean archive end. Only valid for `archive_end`
-frames. Must be `1` on a valid end-of-archive frame.
-
-Exact flag bit assignments are defined in [02-frame-header.md](02-frame-header.md).
+Exact flag bit assignments live in [02-frame-header.md](02-frame-header.md).
 
 ## Format Constructs
 
 ### NeoTape Record
 
-A single `volume_block_size_kib * 1024`-byte block written to the tape device or stored as a record within a spool file.
+A single `volume_block_size_kib * 1024`-byte block written to a tape device or
+stored inside a spool file.
 
-The fundamental I/O unit. Every frame header, every frame payload, and every padding chunk fits in exactly one NeoTape record.
+This is the fundamental I/O unit. Every frame header, payload chunk, and
+padding region fits inside one NeoTape record.
 
 ### Fixed Header
 
-The 512-byte fixed field area at the start of every frame; see
-[02-frame-header.md](02-frame-header.md).
+The 512-byte fixed field area at the start of every `header_version = 1` frame;
+see [02-frame-header.md](02-frame-header.md).
 
 ### Common Header Prefix
 
-The leading fields shared by all NeoTape frames: `magic`,
-`header_version`, and `channel_type`.
+The leading 12 bytes shared by every NeoTape frame: `magic`, `header_version`,
+`payload_kind`, and `volume_block_size_kib`.
 
-A parser can always read the prefix, validate the magic, and dispatch by
-`channel_type`. See [02-frame-header.md](02-frame-header.md) for the exact
-prefix width and field sizes.
+A parser reads these 12 bytes to check the magic value, read the format
+version, inspect the payload kind, and compute the record size.
 
 ## Integrity
 
-### frame_hash
+### `logical_frame_hash`
 
-BLAKE3 hash over the canonical image of the entire frame, stored in the final
-32 bytes of the header. The calculation is defined in
-[00-format-common.md](00-format-common.md#frame-hash-calculation).
+Single-pass BLAKE3 digest of the full record with `volume_seq_num`, `signature`,
+and `frame_hash` treated as zero. See
+[00-format-common.md](00-format-common.md#logical-frame-hash).
 
-### signature
+### `frame_hash`
 
-72-byte header field holding a key ID and an Ed25519 signature over the
-domain-separated `frame_hash` when `SIGNED` is set, and all zero otherwise.
-The encoding and signing sequence are defined in
-[00-format-common.md](00-format-common.md#signing-sequence).
+BLAKE3 digest binding `volume_seq_num` and `logical_frame_hash`, stored in the
+final 32 bytes of the header. See
+[00-format-common.md](00-format-common.md#frame-hash).
+
+### `signature`
+
+72-byte header field holding an 8-byte key ID and a 64-byte Ed25519 signature
+over `"NeoTape-frame\0" || frame_hash` when `SIGNED` is set, and all zero
+otherwise. See [00-format-common.md](00-format-common.md#signing-sequence).
 
 ## Encoding and Block Size
 
-Datatypes (`nt_uuid`, `nt_name`, …), empty-field encoding, requirement
-keywords, and block-size limits are defined in
+Datatypes (`nt_uid`, `nt_name`, `nt_hash`), empty-field rules, requirement
+keywords, and block-size bounds live in
 [00-format-common.md](00-format-common.md). Field widths, channel values, and
-flag bits are defined in [02-frame-header.md](02-frame-header.md).
+flag bits live in [02-frame-header.md](02-frame-header.md).
 
-### volume_block_size_kib
+### `volume_block_size_kib`
 
-The fixed NeoTape record size for an entire archive, including all its volumes, encoded in KiB. The decoded record size is `volume_block_size_kib * 1024` bytes. This field is repeated in every frame.
+The fixed NeoTape record size for an entire archive, encoded in KiB. The
+decoded record size is `volume_block_size_kib * 1024` bytes. Every frame of the
+archive repeats this value.
 
 ### Repeated Archive Identity Fields
 
-`archive_uuid`, `archive_label`, `created_utc`, `payload_kind`,
-`volume_seq_num`, and `volume_block_size_kib` are repeated in every frame, so
-any frame identifies its archive, creation timestamp, and content format on its
-own. `archive_uuid` is the authoritative identity; `archive_label` and
-`volume_seq_num` are operator-facing.
+Every frame repeats `payload_kind`, `volume_block_size_kib`, `archive_name`,
+`archive_uid`, `base_archive_uid`, `created_utc`, and `volume_seq_num`. Any
+single frame identifies its archive, optional parent archive, creation time,
+content format, and record length on its own. `archive_uid` is the
+authoritative identity; `archive_name` and `volume_seq_num` are
+operator-facing.
 
 ## Spool Concepts
 
 ### Spool Directory
 
-A filesystem representation of one or more NeoTape archive virtual volumes.
-Regular files stand in for tape files, preserving the same logical record order
-and frame semantics as tape mode.
+A directory representation of one or more virtual NeoTape volumes. Regular
+files stand in for tape files and preserve tape-order record and frame
+semantics.
 
-The authoritative concrete directory layout, filename grammar, and reader model
-for spool mode are defined in [06-spool-dir.md](06-spool-dir.md).
+Exact directory layout, filename grammar, and reader rules live in
+[06-spool-dir.md](06-spool-dir.md).
 
 ### Spool File
 
-A regular file inside a spool directory that stands in for one NeoTape tape
-file. In spool mode, a file boundary is the equivalent of a tape filemark.
+A regular file inside a spool directory that corresponds to one NeoTape tape
+file. Each file boundary represents a tape filemark.
 
 ### Virtual Tape
 
-The conceptual model of treating a spool directory as an ordered, tape-like
-sequence of files. Ordering, archive boundaries, and record framing follow
+The model of treating a spool directory as an ordered, tape-like sequence of
+files. Ordering, archive boundaries, and record framing follow
 [06-spool-dir.md](06-spool-dir.md).
 
 ## Common Acronyms
 
-| Acronym  | Expansion            | Notes                                                                                     |
-| -------- | -------------------- | ----------------------------------------------------------------------------------------- |
-| LTO      | Linear Tape-Open     | The tape format family targeted by NeoTape.                                                |
-| BOT      | Beginning of Tape    | Physical start of a tape medium.                                                           |
-| EOT      | End of Tape          | Physical end of writable medium region.                                                    |
-| EOD      | End of Data          | Logical end of valid data.                                                                 |
-| filemark | —                    | LTO filemark delimited region; NeoTape uses filemarks for coarse seekable boundaries.      |
-| BLAKE3   | —                    | The cryptographic hash used for frame integrity.                                            |
+| Acronym  | Expansion        | Notes |
+| -------- | ---------------- | ----- |
+| LTO      | Linear Tape-Open | Tape format family targeted by NeoTape. |
+| BOT      | Beginning of Tape | Physical start of a tape medium. |
+| EOT      | End of Tape      | Physical end of the writable region. |
+| EOD      | End of Data      | Logical end of recorded data on tape. |
+| filemark | —                | Tape marker delimiting coarse seekable tape files. |
+| BLAKE3   | —                | Cryptographic hash used for frame integrity and archive UIDs. |
 
 ## Relationship Rules
 
-- An **Archive** contains one or more **Backend Volumes**.
-- A **Backend Volume** is stored on one **Physical Medium** (or virtual volume).
-- A **Physical Medium** may store multiple **Archive Instances** sequentially.
-- A **Backend Volume** stores complete slices or portions of slices, and may contain only an Archive End frame. A slice may span volumes.
-- A **Slice** contains at most one stream per channel, in any order and possibly interleaved. At least one frame must be present.
-- A **Frame** is exactly one **NeoTape Record**.
-- A normal payload reader emits only `ch_content` frame payload bytes.
-- Archive completion is declared only by a valid **Archive End** frame with `CLEAN_END = 1`.
+- An **Archive** spans one or more **Backend Volumes**.
+- A **Backend Volume** lives on one **Physical Medium** or virtual spool.
+- A **Physical Medium** may hold multiple **Archive** instances sequentially.
+- A **Backend Volume** holds complete slices, partial slices, or only an
+  Archive End frame. A slice may span volumes.
+- A **Slice** holds at most one stream per channel, in any order and possibly
+  interleaved. At least one frame must be present.
+- A **Frame** occupies exactly one **NeoTape Record**.
+- A normal payload reader emits only `ch_content` payload bytes.
+- Clean archive completion requires a valid **Archive End** frame.

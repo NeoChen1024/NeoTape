@@ -2,16 +2,17 @@
 
 Status: normative.
 
-## Scope
+This document describes the logical nesting and physical tape layout of NeoTape
+archives: how archives, volumes, slices, channels, and frames map to LTO tape
+files, filemarks, and spool files.
 
-This document describes the logical nesting and physical tape layout of NeoTape archives: how archives, volumes, slices, channels, and frames map to LTO tape files, filemarks, and spool directory entries.
-
-For the fixed header layout and channel type definitions, see [docs/spec/02-frame-header.md](02-frame-header.md).
+Exact fixed header offsets and channel values live in
+[docs/spec/02-frame-header.md](02-frame-header.md).
 
 ## Hierarchy
 
-```
-Archive (archive_uuid)
+```text
+Archive (archive_uid)
   ├── Slice (slice_seq_num)
   │   └── Channel (ch_metadata / ch_content)
   │       └── Frame (global_frame_seq_num, channel_frame_seq_num)
@@ -21,21 +22,25 @@ Physical placement: the ordered frames occupy one or more backend volumes.
 A slice may span volumes; a frame may not.
 ```
 
-- **Archive** is the authoritative logical backup instance, identified by `archive_uuid`.
-- **Volume** is a backend-defined physical or virtual container. It is not an authoritative logical record in the NeoTape stream. `volume_seq_num` is advisory and combines with `archive_label` to form an operator-facing display label.
-- **Slice** is the unit of logical ordering within an archive. It is identified by `slice_seq_num` and may span frames and backend volumes.
-- **Channel** partitions a slice into `ch_metadata` and `ch_content`. Channels may be interleaved. A slice may contain only one of them.
-- **Frame** is the concrete transport record. Every frame has exactly one `channel_type`, one `global_frame_seq_num`, and one `channel_frame_seq_num`.
+- **Archive**: authoritative logical backup set identified by `archive_uid`.
+- **Volume**: backend-defined physical or virtual container. `volume_seq_num`
+  is advisory and combines with `archive_name` as an operator-facing label.
+- **Slice**: logical grouping identified by `slice_seq_num`. A slice may span
+  frames and backend volumes.
+- **Channel**: partitions a slice into `ch_metadata` and `ch_content`. Channels
+  may interleave freely. A slice may carry only one channel.
+- **Frame**: concrete transport record carrying one `channel_type`, one
+  `global_frame_seq_num`, and one `channel_frame_seq_num`.
 
 ## Physical Placement
 
-```
+```text
 Physical Medium (LTO tape)
   └── (optional recovery bundle tape file, not NeoTape format)
   └── [optional filemark]
   └── Archive Volume (part of one archive on one medium)
   │     ├── Slice or slice continuation (tape file, one or more NeoTape records)
-  │     │     ├── ch_metadata Frame (optional, NeoTape record, volume_block_size_kib * 1024 bytes)
+  │     │     ├── ch_metadata Frame (optional, volume_block_size_kib * 1024 bytes)
   │     │     │     ├── 512-byte Frame Header
   │     │     │     ├── payload bytes
   │     │     │     └── zero padding
@@ -51,21 +56,34 @@ Physical Medium (LTO tape)
   └── (next archive instance, if capacity remains)
 ```
 
-- **Physical Medium** — a sequential storage medium holding one or more archive volumes. NeoTape does not store a medium-level descriptor; any non-NeoTape prefix before the first NeoTape frame is ignored by readers.
-- **Tape file** — LTO filemark-delimited region. NeoTape uses tape files for slices and the Archive End frame.
-- **NeoTape record** — a single `volume_block_size_kib * 1024`-byte block written to the tape device or stored as a record within a spool file.
-- **Frame** — exactly one NeoTape record. Frames within a tape file are delimited by backend record boundaries or the decoded record size. `frame_payload_size` identifies meaningful payload bytes and does not locate the next frame.
-- **Volume boundary** — a backend/operator event, such as replacing a tape after EOT. `volume_seq_num` is an advisory hint; sequence continuity verifies logical ordering and does not itself identify a physical boundary.
+- **Physical Medium**: sequential storage medium holding one or more archive
+  volumes. Readers ignore any non-NeoTape prefix before the first NeoTape
+  frame.
+- **Tape file**: filemark-delimited region used for slices and the Archive End
+  frame.
+- **NeoTape record**: single `volume_block_size_kib * 1024`-byte block written
+  to tape or stored in a spool file.
+- **Frame**: one NeoTape record. Backend record boundaries or the decoded
+  record size delimit frames; `frame_payload_size` does not locate the next
+  frame.
+- **Volume boundary**: backend or operator event such as changing tapes after
+  EOT. Sequence continuity—not `volume_seq_num`—verifies logical order.
 
 ## No Volume Header
 
-There is no dedicated Volume Header tape file. The first NeoTape record on a new volume may begin a slice, continue an interrupted slice, replay an unacknowledged suffix, or contain only the Archive End marker. Every frame repeats `volume_block_size_kib`, `archive_uuid`, `archive_label`, `created_utc`, `payload_kind`, and `volume_seq_num`, so a reader can parse a frame independently. Complete continuity validation and replay detection still require prior archive state.
+NeoTape has no dedicated Volume Header tape file. The first NeoTape record on a
+new volume may start a slice, continue an interrupted slice, replay an
+unacknowledged suffix, or hold only `archive_end`. Every frame repeats the
+entire archive-constant prefix (`0..160`) and `volume_seq_num`, so readers can
+parse any single frame independently.
 
-Within a backend-defined physical or virtual volume, all NeoTape frames SHOULD carry the same `volume_seq_num`. A reader MAY warn if `volume_seq_num` changes unexpectedly within the same backend volume.
+Within one backend volume, all frames of an archive SHOULD share the same
+`volume_seq_num`. A reader MAY warn if `volume_seq_num` changes inside one
+backend volume.
 
 ## Single-Volume Tape Layout (Normal Case)
 
-```
+```text
 [optional recovery bundle]
 [optional filemark]
 File 0:   Slice 0 tape file
@@ -74,54 +92,52 @@ File 0:   Slice 0 tape file
           ├─ ch_content Frame (slice=0, channel-frame-seq=0)
           ├─ ch_content Frame (slice=0, channel-frame-seq=1)
           ├─ ...
-          └─ final `ch_content` Frame with END
+          └─ final ch_content Frame with END
 filemark
 File 1:   Slice 1 tape file
           ...
 filemark
-File N:   Archive End frame (END, SIDEBAND, CLEAN_END)
+File N:   Archive End frame (END, SIDEBAND)
 filemark
 ```
 
-Within a slice tape file, each frame occupies one complete fixed-size record, including padding. Filemarks delimit tape files, not individual frames. Frames of different channels may be interleaved. A slice MUST contain at least one frame across its channels.
+Filemarks delimit tape files, not individual frames. Frames of different
+channels within a slice may interleave. Each slice MUST contain at least one
+frame.
 
 ## Multi-Volume Tape Layout
 
-When an archive spans multiple physical tapes:
+When an archive spans multiple tapes:
 
 **Tape 1:**
 
-```
+```text
 Slice 0 tape file (complete)
 filemark
-Slice 1 tape file (payload starts but EOT before END)
+Slice 1 tape file (payload starts, EOT before END)
 ~~EOT~~
 ```
 
 **Tape 2:**
 
-```
+```text
 Slice 1 tape file (continuation, END)
 filemark
 Slice 2 tape file (END)
 filemark
-Archive End frame
+Archive End frame (END, SIDEBAND)
 filemark
 ```
 
-If EOT interrupts a slice tape file, the next volume continues the interrupted
-slice in a new tape file. If EOT interrupted a NeoTape record, that partial
-record is not committed and the next volume rewrites the same frame from byte
-zero. Otherwise the next volume starts with the next uncommitted frame. Only
-complete records successfully committed before EOT are considered present.
-
-A slice MAY span backend volumes. `global_frame_seq_num`, `slice_seq_num`, and `channel_frame_seq_num` continuity do not reset at a backend volume boundary.
+If EOT interrupts a slice tape file, the next volume continues that slice in a
+new tape file. If EOT interrupts a single NeoTape record, that partial record
+is not committed and the next volume writes that frame again from byte 0.
 
 ## Multiple Archives on One Tape
 
-A physical tape may hold several complete archives sequentially:
+A physical tape may hold multiple complete archives sequentially:
 
-```
+```text
 ... previous archive completed ...
 filemark
 Slice 0 tape file
@@ -130,43 +146,39 @@ filemark
 filemark
 Archive End frame
 filemark
-(some capacity remaining)
-Slice 0 tape file (next archive_uuid)
+Slice 0 tape file (next archive_uid)
 filemark
 ...
 ```
 
-Each archive instance is independent with its own `archive_uuid`. A reader locates archive instances by scanning forward through tape files, validating frames, and matching the expected or interactive `archive_uuid`.
+Each archive has an independent `archive_uid`. Readers locate target archives
+by scanning forward across tape files and matching `archive_uid`.
 
 ## EOT Continuation Rules
 
-When the writer encounters EOT (physical end of tape) or reaches the configured virtual tape capacity limit:
+When the writer hits physical EOT or a configured capacity limit:
 
-1. **Frame write incomplete or not committed:** A frame is committed only when
-   its complete `volume_block_size_kib * 1024`-byte NeoTape record has been
-   successfully written. A partial record is not part of the archive. The next
-   volume MUST write the same logical frame again from byte zero. Its
-   `archive_uuid`, `archive_label`, `created_utc`, `payload_kind`,
-   `global_frame_seq_num`, `slice_seq_num`, `channel_frame_seq_num`, channel
-   semantics, sideband data, and payload content remain the same. Only
-   `volume_seq_num` and the resulting `frame_hash` and `signature` may change;
-   the archive block size MUST remain unchanged. The producer recomputes the
-   hash and, when signed, the signature for the new image.
-2. **Frame committed and acknowledged:** The next volume continues with the
-   next frame. A committed frame MUST NOT be repeated merely because a
-   following filemark could not be written. If acknowledgement was lost, the
-   producer MAY replay the unacknowledged suffix as specified in
-   [07-tcp-protocol.md](07-tcp-protocol.md). Readers handle verified duplicate
-   records under [04-validation.md](04-validation.md#replayed-records).
-3. **END frame committed, slice-level filemark not yet written:** The logical
-   slice frame stream is complete. The next volume proceeds to the next slice
-   or Archive End frame. The missing filemark is a media-layout anomaly.
-4. **Archive End frame not yet committed:** The archive is not cleanly complete.
-   The next volume writes the same Archive End frame.
-5. **Archive End frame committed, trailing filemark not yet written:** The valid
-   Archive End frame remains the authoritative logical completion marker. The
-   missing trailing filemark is a media-layout conformance failure but does not
-   make the already validated archive payload incomplete.
+1. **Frame write incomplete or uncommitted**: A frame is committed only after
+   its full `volume_block_size_kib * 1024`-byte record writes cleanly. The next
+   volume MUST reissue the same logical frame from byte 0. Every byte of the
+   logical frame (`0..160`, `168..408`, and `512..end`) stays identical; only
+   `volume_seq_num`, `frame_hash` (derived from the unchanged
+   `logical_frame_hash` and new `volume_seq_num`), and optional `signature`
+   change.
+2. **Frame committed and acknowledged**: The next volume continues with the
+   next logical frame. A committed frame MUST NOT repeat only because a
+   trailing filemark failed. If an acknowledgement was lost, the producer MAY
+   replay the unacknowledged suffix under [07-tcp-protocol.md](07-tcp-protocol.md)
+   and readers verify equivalence under
+   [04-validation.md](04-validation.md#replayed-records).
+3. **`END` frame committed, slice filemark missing**: The slice stream is
+   logically complete. The next volume advances to the next slice or
+   `archive_end`. The missing filemark is a media-layout anomaly.
+4. **`archive_end` frame uncommitted**: The archive is not cleanly complete.
+   The next volume writes `archive_end`.
+5. **`archive_end` committed, trailing filemark missing**: The committed
+   `archive_end` remains a valid logical completion marker. The missing
+   filemark is a media-layout failure, not payload incompleteness.
 
-In the TCP writing pipeline, the Writer MUST send `ack_frame` only after the
-complete record has been successfully committed to the target backend.
+In the socket writing pipeline, the Writer MUST send `ack_frame` only after the
+complete record is committed to the target medium.

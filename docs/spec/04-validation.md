@@ -5,11 +5,10 @@ Status: normative.
 This chapter defines the shared validation rules for NeoTape readers,
 extractors, spool readers, transport receivers, and inspection tools.
 
-Any implementation that claims NeoTape conformance checking, including
-`neotape-inspect`, MUST apply the applicable rules in this chapter. A normal
-payload reader MAY expose only a subset of diagnostics, but it MUST make the
-same accept/reject decisions for the validated conditions that apply to its
-mode.
+Every tool that claims NeoTape conformance checking, including
+`neotape-inspect`, MUST enforce all applicable rules in this chapter. A normal
+payload reader MAY report fewer diagnostics, but it MUST make the same
+accept/reject decisions for every validated condition in its mode.
 
 ## Scope
 
@@ -21,369 +20,332 @@ This chapter covers:
 - `archive_end` conformance
 - Mode-specific exceptions for advisory metadata and salvage reads
 
-This chapter does not redefine the on-wire format. The authoritative layout and
-field semantics remain in:
-
-- [00-format-common.md](00-format-common.md)
-- [02-frame-header.md](02-frame-header.md)
-- [03-frames-and-slices.md](03-frames-and-slices.md)
-- [05-volume-layout.md](05-volume-layout.md)
+Authoritative layouts and field rules remain in
+[00-format-common.md](00-format-common.md),
+[02-frame-header.md](02-frame-header.md),
+[03-frames-and-slices.md](03-frames-and-slices.md), and
+[05-volume-layout.md](05-volume-layout.md).
 
 ## Validation Levels
 
-### Baseline reader validation
+### Baseline Reader Validation
 
-A conforming reader, extractor, or TCP receiver MUST validate enough state to
-ensure that emitted payload bytes come from an unambiguous, structurally valid
+A conforming reader, extractor, or socket receiver MUST validate enough state
+to ensure emitted payload bytes come from an unambiguous, structurally valid
 NeoTape stream.
 
-### Full conformance validation
+### Full Conformance Validation
 
-A conformance-checking tool such as `neotape-inspect` MUST validate all
-applicable rules in this chapter, including advisory-field consistency and
-archive-compliance checks that a pure payload reader may choose not to report
-separately.
+A conformance tool such as `neotape-inspect` MUST enforce every applicable rule
+in this chapter, including advisory-field checks and whole-archive summary
+checks.
 
 ## Frame-Level Validation
 
-For every received frame record, the validator MUST check:
+For every received frame record, the validator MUST verify:
 
-- NeoTape magic
-- `header_version`
-- Record size matches decoded `volume_block_size_kib`
-- `volume_block_size_kib` is within supported bounds
-- `frame_payload_size` fits within the decoded record size
-- Any non-`archive_end` frame with `END = 0` uses the full payload capacity of
-  its record
-- `frame_hash`
-- Allowed `channel_type`
-- Allowed `payload_kind`
-- Allowed flag bits for the current `header_version`
-- Reserved fixed-header bytes that are required to be zero
-- `nt_name` and `nt_uuid` bytes after the terminator are zero
-- Payload padding bytes are zero
+- NeoTape magic (`NeoTape\0`)
+- `header_version` (`1`)
+- Record length equals `volume_block_size_kib * 1024`
+- `volume_block_size_kib` is within `4..=8192`
+- `frame_payload_size <= (volume_block_size_kib * 1024) - 512`
+- Every `ch_content` or `ch_metadata` frame with `END = 0` uses full payload
+  capacity (`frame_payload_size = (volume_block_size_kib * 1024) - 512`)
+- `archive_uid` is not 32 zero bytes
+- `base_archive_uid` does not equal `archive_uid`
+- `archive_name` ends with a NUL byte at or before offset 79, has valid UTF-8
+  before the first NUL byte, and has only zero bytes after the first NUL byte
+- Allowed `channel_type` and `payload_kind` values
+- Allowed `flags` bits (`END`, `SIGNED`, `SIDEBAND`); bits `3..63` are zero
+- All reserved header bytes (`_archive_reserved0`, `_archive_reserved1`,
+  `_frame_reserved0`, `_reserved`) are zero
+- Payload padding bytes after `frame_payload_size` are zero
 - Channel-specific `SIDEBAND` flag and `sideband_data` rules
-- `SIGNED` flag vs. signature-field consistency
+- `SIGNED` flag and `signature` structural consistency
+- Single-pass `logical_frame_hash` and derived `frame_hash` match the stored
+  32-byte `frame_hash`
 
 Specifically:
 
-- Unknown `channel_type` or `payload_kind` values MUST be rejected in normal mode.
-- For `ch_content` and `ch_metadata`, a frame with `END = 0` MUST satisfy
-  `frame_payload_size = (volume_block_size_kib * 1024) - 512`.
+- Unknown `channel_type` or `payload_kind` values MUST be rejected in normal
+  mode.
 - For `ch_content` and `ch_metadata`, `SIDEBAND` MUST be `0` and all 128 bytes
   of `sideband_data` MUST be zero.
 - For `archive_end`, `SIDEBAND` MUST be `1` and `_sideband_reserved` (bytes
-  48..127 of `sideband_data`) MUST be all zero.
-- `archive_end` is the only frame type allowed to set `CLEAN_END`.
+  `48..128` of `sideband_data`) MUST be zero.
 
 ## Signature Validation Modes
 
-Readers MUST check `frame_hash` before treating a received record as valid or
-verifying its signature. A failed check normally rejects that record. The
-advisory metadata exception and salvage rules below define when processing
-may continue without accepting the failed record as valid. Signature
-verification does not replace frame integrity validation.
+Readers MUST verify `frame_hash` before accepting a frame or verifying its
+signature. Signature verification does not replace frame integrity checking.
 
-In every signature mode, `SIGNED = 0` requires all 72 signature bytes to be
-zero. Non-zero bytes MUST be rejected, including on advisory metadata.
+In every signature mode, `SIGNED = 0` requires all 72 bytes of `signature` to
+be zero. Readers MUST reject non-zero signature bytes when `SIGNED = 0`,
+including on advisory `ch_metadata` frames.
 
-### Integrity-only mode
+### Integrity-Only Mode
 
 When no trusted public key is configured:
 
-- a frame with `SIGNED = 0` MUST have an all-zero `signature` field;
-- a frame with `SIGNED = 1` is interpreted as an 8-byte key ID followed by a
-  64-byte Ed25519 signature and MUST NOT have an all-zero `signature` field,
-  but cannot be cryptographically authenticated without a trusted public key;
-- the implementation MAY accept a structurally valid signed frame, but MUST
-  report it as signed but unverified and MUST NOT claim authenticity.
+- A frame with `SIGNED = 0` MUST have an all-zero `signature` field.
+- A frame with `SIGNED = 1` MUST NOT have an all-zero `signature` field, but
+  cannot be authenticated without a trusted public key.
+- The tool MAY accept a structurally valid signed frame, MUST report it as
+  signed but unverified, and MUST NOT claim authenticity.
 
-### Signature-verification mode
+### Signature-Verification Mode
 
 When one or more trusted public keys are configured:
 
-- every frame with `SIGNED = 1` MUST verify against the trusted key selected by
-  its key ID;
-- an unknown key ID, malformed signature, or failed Ed25519 verification MUST
-  be rejected;
-- a frame with `SIGNED = 0` MAY be accepted as unauthenticated unless
+- Key loaders MUST reject duplicate 8-byte key IDs that map to different 32-byte
+  Ed25519 public keys.
+- Every frame with `SIGNED = 1` MUST verify against the trusted key selected by
+  the 8-byte key ID in `signature[0..8]`.
+- An unknown key ID, malformed signature, or failed Ed25519 verification MUST
+  be rejected.
+- A frame with `SIGNED = 0` MAY be accepted as unauthenticated unless
   require-signed mode is active.
 
-### Require-signed mode
+### Require-Signed Mode
 
-Require-signed mode MUST NOT be enabled without at least one trusted public
-key. In this mode every NeoTape frame, including `ch_metadata`, `ch_content`,
-and `archive_end`, MUST set `SIGNED` and MUST verify against a configured
-trusted key. An unsigned frame MUST be rejected. Advisory metadata handling
-MUST NOT bypass this requirement.
+Require-signed mode MUST NOT run without at least one trusted public key. Every
+frame—including `ch_metadata`, `ch_content`, and `archive_end`—MUST set
+`SIGNED = 1` and verify against a configured trusted key. Readers MUST reject
+unsigned frames. Advisory metadata handling MUST NOT bypass this check.
 
 ## Archive Identity Validation
 
-Within one logical archive instance, the validator MUST check:
+Within one logical archive instance, the validator MUST verify that the entire
+archive-constant prefix (`0..160`) stays identical across every frame,
+including `archive_end`:
 
-- `archive_uuid` consistency across all frames, including `archive_end`
-- `archive_label` consistency across all frames, including `archive_end`
-- `created_utc` consistency across all frames, including `archive_end`
-- `payload_kind` consistency across all frames, including `archive_end`
-- Decoded `volume_block_size_kib` consistency across the entire archive, including volume transitions and `archive_end`
+- `payload_kind`
+- `volume_block_size_kib`
+- `archive_name`
+- `archive_uid`
+- `base_archive_uid`
+- `created_utc`
 
-`volume_seq_num` is advisory. A validator MUST NOT use it as the sole
-authoritative continuity check, but it MAY warn if it moves backward or changes
-unexpectedly within one backend volume.
+`volume_seq_num` is advisory (1-based when specified; `0` means unspecified and
+MUST be accepted). Validators MUST NOT rely on it as the sole continuity check,
+but MAY warn if it moves backward or changes within one backend volume.
+
+When `base_archive_uid` is non-zero, v1 readers and extractors MUST emit a
+prominent stderr warning stating that this archive depends on parent
+`base_archive_uid`. Frame-level validation rejects `base_archive_uid ==
+archive_uid` but does not check parent existence or dependency cycles.
 
 ## Sequence Continuity
 
-These rules describe the logical frame stream, after suppressing verified
-replays. Missing records may be skipped only under the salvage rules below.
-Within one logical archive instance, the validator MUST enforce:
+These rules govern the logical frame stream after verified replay suppression.
+Only explicit salvage mode may skip missing frames. Within one archive, the
+validator MUST enforce:
 
-- `global_frame_seq_num` is monotonic and gapless across all frames, including
-  `archive_end`
-- `slice_seq_num` remains constant within one slice and increments by one when
-  a new normal slice begins
-- `channel_frame_seq_num` is contiguous within each
-  `(slice_seq_num, channel_type)` stream
+- `global_frame_seq_num` starts at `0` and increments by `1` without gaps
+  across all logical frames, including `archive_end`.
+- `slice_seq_num` starts at `0`, stays constant within a slice, and increments
+  by `1` at each new slice.
+- `channel_frame_seq_num` starts at `0` and increments by `1` within each
+  `(slice_seq_num, channel_type)` stream.
 
-Volume boundaries do not reset `global_frame_seq_num`, `slice_seq_num`, or
-`channel_frame_seq_num`.
+Volume boundaries do not reset any sequence number.
 
-After a valid `archive_end` closes the current archive context, a different
-`archive_uuid` begins a new independent sequence context as defined under
+After a valid `archive_end` closes an archive context, a different
+`archive_uid` starts a new independent archive context as defined under
 [`archive_end` Validation](#archive_end-validation).
 
-When resuming after EOT or a client reconnect, the first new logical frame
-MUST continue the prior logical stream. A replayed suffix may precede it.
-Unexplained gaps, conflicting replays, and archive identity mismatches MUST be
-rejected outside explicit salvage mode.
+After EOT or a client reconnect, the first new logical frame MUST continue the
+prior logical stream. A verified replayed suffix MAY precede it. Outside
+salvage mode, readers MUST reject gaps, conflicting replays, and identity
+mismatches.
 
 ### Replayed Records
 
-Loss of an acknowledgement can cause a producer to replay a contiguous suffix
-of records already stored on an earlier volume. Readers SHOULD accept such
-replays at a volume or connection boundary when equivalence can be verified.
-Physical spool file-number collisions are separate enumeration errors and are
-not permitted by this rule. This applies to any channel, including `archive_end`.
+A lost acknowledgement can cause a producer to replay a contiguous suffix of
+frames already stored on an earlier volume. Readers SHOULD accept verified
+replays at a volume or connection boundary. Spool filename collisions are
+separate enumeration errors and are never permitted by this rule. This rule
+covers every channel, including `archive_end`.
 
-A replay MUST independently pass frame integrity and the active signature
-policy. Equivalence with an already accepted frame is established when both
-records have the same [`logical_frame_hash`](00-format-common.md#logical-frame-hash)
-— that is, identical canonical bytes across the entire record excluding only
-`volume_seq_num`, `signature`, and `frame_hash`. These excluded fields may
-change when a frame is reissued on a new volume; they still undergo their own
-validation.
+A replayed frame MUST pass frame integrity and the active signature policy.
+Equivalence holds if and only if the replayed frame has the same
+[`logical_frame_hash`](00-format-common.md#logical-frame-hash) as the already
+accepted frame at that `global_frame_seq_num`. Only `volume_seq_num`,
+`signature`, and `frame_hash` may differ between the original and replayed
+records.
 
 A producer MUST NOT emit a replay suffix longer than `max_replay_window = 1024`
 logical frames ([07-tcp-protocol.md](07-tcp-protocol.md#multi-volume)). A
 conforming validator MUST retain at least the most recent `1024` accepted
-`logical_frame_hash` values so any compliant replay suffix can be verified in
-bounded memory.
+`logical_frame_hash` values so compliant replays can be verified in bounded
+memory.
 
-The replay must start at a previously accepted global sequence number, proceed
-in order, and reach the prior logical endpoint before new frames are accepted.
-Readers MUST NOT emit replayed payload twice or advance logical sequence
-state. An equal sequence number alone
-is insufficient: a conflicting record MUST be rejected. If prior comparison
-state is unavailable, the reader MUST report that it cannot verify the replay
-rather than silently discard it or assume equivalence.
+A valid replay suffix MUST start at a previously accepted
+`global_frame_seq_num`, advance in order, and reach the prior logical endpoint
+before new frames arrive. Readers MUST NOT emit replayed payloads twice or
+advance logical sequence state. A conflicting record at an already accepted
+sequence number MUST be rejected. If prior comparison state is unavailable, the
+reader MUST report that replay verification failed rather than discard or
+assume equivalence.
 
-An equivalent replay of `archive_end` does not reopen the archive. No new
-logical frame may follow it within that archive instance. Readers SHOULD
-report accepted replays separately from corruption or sequence gaps.
+An equivalent replay of `archive_end` does not reopen the archive. Readers
+SHOULD report accepted replays separately from errors.
 
 ## Slice and Channel Ordering
 
-For an intact logical stream, the validator MUST enforce the following within
-each slice:
+Within each slice of an intact logical stream:
 
-- Each channel forms at most one stream, tracked independently by its own
-  `channel_frame_seq_num` and `END` state
+- Each channel forms at most one stream, tracked independently by its
+  `channel_frame_seq_num` and `END` state.
+- `ch_metadata` and `ch_content` frames may interleave in any order.
+  Interleaving does not reset `channel_frame_seq_num` for either channel.
 
-The validator MUST NOT impose any relative order between frames of different
-channels: `ch_metadata` and `ch_content` frames may be interleaved freely, as
-repeated runs of either channel. Interleaving does not reset
-`channel_frame_seq_num` for either channel.
+## `END` Flag Rules
 
-## END Flag Rules
+These rules apply to the logical stream after replay removal.
 
-These are full-conformance checks on the logical stream after replay removal.
+- `channel_frame_seq_num = 0`, `END = 0`: first frame of a multi-frame channel
+  stream.
+- `channel_frame_seq_num = 0`, `END = 1`: single-frame channel stream.
+- `channel_frame_seq_num > 0`, `END = 1`: final frame of a multi-frame channel
+  stream.
 
-The validator MUST interpret `END` as "final frame of this channel within the
-current slice".
+For every channel present in a slice:
 
-It MUST check:
-
-- `channel_frame_seq_num = 0`, `END = 0` means the first frame of a multi-frame
-  channel stream
-- `channel_frame_seq_num = 0`, `END = 1` means a single-frame channel stream
-- `channel_frame_seq_num > 0`, `END = 1` means the final frame of a multi-frame
-  channel stream
-
-For every channel that appears in a slice, the validator MUST track whether
-that channel has reached `END`:
-
-- each present channel MUST have exactly one final frame carrying `END`;
-- no later frame with the same `(slice_seq_num, channel_type)` may appear after
-  that channel has reached `END`;
-- before advancing to a new slice, accepting `archive_end`, or treating the
-  input stream as complete, every channel present in the current slice MUST
-  have reached `END`.
+- The channel MUST have exactly one frame with `END = 1`.
+- No later frame for `(slice_seq_num, channel_type)` may follow `END = 1`.
+- Before starting a new slice, accepting `archive_end`, or completing the
+  stream, every channel present in the current slice MUST reach `END = 1`.
 
 ## `archive_end` Validation
 
-A conforming validator MUST check that an `archive_end` frame has:
+A conforming validator MUST verify that an `archive_end` frame has:
 
-- `channel_type = archive_end`
+- `channel_type = archive_end` (`255`)
 - `END = 1`
 - `SIDEBAND = 1`
-- `CLEAN_END = 1`
 - `slice_seq_num = 0`
 - `channel_frame_seq_num = 0`
 - `frame_payload_size = 0`
-- `_sideband_reserved` (bytes 48..127 of `sideband_data`) all zero
+- `_sideband_reserved` (`sideband_data[48..128]`) all zero
 
-Before accepting `archive_end` as proof of clean archive conformance, the
-validator MUST confirm that every channel present in the preceding slice has
-reached `END`. Checking only the physically preceding frame is insufficient:
-another channel of the slice may still be open.
+Before accepting `archive_end`, the validator MUST confirm that every channel
+present in the preceding slice reached `END = 1`.
 
-When the validator has observed the logical archive stream continuously from
-`global_frame_seq_num = 0`, it MUST also verify the `sideband_data` summary
-fields ([02-frame-header.md](02-frame-header.md#sideband_data)) against the
-unique logical frames accepted before `archive_end`:
+If the validator observed the logical archive stream continuously from
+`global_frame_seq_num = 0`, it MUST verify all `sideband_data` summary fields
+([02-frame-header.md](02-frame-header.md#sideband_data)):
 
 - `total_slices` equals `0` if no slice preceded `archive_end`, or
-  `last_slice_seq_num + 1` otherwise;
+  `last_slice_seq_num + 1` otherwise.
 - `total_content_bytes` equals the sum of `frame_payload_size` across all
-  accepted logical `ch_content` frames;
-- `archive_digest` equals `chain[N]` over the `N = global_frame_seq_num`
-  accepted logical frames preceding `archive_end`, where `chain[0]` is 32 zero
-  bytes and `chain[i+1] = BLAKE3(chain[i] || logical_frame_hash[i])` (subject
-  only to the restore-mode metadata exception below).
+  unique accepted `ch_content` frames.
+- `archive_digest` equals `chain[N]` over the `N = global_frame_seq_num` unique
+  logical frames preceding `archive_end`, where `chain[0]` is 32 zero bytes and
+  `chain[i+1] = BLAKE3("NeoTape-chain\0" || chain[i] || logical_frame_hash[i])`
+  (subject only to the advisory metadata exception below).
 
-A validator seeded mid-archive (for example, a per-volume writer starting on a
-continuation volume) MUST validate the frame-local `archive_end` and
-`_sideband_reserved` rules above, without claiming whole-archive summary
-verification.
+A validator seeded mid-archive (such as a continuation-volume writer) MUST
+enforce the frame-local `archive_end` rules above without claiming
+whole-archive summary verification.
 
-Each cleanly completed logical archive instance MUST contain exactly one
-logical `archive_end`. Equivalent physical replays are handled under
-[Replayed Records](#replayed-records). Once the end is accepted, that archive
-validation context is closed:
+Each cleanly completed archive contains exactly one logical `archive_end`. Once
+accepted, that archive context is closed:
 
-- any later new logical frame belonging to the same archive instance MUST be
-  rejected;
-- a later frame MAY begin a new archive instance only with a different
-  `archive_uuid` and fresh archive-local sequence state starting at
-  `global_frame_seq_num = 0` and `slice_seq_num = 0`.
+- Any later new logical frame with the same `archive_uid` MUST be rejected.
+- A later frame MAY start a new archive only with a different `archive_uid`,
+  `global_frame_seq_num = 0`, and `slice_seq_num = 0`.
 
 ## Advisory Metadata Exception
 
 `ch_metadata` is advisory in normal restore mode.
 
-Once a frame has already been identified as `ch_metadata`, a restore-mode
+Once a frame is unambiguously identified as `ch_metadata`, a restore-mode
 reader or extractor MAY downgrade a metadata-only integrity failure to a
-warning if all of the following remain unambiguous:
+warning if record framing, header parsing, archive identity, and sequence
+continuity all remain intact.
 
-- Record framing
-- Header parsing
-- Archive identity
-- Sequence continuity
+When this exception fires, the tool SHOULD warn, drop the damaged metadata
+payload, and continue. On `archive_end`, `total_slices` and
+`total_content_bytes` MUST still match; an `archive_digest` mismatch caused by
+that damaged `ch_metadata` frame MAY likewise be downgraded to a warning. If no
+`ch_metadata` integrity failure occurred earlier, an `archive_digest` mismatch
+MUST be rejected.
 
-When this exception is used, the implementation SHOULD warn, ignore the
-unusable metadata payload, and continue. On `archive_end`, `total_slices` and
-`total_content_bytes` MUST still match the observed logical stream; an
-`archive_digest` mismatch caused by the damaged `ch_metadata` frame MAY
-likewise be downgraded to a warning. If no `ch_metadata` integrity failure
-occurred earlier in the archive, an `archive_digest` mismatch MUST be rejected.
-
-This exception applies only to already-identified `ch_metadata`. It MUST NOT be
-used to skip:
+This exception MUST NOT bypass checks for:
 
 - `ch_content` corruption
-- Ambiguous headers
-- Frame-size ambiguity
-- Sequence or identity failures
-- Non-zero unsigned signature fields or other structural flag violations
+- Ambiguous headers or block sizes
+- Sequence or archive-identity failures
+- Reserved-bit, padding, or non-zero unsigned signature violations
 - Signature verification failures or require-signed policy failures
 
-A signed metadata record whose hash fails MUST NOT be accepted as authenticated
-metadata. With trusted-key verification enabled, the reader MUST reject it
-rather than use this exception to bypass signature verification.
+With trusted-key verification enabled, a signed `ch_metadata` frame whose hash
+or signature fails MUST be rejected.
 
 ## Salvage Validation Mode
 
-Salvage mode is an explicit best-effort payload-recovery mode. It does not
-claim archive conformance or clean completion. NeoTape has no in-format repair
-channel: outside salvage mode, a missing or damaged `ch_content` record is
-fatal.
+Salvage mode is an explicit best-effort payload recovery mode. It does not
+claim conformance or archive completeness.
 
-Salvage mode MUST retain checks needed to identify an unambiguous valid frame:
+Salvage mode MUST retain frame-level checks required to identify an
+unambiguous valid frame:
 
-- complete record framing and decoded block-size agreement;
-- supported fixed-header layout and channel type;
-- `frame_payload_size` bounds;
-- `frame_hash` integrity;
-- `SIGNED` flag/signature-field structural consistency.
+- Complete record framing and decoded block-size match
+- Supported `header_version` and `channel_type`
+- `frame_payload_size` bounds and zero padding
+- `frame_hash` integrity
+- `SIGNED` flag and `signature` consistency plus active signature policy
 
-After those checks succeed, salvage mode MAY relax archive identity continuity,
-global/slice/channel sequence continuity, channel ordering, channel `END`
-completeness, and clean `archive_end` requirements. A frame that fails a
-mandatory integrity check MUST NOT contribute payload bytes. The implementation
-MAY skip it and continue at the next independently framed record.
+After those checks pass, salvage mode MAY relax archive identity continuity,
+sequence continuity, channel `END` completeness, and `archive_end` checks. A
+frame that fails a mandatory check MUST NOT emit payload bytes. The reader MAY
+skip it and continue at the next record boundary.
 
-A salvage reader MUST preserve the configured signature policy. It emits only
-individually validated `ch_content` payloads in stream order; a skipped record
-leaves a gap in the output, and the reader MUST report that the payload is
-incomplete.
-
-Salvage mode MUST prominently report that its output is not fully verified.
-Diagnostics belong on stderr and MUST NOT contaminate payload stdout.
+Salvage mode MUST emit diagnostics to stderr only, never to payload stdout, and
+MUST report prominently that its output is not fully verified.
 
 ## Spool Validation
 
-When reading from a spool directory, the validator MUST preserve tape-order
+When reading a spool directory, the validator MUST preserve tape-order
 semantics:
 
-- Enumerate candidate NeoTape files by filename grammar
-- Reject duplicate numeric `file-num` values before reading any records, then sort numerically
-- Treat each regular file boundary as one tape-file boundary
-- Apply the same frame and per-archive continuity validation rules as tape mode
+- Enumerate candidate NeoTape files by filename grammar ([06-spool-dir.md](06-spool-dir.md)).
+- Reject duplicate numeric file numbers before reading any records, then sort
+  numerically.
+- Treat each regular file boundary as one tape-file boundary.
+- Apply the same frame and archive continuity rules as tape mode.
 
 The optional `RECOVERY.TAR` is not part of the NeoTape stream and MUST be
 ignored for validation ordering.
 
 ## TCP Receiver Validation
 
-In either TCP pipeline, the endpoint receiving a `frame_record` message MUST
-validate the record before committing it to media or emitting its payload. In
-the writing pipeline this endpoint is the Writer Client; in the reading
-pipeline it is the Extractor Server.
+In both socket pipelines, the endpoint that receives a `frame_record` message
+MUST validate the record before committing it to media or emitting its payload
+(the Writer Client in the writing pipeline, and the Extractor Server in the
+reading pipeline).
 
-The receiving endpoint MUST apply all frame-level rules and the identity and
-continuity rules observable from the state it owns. The Writer validates
-continuity within its current connection; the Archiver retains authoritative
-archive-generation and cross-connection state. The Extractor retains
-authoritative archive-validation state across Reader connections.
+The receiving endpoint MUST enforce all frame-level rules and all identity and
+continuity rules observable from its owned state. It MUST also reject:
 
-For `frame_record` messages, it MUST additionally reject:
+- Payloads larger than the protocol maximum (16 MiB)
+- Records whose byte length does not match `volume_block_size_kib * 1024`
+- Connection resumes that neither continue prior logical state nor pass replay
+  verification when the receiver owns prior state
 
-- Payloads larger than the protocol maximum
-- Records whose byte length does not match decoded `volume_block_size_kib`
-- Connection resumes that neither continue prior logical state nor satisfy
-  the verified replay rules, when the receiver owns that prior state
-
-On fatal validation failure, a TCP endpoint SHOULD send `error` with a
-human-readable diagnostic and close the connection.
+On fatal validation failure, a socket endpoint SHOULD send `error` with a
+diagnostic message and close the connection.
 
 ## Conformance Reporting
 
-A full conformance checker such as `neotape-inspect` SHOULD report findings in
-at least these categories:
+A full conformance tool such as `neotape-inspect` SHOULD report findings across
+these categories:
 
 - Per-frame structure and integrity
 - Archive identity consistency
 - Sequence continuity
-- Slice/channel ordering
+- Slice and channel ordering
 - `archive_end` compliance
-- Signature / flag / sideband consistency
+- Flag, sideband, and signature consistency
 - Signature verification status when signed frames are present

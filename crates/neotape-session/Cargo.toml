@@ -1,0 +1,20 @@
+[package]
+name = "neotape-session"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+crossbeam-channel.workspace = true
+libc.workspace = true
+neotape-core.workspace = true
+neotape-media.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
