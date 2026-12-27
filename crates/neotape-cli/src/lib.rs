@@ -1,14 +1,17 @@
 //! Shared CLI argument helpers, signature loading, and exit-code handling for NeoTape binaries.
 
+use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{ArgMatches, ValueEnum};
+use clap::{ArgMatches, CommandFactory, ValueEnum};
+use clap_complete::Shell;
 use neotape_core::common::{
     hex_decode_fixed, hex_decode_lower, hex_encode, parse_byte_size, parse_created_utc_arg,
 };
@@ -22,7 +25,7 @@ use neotape_core::signature::{
 };
 use neotape_core::validate::SignaturePolicy;
 use neotape_media::spool::scan_spool_files;
-use neotape_media::tape::MediaSource;
+use neotape_media::tape::{MediaError, MediaSource};
 use neotape_pax::pipeline::PaxProgressState;
 use neotape_session::progress::{
     PeriodicProgress, ProgressMode, ProgressRenderMode, RateSampler, TransferCounters,
@@ -35,6 +38,95 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_VOLUME_FULL: u8 = 3;
+
+/// Shared `--completions <bash|zsh|fish>` CLI flag enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl From<CliShell> for Shell {
+    fn from(value: CliShell) -> Self {
+        match value {
+            CliShell::Bash => Self::Bash,
+            CliShell::Zsh => Self::Zsh,
+            CliShell::Fish => Self::Fish,
+        }
+    }
+}
+
+/// Handle `--completions <bash|zsh|fish>` before `clap` enforces required arguments so
+/// `neotape-write --completions zsh` works standalone without `--connect` or `--tape`.
+///
+/// Stops scanning at `--` and yields to `--help` / `-h` / `--version` / `-V` when present.
+#[must_use]
+pub fn handle_completions_if_requested<T: CommandFactory>(bin_name: &str) -> Option<ExitCode> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mut shell_arg: Option<Option<String>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if matches!(s, "-h" | "--help" | "-V" | "--version") {
+            return None;
+        }
+        if s == "--completions" {
+            let next = args.get(i + 1).and_then(|v| v.to_str()).map(str::to_owned);
+            shell_arg = Some(next);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--completions=") {
+            shell_arg = Some(Some(val.to_owned()));
+        }
+        i += 1;
+    }
+
+    let requested = shell_arg?;
+    let Some(raw) = requested else {
+        write_diagnostic(&format!(
+            "{bin_name}: --completions requires a value (bash, zsh, or fish)"
+        ));
+        return Some(ExitCode::from(EXIT_USAGE));
+    };
+    let Ok(parsed) = CliShell::from_str(&raw, true) else {
+        write_diagnostic(&format!(
+            "{bin_name}: invalid --completions value '{raw}' (expected bash, zsh, or fish)"
+        ));
+        return Some(ExitCode::from(EXIT_USAGE));
+    };
+    let shell = Shell::from(parsed);
+    let mut cmd = T::command();
+    clap_complete::generate(shell, &mut cmd, bin_name, &mut io::stdout());
+    let _ = io::stdout().flush();
+    Some(ExitCode::from(EXIT_OK))
+}
+
+/// Format a [`MediaError`] with an actionable operator recovery hint for common OS error codes.
+#[must_use]
+pub fn format_media_error_with_hint(err: &MediaError) -> String {
+    let base = err.to_string();
+    let hint = match err.raw_os_error() {
+        Some(libc::EROFS) => Some("check the cartridge write-protect switch"),
+        Some(libc::ENOMEDIUM) => Some("load a cartridge into the drive and retry"),
+        Some(libc::EBUSY) => Some("check that no other process holds the tape device"),
+        Some(libc::EACCES | libc::EPERM) => {
+            Some("check device permissions or tape group membership")
+        }
+        _ => None,
+    };
+    match hint {
+        Some(h) => format!("{base} (hint: {h})"),
+        None => base,
+    }
+}
 
 /// Shared `--progress <auto|always|never>` CLI flag enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -369,7 +461,7 @@ impl AtomicOutputWriter {
             });
         };
 
-        let final_path = match fs::metadata(dest) {
+        let (final_path, existing_perms) = match fs::metadata(dest) {
             Ok(meta) if !meta.is_file() => {
                 // Non-regular destination (e.g. /dev/null or a FIFO); open directly.
                 let file = OpenOptions::new().write(true).open(dest)?;
@@ -380,15 +472,19 @@ impl AtomicOutputWriter {
                     ))),
                 });
             }
-            Ok(_) => {
-                if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+            Ok(meta) => {
+                let perms = meta.permissions();
+                let resolved = if fs::symlink_metadata(dest)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
                     fs::canonicalize(dest)?
                 } else {
                     dest.to_path_buf()
-                }
+                };
+                (resolved, Some(perms))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                resolve_dangling_symlink_target(dest)?
+                (resolve_dangling_symlink_target(dest)?, None)
             }
             Err(e) => return Err(e),
         };
@@ -406,8 +502,23 @@ impl AtomicOutputWriter {
         loop {
             let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
-            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            let mut open_opts = OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            if let Some(ref perms) = existing_perms {
+                // Create the sibling temp file directly with the existing file's mode bits so
+                // sensitive files (e.g. 0600) are never briefly exposed under a looser umask.
+                open_opts.mode(perms.mode() & 0o777);
+            }
+            match open_opts.open(&tmp) {
                 Ok(file) => {
+                    if let Some(perms) = existing_perms {
+                        // Also apply exact permissions after open in case process umask masked bits.
+                        if let Err(err) = file.set_permissions(perms) {
+                            drop(file);
+                            let _ = fs::remove_file(&tmp);
+                            return Err(err);
+                        }
+                    }
                     return Ok(Self {
                         inner: Some(AtomicOutputInner::Atomic {
                             writer: BufWriter::with_capacity(256 * 1024, file),

@@ -9,11 +9,12 @@ use std::sync::atomic::Ordering;
 
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use neotape_cli::{
-    AtomicOutputWriter, CliError, CliProgressMode, EXIT_OK, collect_ordered_media_sources,
-    load_signature_policy, parse_size_arg, run_cli,
+    AtomicOutputWriter, CliError, CliProgressMode, CliShell, EXIT_OK,
+    collect_ordered_media_sources, handle_completions_if_requested, load_signature_policy,
+    parse_size_arg, run_cli,
 };
-use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601};
-use neotape_core::plan::{DEFAULT_METADATA_BUFFER_BYTES, HardlinkBudgetPolicy, PlanReader};
+use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601, json_quote_str};
+use neotape_core::plan::{HardlinkBudgetPolicy, PlanReader};
 use neotape_media::tape::MediaSource;
 use neotape_session::catalog::CatalogReader;
 use neotape_session::progress::{
@@ -26,10 +27,12 @@ use neotape_session::progress::{
 enum CatalogFormat {
     /// Emit raw catalog / Plan v1 bytes unchanged.
     Raw,
-    /// Print one formatted line per entry.
+    /// Print one formatted line per entry (human-readable sizes by default).
     List,
-    /// Print entry and byte totals per slice.
+    /// Print entry and byte totals per slice (human-readable sizes by default).
     Summary,
+    /// Emit a streaming JSON document containing header metadata and entries.
+    Json,
 }
 
 fn parse_metadata_budget(s: &str) -> Result<usize, String> {
@@ -46,49 +49,84 @@ fn parse_metadata_budget(s: &str) -> Result<usize, String> {
 #[command(
     name = "neotape-catalog",
     version,
-    about = "Read or format an archive's leading ch_catalog or a local Plan v1 file"
+    about = "Read or format an archive's leading ch_catalog or a local Plan v1 file",
+    after_help = "Examples:\n  neotape-catalog --tape /dev/nst0 --format summary\n  neotape-catalog -p backup.plan --format list\n  neotape-catalog -p backup.plan --format json -o catalog.json"
 )]
 struct Cli {
     /// Linux tape device path (repeatable in volume order).
-    #[arg(long = "tape", id = "tape", value_name = "DEV")]
+    #[arg(
+        long = "tape",
+        id = "tape",
+        value_name = "DEV",
+        help_heading = "Input Options"
+    )]
     tape: Vec<PathBuf>,
 
     /// Spool directory path (repeatable in volume order).
-    #[arg(long = "spool", id = "spool", value_name = "DIR")]
+    #[arg(
+        long = "spool",
+        id = "spool",
+        value_name = "DIR",
+        help_heading = "Input Options"
+    )]
     spool: Vec<PathBuf>,
 
     /// Local Plan v1 file to format instead of reading media.
-    #[arg(short = 'p', long, value_name = "FILE")]
+    #[arg(short = 'p', long, value_name = "FILE", help_heading = "Input Options")]
     plan: Option<PathBuf>,
 
     /// Output format.
-    #[arg(long, value_enum, default_value_t = CatalogFormat::Raw)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CatalogFormat::Raw,
+        help_heading = "Output Options"
+    )]
     format: CatalogFormat,
 
+    /// Display exact raw byte counts instead of human-readable sizes (`list` / `summary`).
+    #[arg(long, help_heading = "Output Options")]
+    bytes: bool,
+
     /// Output file path or `-` for stdout.
-    #[arg(short = 'o', long, value_name = "FILE|-")]
+    #[arg(short = 'o', long, value_name = "FILE|-", help_heading = "Output Options")]
     output: Option<PathBuf>,
 
-    /// Hardlink-target metadata buffer limit per slice (default 256M).
+    /// Hardlink-target metadata buffer limit per slice.
     #[arg(
         long,
         value_name = "SIZE",
-        default_value_t = DEFAULT_METADATA_BUFFER_BYTES,
-        value_parser = parse_metadata_budget
+        default_value = "256M",
+        value_parser = parse_metadata_budget,
+        help_heading = "Performance & Buffers"
     )]
     metadata_buffer_size: usize,
 
     /// Trusted signify public key file (repeatable; media mode only).
-    #[arg(short = 'k', long = "verify-key", value_name = "FILE.pub")]
+    #[arg(
+        short = 'k',
+        long = "verify-key",
+        value_name = "FILE.pub",
+        help_heading = "Signing & Verification"
+    )]
     verify_keys: Vec<PathBuf>,
 
     /// Reject unsigned or untrusted catalog frames (requires --verify-key; media mode only).
-    #[arg(long)]
+    #[arg(long, help_heading = "Signing & Verification")]
     require_signed: bool,
 
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
 }
 
 fn format_owner(name: &[u8], id: Option<u32>) -> String {
@@ -107,8 +145,227 @@ fn emit_plan_warnings(warnings: Vec<String>) {
     }
 }
 
+fn format_list_entries<R: Read>(
+    budget: usize,
+    raw_bytes: bool,
+    input: R,
+    output: &mut dyn Write,
+) -> Result<(), CliError> {
+    let mut reader = PlanReader::open(
+        BufReader::with_capacity(256 * 1024, input),
+        budget,
+        HardlinkBudgetPolicy::WarnAndSkip,
+    )
+    .map_err(|e| CliError::runtime(e.to_string()))?;
+    while let Some(entry) = reader
+        .next_entry()
+        .map_err(|e| CliError::runtime(e.to_string()))?
+    {
+        let mtime = entry
+            .mtime
+            .map_or_else(|| "unspecified".to_owned(), |t| format_utc_iso8601(t.sec));
+        let owner = format!(
+            "{}/{}",
+            format_owner(&entry.uname, entry.uid),
+            format_owner(&entry.gname, entry.gid)
+        );
+        let path_disp = escape_bytes_for_diagnostic(&entry.path);
+        if raw_bytes {
+            writeln!(
+                output,
+                "{:>6} {} {:>14} {} {owner} {path_disp}",
+                entry.slice,
+                char::from(entry.kind.as_byte()),
+                entry.size,
+                mtime,
+            )
+        } else {
+            writeln!(
+                output,
+                "{:>6} {} {:>7} {} {owner} {path_disp}",
+                entry.slice,
+                char::from(entry.kind.as_byte()),
+                humanize_bytes(entry.size),
+                mtime,
+            )
+        }
+        .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
+    }
+    emit_plan_warnings(reader.take_warnings());
+    Ok(())
+}
+
+fn format_summary_entries<R: Read>(
+    budget: usize,
+    raw_bytes: bool,
+    input: R,
+    output: &mut dyn Write,
+) -> Result<(), CliError> {
+    let mut reader = PlanReader::open(
+        BufReader::with_capacity(256 * 1024, input),
+        budget,
+        HardlinkBudgetPolicy::WarnAndSkip,
+    )
+    .map_err(|e| CliError::runtime(e.to_string()))?;
+    if raw_bytes {
+        writeln!(output, "{:>6} {:>12} {:>16}", "slice", "entries", "bytes")
+    } else {
+        writeln!(output, "{:>6} {:>12} {:>10}", "slice", "entries", "size")
+    }
+    .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
+
+    let mut slices = 0u64;
+    let mut total_entries = 0u64;
+    let mut total_bytes = 0u64;
+    let mut cur_slice: Option<u64> = None;
+    let mut cur_entries = 0u64;
+    let mut cur_bytes = 0u64;
+
+    let write_row = |out: &mut dyn Write, s: u64, ent: u64, bytes: u64| -> Result<(), CliError> {
+        if raw_bytes {
+            writeln!(out, "{s:>6} {ent:>12} {bytes:>16}")
+        } else {
+            writeln!(out, "{s:>6} {ent:>12} {:>10}", humanize_bytes(bytes))
+        }
+        .map_err(|e| CliError::runtime(format!("write output failed: {e}")))
+    };
+
+    while let Some(entry) = reader
+        .next_entry()
+        .map_err(|e| CliError::runtime(e.to_string()))?
+    {
+        if cur_slice != Some(entry.slice) {
+            if let Some(prev) = cur_slice {
+                write_row(output, prev, cur_entries, cur_bytes)?;
+                slices += 1;
+                total_entries += cur_entries;
+                total_bytes += cur_bytes;
+            }
+            cur_slice = Some(entry.slice);
+            cur_entries = 0;
+            cur_bytes = 0;
+        }
+        cur_entries += 1;
+        cur_bytes += entry.size;
+    }
+    if let Some(last) = cur_slice {
+        write_row(output, last, cur_entries, cur_bytes)?;
+        slices += 1;
+        total_entries += cur_entries;
+        total_bytes += cur_bytes;
+    }
+    if raw_bytes {
+        writeln!(
+            output,
+            "total: slices={slices} entries={total_entries} bytes={total_bytes}"
+        )
+    } else {
+        writeln!(
+            output,
+            "total: slices={slices} entries={total_entries} size={} ({total_bytes} bytes)",
+            humanize_bytes(total_bytes)
+        )
+    }
+    .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
+    emit_plan_warnings(reader.take_warnings());
+    Ok(())
+}
+
+fn format_json_entries<R: Read>(
+    budget: usize,
+    input: R,
+    output: &mut dyn Write,
+) -> Result<(), CliError> {
+    let mut reader = PlanReader::open(
+        BufReader::with_capacity(256 * 1024, input),
+        budget,
+        HardlinkBudgetPolicy::WarnAndSkip,
+    )
+    .map_err(|e| CliError::runtime(e.to_string()))?;
+    let hdr = reader.header().clone();
+    let name_json = hdr
+        .archive_name
+        .as_deref()
+        .map_or_else(|| "null".to_owned(), json_quote_str);
+    let created_json = hdr.created_utc.map_or_else(
+        || "null".to_owned(),
+        |ts| json_quote_str(&format_utc_iso8601(ts)),
+    );
+    let chdir_json = hdr.chdir.as_deref().map_or_else(
+        || "null".to_owned(),
+        |b| json_quote_str(&escape_bytes_for_diagnostic(b)),
+    );
+    writeln!(
+        output,
+        "{{\n  \"header\": {{\"archive_name\": {name_json}, \"created_utc\": {created_json}, \"chdir\": {chdir_json}}},\n  \"entries\": ["
+    )
+    .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
+
+    let mut first = true;
+    while let Some(entry) = reader
+        .next_entry()
+        .map_err(|e| CliError::runtime(e.to_string()))?
+    {
+        if !first {
+            writeln!(output, ",")
+                .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
+        }
+        first = false;
+        let kind_s = char::from(entry.kind.as_byte()).to_string();
+        let mtime_json = entry.mtime.map_or_else(
+            || "null".to_owned(),
+            |t| json_quote_str(&format_utc_iso8601(t.sec)),
+        );
+        let uid_json = entry.uid.map_or_else(|| "null".to_owned(), |u| u.to_string());
+        let gid_json = entry.gid.map_or_else(|| "null".to_owned(), |g| g.to_string());
+        let user_json = if entry.uname.is_empty() {
+            "null".to_owned()
+        } else {
+            json_quote_str(&escape_bytes_for_diagnostic(&entry.uname))
+        };
+        let group_json = if entry.gname.is_empty() {
+            "null".to_owned()
+        } else {
+            json_quote_str(&escape_bytes_for_diagnostic(&entry.gname))
+        };
+        let blake3_json = if entry.blake3_hex.is_empty() {
+            "null".to_owned()
+        } else {
+            json_quote_str(&entry.blake3_hex)
+        };
+        let link_json = entry.link_target.as_deref().map_or_else(
+            || "null".to_owned(),
+            |b| json_quote_str(&escape_bytes_for_diagnostic(b)),
+        );
+        write!(
+            output,
+            "    {{\"slice\":{},\"kind\":{},\"size\":{},\"mtime\":{},\"uid\":{},\"user\":{},\"gid\":{},\"group\":{},\"path\":{},\"blake3\":{},\"link_target\":{}}}",
+            entry.slice,
+            json_quote_str(&kind_s),
+            entry.size,
+            mtime_json,
+            uid_json,
+            user_json,
+            gid_json,
+            group_json,
+            json_quote_str(&escape_bytes_for_diagnostic(&entry.path)),
+            blake3_json,
+            link_json,
+        )
+        .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
+    }
+    if !first {
+        writeln!(output).map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
+    }
+    writeln!(output, "  ]\n}}")
+        .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
+    emit_plan_warnings(reader.take_warnings());
+    Ok(())
+}
+
 fn process_stream<R: Read>(
     format: CatalogFormat,
+    raw_bytes: bool,
     budget: usize,
     mut input: R,
     output: &mut dyn Write,
@@ -118,84 +375,9 @@ fn process_stream<R: Read>(
             io::copy(&mut input, output)
                 .map_err(|e| CliError::runtime(format!("catalog stream failed: {e}")))?;
         }
-        CatalogFormat::List => {
-            let mut reader = PlanReader::open(
-                BufReader::with_capacity(256 * 1024, input),
-                budget,
-                HardlinkBudgetPolicy::WarnAndSkip,
-            )
-            .map_err(|e| CliError::runtime(e.to_string()))?;
-            while let Some(entry) = reader
-                .next_entry()
-                .map_err(|e| CliError::runtime(e.to_string()))?
-            {
-                let mtime = entry
-                    .mtime
-                    .map_or_else(|| "unspecified".to_owned(), |t| format_utc_iso8601(t.sec));
-                writeln!(
-                    output,
-                    "{:>6} {} {:>14} {} {}/{} {}",
-                    entry.slice,
-                    char::from(entry.kind.as_byte()),
-                    entry.size,
-                    mtime,
-                    format_owner(&entry.uname, entry.uid),
-                    format_owner(&entry.gname, entry.gid),
-                    escape_bytes_for_diagnostic(&entry.path),
-                )
-                .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-            }
-            emit_plan_warnings(reader.take_warnings());
-        }
-        CatalogFormat::Summary => {
-            let mut reader = PlanReader::open(
-                BufReader::with_capacity(256 * 1024, input),
-                budget,
-                HardlinkBudgetPolicy::WarnAndSkip,
-            )
-            .map_err(|e| CliError::runtime(e.to_string()))?;
-            writeln!(output, "{:>6} {:>12} {:>16}", "slice", "entries", "bytes")
-                .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-            let mut slices = 0u64;
-            let mut total_entries = 0u64;
-            let mut total_bytes = 0u64;
-            let mut cur_slice: Option<u64> = None;
-            let mut cur_entries = 0u64;
-            let mut cur_bytes = 0u64;
-
-            while let Some(entry) = reader
-                .next_entry()
-                .map_err(|e| CliError::runtime(e.to_string()))?
-            {
-                if cur_slice != Some(entry.slice) {
-                    if let Some(prev) = cur_slice {
-                        writeln!(output, "{prev:>6} {cur_entries:>12} {cur_bytes:>16}")
-                            .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-                        slices += 1;
-                        total_entries += cur_entries;
-                        total_bytes += cur_bytes;
-                    }
-                    cur_slice = Some(entry.slice);
-                    cur_entries = 0;
-                    cur_bytes = 0;
-                }
-                cur_entries += 1;
-                cur_bytes += entry.size;
-            }
-            if let Some(last) = cur_slice {
-                writeln!(output, "{last:>6} {cur_entries:>12} {cur_bytes:>16}")
-                    .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-                slices += 1;
-                total_entries += cur_entries;
-                total_bytes += cur_bytes;
-            }
-            writeln!(
-                output,
-                "total: slices={slices} entries={total_entries} bytes={total_bytes}"
-            )
-            .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-            emit_plan_warnings(reader.take_warnings());
-        }
+        CatalogFormat::List => format_list_entries(budget, raw_bytes, input, output)?,
+        CatalogFormat::Summary => format_summary_entries(budget, raw_bytes, input, output)?,
+        CatalogFormat::Json => format_json_entries(budget, input, output)?,
     }
     output
         .flush()
@@ -271,6 +453,7 @@ fn start_catalog_progress(
 }
 
 fn run(cli: Cli, sources: Vec<MediaSource>) -> Result<u8, CliError> {
+    let _ = cli.completions;
     let has_media = !sources.is_empty();
     let has_plan = cli.plan.is_some();
     if has_media == has_plan {
@@ -312,7 +495,13 @@ fn run(cli: Cli, sources: Vec<MediaSource>) -> Result<u8, CliError> {
             inner: file,
             counters: Arc::clone(&counters),
         };
-        process_stream(cli.format, cli.metadata_buffer_size, counting, &mut output)?;
+        process_stream(
+            cli.format,
+            cli.bytes,
+            cli.metadata_buffer_size,
+            counting,
+            &mut output,
+        )?;
         if let Some(ref mut p) = progress {
             p.stop();
         }
@@ -323,7 +512,13 @@ fn run(cli: Cli, sources: Vec<MediaSource>) -> Result<u8, CliError> {
             .with_progress_counters(Arc::clone(&counters));
         let mut progress = start_catalog_progress(Arc::clone(&counters), render_mode, None, true);
         let wrapped = WarningDrainingCatalog { inner: cat };
-        process_stream(cli.format, cli.metadata_buffer_size, wrapped, &mut output)?;
+        process_stream(
+            cli.format,
+            cli.bytes,
+            cli.metadata_buffer_size,
+            wrapped,
+            &mut output,
+        )?;
         if let Some(ref mut p) = progress {
             p.stop();
         }
@@ -336,6 +531,9 @@ fn run(cli: Cli, sources: Vec<MediaSource>) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("neotape-catalog") {
+        return code;
+    }
     let matches = Cli::command().get_matches();
     let sources = collect_ordered_media_sources(&matches);
     let cli = match Cli::from_arg_matches(&matches) {

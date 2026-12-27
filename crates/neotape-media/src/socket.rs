@@ -9,7 +9,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
-use neotape_core::protocol::{Message, ProtocolError, read_message, write_message};
+use neotape_core::protocol::{Message, MessageType, ProtocolError, read_message, write_message};
 use thiserror::Error;
 
 /// Parsed socket endpoint (`tcp://host:port` or `unix:///path`).
@@ -278,6 +278,31 @@ impl SocketStream {
     pub fn send_error(&mut self, text: impl Into<String>) -> Result<(), ProtocolError> {
         write_message(self, &Message::error(text))
     }
+
+    /// Best-effort non-blocking/short-timeout drain looking for a peer `MessageType::Error`
+    /// already queued on this socket (used after a write `EPIPE` so the peer's diagnostic
+    /// surfaces instead of a generic `Broken pipe`).
+    pub fn read_pending_error_message(&mut self) -> Option<String> {
+        for _ in 0..16 {
+            let ready = poll_readable_timeout(self.raw_fd(), 50).ok()?;
+            if !ready {
+                return None;
+            }
+            match self.read_message() {
+                Ok(Some(msg)) if msg.msg_type == MessageType::Error => {
+                    let text = String::from_utf8_lossy(&msg.payload).into_owned();
+                    return Some(if text.is_empty() {
+                        "peer reported error".to_owned()
+                    } else {
+                        text
+                    });
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return None,
+            }
+        }
+        None
+    }
 }
 
 impl Read for SocketStream {
@@ -387,8 +412,12 @@ pub fn poll_two_readable(primary: RawFd, secondary: RawFd) -> io::Result<(bool, 
     }
 }
 
-#[expect(unsafe_code)]
 fn poll_readable(fd: RawFd) -> io::Result<bool> {
+    poll_readable_timeout(fd, 0)
+}
+
+#[expect(unsafe_code)]
+fn poll_readable_timeout(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -396,7 +425,7 @@ fn poll_readable(fd: RawFd) -> io::Result<bool> {
     };
     loop {
         // SAFETY: `pfd` points to a single valid `libc::pollfd` with `nfds = 1`.
-        let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {

@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser};
 use neotape_cli::{
-    CliError, CliProgressMode, EXIT_OK, EXIT_VOLUME_FULL, parse_block_size_kib_arg, parse_size_arg,
-    run_cli,
+    CliError, CliProgressMode, CliShell, EXIT_OK, EXIT_VOLUME_FULL, format_media_error_with_hint,
+    handle_completions_if_requested, parse_block_size_kib_arg, parse_size_arg, run_cli,
 };
 use neotape_core::signature::{TrustedKeyRing, load_signify_public_key};
 use neotape_core::validate::SignaturePolicy;
@@ -24,7 +24,6 @@ use neotape_session::writer::{
 
 const DEFAULT_RECOVERY_BUNDLE_BLOCK_SIZE_KIB: u16 = 256;
 const MIN_OUTPUT_BUFFER_SIZE: usize = 8 * 1024 * 1024;
-const DEFAULT_OUTPUT_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 fn parse_output_buffer_size(s: &str) -> Result<usize, String> {
     let bytes = parse_size_arg(
@@ -44,13 +43,13 @@ fn parse_max_volume_bytes(s: &str) -> Result<u64, String> {
 #[group(required = true, multiple = false)]
 struct TargetArgs {
     /// Linux tape device path (for example /dev/nst0).
-    #[arg(long, value_name = "DEV")]
+    #[arg(long, value_name = "DEV", help_heading = "Media Options")]
     tape: Option<PathBuf>,
     /// Spool directory path.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", help_heading = "Media Options")]
     spool: Option<PathBuf>,
     /// Discard frames after validation without writing media.
-    #[arg(long)]
+    #[arg(long, help_heading = "Media Options")]
     null: bool,
 }
 
@@ -72,13 +71,13 @@ impl TargetArgs {
 #[group(required = false, multiple = false)]
 struct PositionMode {
     /// Rewind to BOT and overwrite existing media.
-    #[arg(long)]
+    #[arg(long, help_heading = "Media Options")]
     erase: bool,
     /// Space to end of data and append after existing archives.
-    #[arg(long)]
+    #[arg(long, help_heading = "Media Options")]
     append: bool,
     /// Write from the current medium position to resume an interrupted archive.
-    #[arg(long)]
+    #[arg(long, help_heading = "Media Options")]
     resume: bool,
 }
 
@@ -86,11 +85,18 @@ struct PositionMode {
 #[command(
     name = "neotape-write",
     version,
-    about = "Receive NeoTape frames from neotape-archiver or neotape-raw-store and write one volume"
+    about = "Receive NeoTape frames from neotape-archiver or neotape-raw-store and write one volume",
+    after_help = "Examples:\n  neotape-write -c tcp://127.0.0.1:9000 --tape /dev/nst0 -k backup.pub --eject\n  neotape-write -c unix:///tmp/nt.sock --spool ./vol1 --max-volume-bytes 4G\n  neotape-write -c tcp://host:9000 --tape /dev/nst0 --erase --recovery-bundle bot.tar"
 )]
 struct Cli {
     /// Archiver or raw-store socket address (`tcp://host:port` or `unix:///path`).
-    #[arg(short = 'c', long, value_name = "ADDR", required = true)]
+    #[arg(
+        short = 'c',
+        long,
+        value_name = "ADDR",
+        required = true,
+        help_heading = "Connection Options"
+    )]
     connect: String,
 
     #[command(flatten)]
@@ -99,46 +105,78 @@ struct Cli {
     #[command(flatten)]
     mode: PositionMode,
 
+    /// Rewind and eject the tape cartridge after a completed or full volume (`--tape` only).
+    #[arg(long, help_heading = "Media Options")]
+    eject: bool,
+
     /// Skip the media resume position check (requires --resume).
-    #[arg(long)]
+    #[arg(long, help_heading = "Media Options")]
     skip_position_check: bool,
 
     /// Plain POSIX tar recovery bundle to write at BOT ahead of the archive.
-    #[arg(long, value_name = "FILE.tar")]
+    #[arg(long, value_name = "FILE.tar", help_heading = "Recovery Bundle")]
     recovery_bundle: Option<PathBuf>,
 
     /// Physical record size for tape recovery bundles (`4K` through `8M`, default `256K`).
-    #[arg(long, value_name = "SIZE", value_parser = parse_block_size_kib_arg)]
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = parse_block_size_kib_arg,
+        help_heading = "Recovery Bundle"
+    )]
     recovery_bundle_block_size: Option<u16>,
 
-    /// Output buffer capacity (minimum `8M`, default `256M`).
+    /// Output buffer capacity (minimum `8M`).
     #[arg(
         short = 'B',
         long,
         value_name = "SIZE",
-        default_value_t = DEFAULT_OUTPUT_BUFFER_SIZE,
-        value_parser = parse_output_buffer_size
+        default_value = "256M",
+        value_parser = parse_output_buffer_size,
+        help_heading = "Performance & Buffers"
     )]
     output_buffer_size: usize,
 
     /// Software capacity limit per volume (exits with status 3 when reached).
-    #[arg(long, value_name = "SIZE", value_parser = parse_max_volume_bytes)]
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = parse_max_volume_bytes,
+        help_heading = "Performance & Buffers"
+    )]
     max_volume_bytes: Option<u64>,
 
     /// Trusted signify `.pub` key (repeatable; enables challenge-response auth and requires signed frames).
-    #[arg(short = 'k', long = "verify-key", value_name = "FILE.pub")]
+    #[arg(
+        short = 'k',
+        long = "verify-key",
+        value_name = "FILE.pub",
+        help_heading = "Signing & Verification"
+    )]
     verify_keys: Vec<PathBuf>,
 
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
 
     /// Enable internal protocol debug diagnostics.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output & Diagnostics")]
     debug: bool,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
 }
 
 fn validate_cli_semantics(cli: &Cli, target: &MediaTarget) -> Result<(), CliError> {
+    if cli.eject && !matches!(target, MediaTarget::Tape(_)) {
+        return Err(CliError::usage("--eject is only valid with --tape"));
+    }
     if cli.skip_position_check && !cli.mode.resume {
         return Err(CliError::usage("--skip-position-check requires --resume"));
     }
@@ -251,36 +289,44 @@ fn write_tape_recovery_bundle(
     Ok(record_count * u64::try_from(record_size).expect("usize fits in u64"))
 }
 
-fn prepare_target_sink(
+fn open_target_device(
     target: &MediaTarget,
     cli: &Cli,
-) -> Result<(RecordSink, Option<BeforeFirstWrite>), CliError> {
-    let mut recovery_bundle_bytes = 0u64;
-    let (mut device, is_tape): (Box<dyn MediaDevice>, bool) = match target {
+) -> Result<(Box<dyn MediaDevice>, bool), CliError> {
+    match target {
         MediaTarget::Tape(path) => {
-            let mut tape =
-                LinuxTapeDevice::open(path, true).map_err(|e| CliError::runtime(e.to_string()))?;
+            let mut tape = LinuxTapeDevice::open(path, true)
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
             tape.set_blocking()
-                .map_err(|e| CliError::runtime(e.to_string()))?;
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
             if let Err(err) = tape.set_variable_block_mode() {
                 write_diagnostic(&format!(
                     "neotape-write: warning: variable block mode unavailable: {err}"
                 ));
             }
-            (Box::new(tape), true)
+            Ok((Box::new(tape), true))
         }
         MediaTarget::Spool(root) => {
             let bundle_dest = root.join("RECOVERY.TAR");
             if !cli.mode.erase && !cli.mode.append && !cli.mode.resume && bundle_dest.exists() {
                 return Err(CliError::runtime(
-                    "spool appears to contain a recovery bundle; use --erase or --append",
+                    "spool appears to contain a recovery bundle (hint: pass --erase to overwrite or --append to write after existing data)",
                 ));
             }
-            let spool = SpoolWriter::open(root).map_err(|e| CliError::runtime(e.to_string()))?;
-            (Box::new(spool), false)
+            let spool = SpoolWriter::open(root)
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+            Ok((Box::new(spool), false))
         }
-        MediaTarget::Null => (Box::new(NullDevice::new()), false),
-    };
+        MediaTarget::Null => Ok((Box::new(NullDevice::new()), false)),
+    }
+}
+
+fn prepare_target_sink(
+    target: &MediaTarget,
+    cli: &Cli,
+) -> Result<(RecordSink, Option<BeforeFirstWrite>), CliError> {
+    let mut recovery_bundle_bytes = 0u64;
+    let (mut device, is_tape) = open_target_device(target, cli)?;
 
     // Refuse to overwrite existing content unless --erase, --append, or --resume was requested.
     if !matches!(target, MediaTarget::Null)
@@ -290,15 +336,15 @@ fn prepare_target_sink(
     {
         let st = device
             .status()
-            .map_err(|e| CliError::runtime(e.to_string()))?;
+            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
         if !st.bot() {
             return Err(CliError::runtime(
-                "medium is not at BOT; use --erase or --append",
+                "medium is not at BOT (hint: pass --erase to rewind and overwrite, --append to space to EOD, or --resume to continue from this position)",
             ));
         }
         if !st.eod() {
             return Err(CliError::runtime(
-                "medium appears to contain data; use --erase or --append",
+                "medium appears to contain data (hint: pass --erase to overwrite from BOT or --append to write after existing archives)",
             ));
         }
     }
@@ -307,11 +353,11 @@ fn prepare_target_sink(
         if cli.mode.append {
             device
                 .space_to_eod()
-                .map_err(|e| CliError::runtime(e.to_string()))?;
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
         } else if !cli.mode.resume {
             device
                 .rewind()
-                .map_err(|e| CliError::runtime(e.to_string()))?;
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
         }
     }
 
@@ -390,8 +436,9 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         (SignaturePolicy::RequireSigned(keyring), Some(uid))
     };
 
+    let _ = cli.completions;
     let (sink, before_first_write) = prepare_target_sink(&target, cli)?;
-    let (returned_sink, result) = write_volume(
+    let (mut returned_sink, result) = write_volume(
         stream,
         sink,
         WriteVolumeOptions {
@@ -406,6 +453,16 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         },
     )
     .map_err(|e| CliError::runtime(e.to_string()))?;
+
+    if cli.eject {
+        returned_sink
+            .eject()
+            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+        write_diagnostic(&format!(
+            "neotape-write: ejected {}",
+            target.display_label()
+        ));
+    }
     drop(returned_sink);
 
     if result.status == WriteStatus::VolumeFull {
@@ -427,6 +484,9 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("neotape-write") {
+        return code;
+    }
     let cli = Cli::parse();
     run_cli("neotape-write", || run(&cli))
 }

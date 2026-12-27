@@ -7,10 +7,14 @@ use std::sync::atomic::Ordering;
 
 use clap::{Args, Parser};
 use neotape_cli::{
-    CliError, CliProgressMode, EXIT_ERROR, EXIT_OK, format_uid_or_none, load_signature_policy,
-    payload_kind_name, run_cli, spool_total_bytes, start_frame_read_progress,
+    CliError, CliProgressMode, CliShell, EXIT_ERROR, EXIT_OK, format_media_error_with_hint,
+    format_uid_or_none, handle_completions_if_requested, load_signature_policy, payload_kind_name,
+    run_cli, spool_total_bytes, start_frame_read_progress,
 };
-use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode};
+use neotape_core::common::{
+    CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode,
+    json_quote_str,
+};
 use neotape_core::format::{
     ArchiveEndSideband, ChannelType, FIXED_HEADER_SIZE, FrameHeader, compute_logical_frame_hash,
     decode_header, derive_frame_hash, has_frame_magic,
@@ -21,17 +25,17 @@ use neotape_core::validate::{
 };
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
 use neotape_session::progress::{
-    ProgressRenderMode, TransferCounters, resolve_progress_mode, write_diagnostic,
+    ProgressRenderMode, TransferCounters, humanize_bytes, resolve_progress_mode, write_diagnostic,
 };
 
 #[derive(Debug, Args)]
 #[group(required = true, multiple = false)]
 struct SingleMedia {
     /// Linux tape device path (for example /dev/nst0).
-    #[arg(long, value_name = "DEV")]
+    #[arg(long, value_name = "DEV", help_heading = "Media Options")]
     tape: Option<PathBuf>,
     /// Spool directory path.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", help_heading = "Media Options")]
     spool: Option<PathBuf>,
 }
 
@@ -46,30 +50,71 @@ impl SingleMedia {
 }
 
 #[derive(Debug, Parser)]
+#[expect(clippy::struct_excessive_bools)]
 #[command(
     name = "neotape-inspect",
     version,
-    about = "Inspect every NeoTape frame header and run full conformance checks"
+    about = "Inspect NeoTape frames and run full conformance checks (summary by default)",
+    after_help = "Examples:\n  neotape-inspect --tape /dev/nst0 -k backup.pub --require-signed\n  neotape-inspect --spool ./vol1 --no-summary\n  neotape-inspect --spool ./vol1 --json"
 )]
 struct Cli {
     #[command(flatten)]
     media: SingleMedia,
 
     /// Trusted signify public key file (repeatable).
-    #[arg(short = 'k', long = "verify-key", value_name = "FILE.pub")]
+    #[arg(
+        short = 'k',
+        long = "verify-key",
+        value_name = "FILE.pub",
+        help_heading = "Signing & Verification"
+    )]
     verify_keys: Vec<PathBuf>,
 
     /// Reject unsigned or untrusted frames (requires at least one --verify-key).
-    #[arg(long)]
+    #[arg(long, help_heading = "Signing & Verification")]
     require_signed: bool,
 
+    /// Print the per-frame table in addition to the summary (or include `frames` in `--json`).
+    #[arg(long, help_heading = "Output & Diagnostics")]
+    no_summary: bool,
+
+    /// Display exact raw byte counts instead of human-readable sizes.
+    #[arg(long, help_heading = "Output & Diagnostics")]
+    bytes: bool,
+
+    /// Emit machine-readable JSON output instead of text.
+    #[arg(long, help_heading = "Output & Diagnostics")]
+    json: bool,
+
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
 
     /// Enable internal debug diagnostics.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output & Diagnostics")]
     debug: bool,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
+}
+
+struct JsonFrameRow {
+    frame_num: u64,
+    file_num: u64,
+    volume_seq: Option<u64>,
+    global_seq: Option<u64>,
+    slice_seq: Option<u64>,
+    channel: &'static str,
+    channel_seq: Option<u64>,
+    payload_bytes: u64,
+    flags: String,
+    hash_status: &'static str,
 }
 
 #[derive(Default)]
@@ -138,6 +183,22 @@ fn hash_column_status(record: &[u8], header: &FrameHeader) -> &'static str {
     }
 }
 
+fn format_summary_size(bytes: u64, raw_bytes: bool) -> String {
+    if raw_bytes {
+        format!("{bytes} bytes")
+    } else {
+        format!("{} ({bytes} bytes)", humanize_bytes(bytes))
+    }
+}
+
+fn format_table_size(bytes: u64, raw_bytes: bool) -> String {
+    if raw_bytes {
+        bytes.to_string()
+    } else {
+        humanize_bytes(bytes)
+    }
+}
+
 fn print_summary(
     stats: &InspectStats,
     last_header: Option<&FrameHeader>,
@@ -145,6 +206,7 @@ fn print_summary(
     starts_at_one: bool,
     saw_archive_end: bool,
     issues: &[String],
+    raw_bytes: bool,
 ) {
     println!("\nSummary:");
     println!("  Total frames:      {}", stats.total_frames);
@@ -176,12 +238,21 @@ fn print_summary(
             format_utc_iso8601(hdr.created_utc)
         );
         println!("  Payload kind:      {}", payload_kind_name(hdr.payload_kind));
-        println!("  Volume block:      {} bytes", hdr.record_size());
+        println!(
+            "  Volume block:      {}",
+            format_summary_size(u64::try_from(hdr.record_size()).expect("fits"), raw_bytes)
+        );
     }
-    println!("  Total payload:     {} bytes", stats.total_payload_bytes);
+    println!(
+        "  Total payload:     {}",
+        format_summary_size(stats.total_payload_bytes, raw_bytes)
+    );
     if let Some(end) = end_summary {
         println!("  End total slices:  {}", end.total_slices);
-        println!("  End content size:  {} bytes", end.total_content_bytes);
+        println!(
+            "  End content size:  {}",
+            format_summary_size(end.total_content_bytes, raw_bytes)
+        );
         println!("  Archive digest:    {}", hex_encode(&end.archive_digest));
     }
     println!("  Replayed frames:   {}", stats.replayed_frames);
@@ -206,9 +277,150 @@ fn print_summary(
     }
 }
 
+fn opt_u64_json(val: Option<u64>) -> String {
+    val.map_or_else(|| "null".to_owned(), |n| n.to_string())
+}
+
+#[derive(Clone, Copy)]
+enum InspectOutputMode {
+    Summary,
+    Table { raw_bytes: bool },
+    Json { include_frames: bool },
+}
+
+fn print_json_frames(frames: &[JsonFrameRow]) {
+    if frames.is_empty() {
+        println!("  \"frames\": []");
+        return;
+    }
+    println!("  \"frames\": [");
+    for (idx, row) in frames.iter().enumerate() {
+        let comma = if idx + 1 < frames.len() { "," } else { "" };
+        println!(
+            "    {{\"frame\":{},\"file\":{},\"volume_seq\":{},\"global_seq\":{},\"slice_seq\":{},\"channel\":{},\"channel_seq\":{},\"payload_bytes\":{},\"flags\":{},\"hash\":{}}}{comma}",
+            row.frame_num,
+            row.file_num,
+            opt_u64_json(row.volume_seq),
+            opt_u64_json(row.global_seq),
+            opt_u64_json(row.slice_seq),
+            json_quote_str(row.channel),
+            opt_u64_json(row.channel_seq),
+            row.payload_bytes,
+            json_quote_str(&row.flags),
+            json_quote_str(row.hash_status),
+        );
+    }
+    println!("  ]");
+}
+
+fn print_json_archive_header(hdr: &FrameHeader) {
+    let base_json = if hdr.has_base_archive() {
+        json_quote_str(&hex_encode(&hdr.base_archive_uid))
+    } else {
+        "null".to_owned()
+    };
+    let created_json = if hdr.created_utc == CREATED_UTC_UNSPECIFIED {
+        "null".to_owned()
+    } else {
+        json_quote_str(&format_utc_iso8601(hdr.created_utc))
+    };
+    println!("  \"archive\": {{");
+    println!(
+        "    \"archive_uid\": {},",
+        json_quote_str(&hex_encode(&hdr.archive_uid))
+    );
+    println!("    \"base_archive_uid\": {base_json},");
+    println!("    \"archive_name\": {},", json_quote_str(&hdr.archive_name));
+    println!("    \"created_utc\": {created_json},");
+    println!(
+        "    \"payload_kind\": {},",
+        json_quote_str(payload_kind_name(hdr.payload_kind))
+    );
+    println!("    \"volume_block_bytes\": {}", hdr.record_size());
+    println!("  }},");
+}
+
+fn print_json_report(source_label: &str, session: &InspectSession, include_frames: bool) {
+    let completeness =
+        if session.starts_at_one && session.saw_archive_end && session.issues.is_empty() {
+            "verified"
+        } else {
+            "unverified"
+        };
+    let compliance = if session.issues.is_empty() {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let st = &session.stats;
+    println!("{{");
+    println!("  \"source\": {},", json_quote_str(source_label));
+    println!("  \"compliance\": {},", json_quote_str(compliance));
+    println!(
+        "  \"archive_completeness\": {},",
+        json_quote_str(completeness)
+    );
+    println!("  \"stats\": {{");
+    println!("    \"total_frames\": {},", st.total_frames);
+    println!("    \"content_frames\": {},", st.content_frames);
+    println!("    \"catalog_frames\": {},", st.catalog_frames);
+    println!("    \"archive_end_frames\": {},", st.archive_end_frames);
+    println!("    \"filemarks\": {},", st.filemarks);
+    println!("    \"prefix_records\": {},", st.prefix_records);
+    println!("    \"unsigned_frames\": {},", st.unsigned_frames);
+    println!("    \"signed_frames\": {},", st.signed_frames);
+    println!("    \"signed_unverified\": {},", st.signed_unverified);
+    println!("    \"signatures_verified\": {},", st.signatures_verified);
+    println!("    \"signature_errors\": {},", st.signature_errors);
+    println!("    \"replayed_frames\": {},", st.replayed_frames);
+    println!("    \"total_payload_bytes\": {}", st.total_payload_bytes);
+    println!("  }},");
+
+    if let Some(ref hdr) = session.last_header {
+        print_json_archive_header(hdr);
+    } else {
+        println!("  \"archive\": null,");
+    }
+
+    if let Some(end) = session.end_summary {
+        println!("  \"archive_end\": {{");
+        println!("    \"total_slices\": {},", end.total_slices);
+        println!("    \"total_content_bytes\": {},", end.total_content_bytes);
+        println!(
+            "    \"archive_digest\": {}",
+            json_quote_str(&hex_encode(&end.archive_digest))
+        );
+        println!("  }},");
+    } else {
+        println!("  \"archive_end\": null,");
+    }
+
+    let issues_comma = if include_frames { "," } else { "" };
+    if session.issues.is_empty() {
+        println!("  \"issues\": []{issues_comma}");
+    } else {
+        println!("  \"issues\": [");
+        for (idx, issue) in session.issues.iter().enumerate() {
+            let comma = if idx + 1 < session.issues.len() {
+                ","
+            } else {
+                ""
+            };
+            println!("    {}{comma}", json_quote_str(issue));
+        }
+        println!("  ]{issues_comma}");
+    }
+
+    if include_frames {
+        print_json_frames(&session.json_frames);
+    }
+    println!("}}");
+}
+
 struct InspectSession {
     sig_policy: SignaturePolicy,
     debug: bool,
+    output_mode: InspectOutputMode,
     validator: Option<FrameValidator>,
     stats: InspectStats,
     starts_at_one: bool,
@@ -216,13 +428,15 @@ struct InspectSession {
     last_header: Option<FrameHeader>,
     end_summary: Option<ArchiveEndSideband>,
     issues: Vec<String>,
+    json_frames: Vec<JsonFrameRow>,
 }
 
 impl InspectSession {
-    fn new(sig_policy: SignaturePolicy, debug: bool) -> Self {
+    fn new(sig_policy: SignaturePolicy, debug: bool, output_mode: InspectOutputMode) -> Self {
         Self {
             sig_policy,
             debug,
+            output_mode,
             validator: None,
             stats: InspectStats::default(),
             starts_at_one: false,
@@ -230,6 +444,7 @@ impl InspectSession {
             last_header: None,
             end_summary: None,
             issues: Vec::new(),
+            json_frames: Vec::new(),
         }
     }
 
@@ -282,21 +497,96 @@ impl InspectSession {
         }
     }
 
+    fn record_prefix(&mut self, len_u64: u64, file_num: u64) {
+        self.stats.prefix_records += 1;
+        match self.output_mode {
+            InspectOutputMode::Table { raw_bytes } => {
+                println!(
+                    "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | {:>5}",
+                    "",
+                    file_num,
+                    "",
+                    "",
+                    "prefix",
+                    "",
+                    format_table_size(len_u64, raw_bytes),
+                    "",
+                    ""
+                );
+            }
+            InspectOutputMode::Json {
+                include_frames: true,
+            } => {
+                self.json_frames.push(JsonFrameRow {
+                    frame_num: 0,
+                    file_num,
+                    volume_seq: None,
+                    global_seq: None,
+                    slice_seq: None,
+                    channel: "prefix",
+                    channel_seq: None,
+                    payload_bytes: len_u64,
+                    flags: String::new(),
+                    hash_status: "",
+                });
+            }
+            InspectOutputMode::Summary
+            | InspectOutputMode::Json {
+                include_frames: false,
+            } => {}
+        }
+    }
+
+    fn record_frame_output(
+        &mut self,
+        frame_num: u64,
+        file_num: u64,
+        header: &FrameHeader,
+        flags: String,
+        hash_status: &'static str,
+    ) {
+        let payload_u64 = u64::from(header.frame_payload_size);
+        match self.output_mode {
+            InspectOutputMode::Table { raw_bytes } => {
+                println!(
+                    "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | {:>5}",
+                    frame_num,
+                    file_num,
+                    header.global_frame_seq_num,
+                    header.slice_seq_num,
+                    channel_abbrev(header.channel_type),
+                    header.channel_frame_seq_num,
+                    format_table_size(payload_u64, raw_bytes),
+                    flags,
+                    hash_status
+                );
+            }
+            InspectOutputMode::Json {
+                include_frames: true,
+            } => {
+                self.json_frames.push(JsonFrameRow {
+                    frame_num,
+                    file_num,
+                    volume_seq: Some(header.volume_seq_num),
+                    global_seq: Some(header.global_frame_seq_num),
+                    slice_seq: Some(header.slice_seq_num),
+                    channel: channel_abbrev(header.channel_type).trim(),
+                    channel_seq: Some(header.channel_frame_seq_num),
+                    payload_bytes: payload_u64,
+                    flags,
+                    hash_status,
+                });
+            }
+            InspectOutputMode::Summary
+            | InspectOutputMode::Json {
+                include_frames: false,
+            } => {}
+        }
+    }
+
     fn process_record(&mut self, data: &[u8], file_num: u64) -> Result<(), CliError> {
         if self.stats.total_frames == 0 && !has_frame_magic(data) {
-            self.stats.prefix_records += 1;
-            println!(
-                "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | {:>5}",
-                "",
-                file_num,
-                "",
-                "",
-                "prefix",
-                "",
-                data.len(),
-                "",
-                ""
-            );
+            self.record_prefix(u64::try_from(data.len()).expect("usize fits in u64"), file_num);
             return Ok(());
         }
 
@@ -308,10 +598,34 @@ impl InspectSession {
             Err(e) => {
                 self.issues
                     .push(format!("Frame #{frame_num}: header parse error: {e}"));
-                println!(
-                    "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | FAIL",
-                    frame_num, file_num, "-", "-", "-", "-", "-", "-"
-                );
+                match self.output_mode {
+                    InspectOutputMode::Table { .. } => {
+                        println!(
+                            "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | FAIL",
+                            frame_num, file_num, "-", "-", "-", "-", "-", "-"
+                        );
+                    }
+                    InspectOutputMode::Json {
+                        include_frames: true,
+                    } => {
+                        self.json_frames.push(JsonFrameRow {
+                            frame_num,
+                            file_num,
+                            volume_seq: None,
+                            global_seq: None,
+                            slice_seq: None,
+                            channel: "invalid",
+                            channel_seq: None,
+                            payload_bytes: 0,
+                            flags: String::new(),
+                            hash_status: "FAIL",
+                        });
+                    }
+                    InspectOutputMode::Summary
+                    | InspectOutputMode::Json {
+                        include_frames: false,
+                    } => {}
+                }
                 return Ok(());
             }
         };
@@ -351,59 +665,33 @@ impl InspectSession {
             ));
         }
 
+        let flags = flags_str(&header);
         self.validate_and_tally(frame_num, data, &header);
-        println!(
-            "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | {:>5}",
-            frame_num,
-            file_num,
-            header.global_frame_seq_num,
-            header.slice_seq_num,
-            channel_abbrev(header.channel_type),
-            header.channel_frame_seq_num,
-            header.frame_payload_size,
-            flags_str(&header),
-            hash_status
-        );
+        self.record_frame_output(frame_num, file_num, &header, flags, hash_status);
         Ok(())
     }
 }
 
-fn run(cli: Cli) -> Result<u8, CliError> {
-    let sig_policy = load_signature_policy(&cli.verify_keys, cli.require_signed)?;
-    let source = cli.media.into_source();
-    let render_mode = resolve_progress_mode(cli.progress.into(), true);
-    let total_bytes = if render_mode == ProgressRenderMode::Disabled {
-        None
-    } else {
-        spool_total_bytes(std::slice::from_ref(&source))
-    };
-    let mut reader = RecordReader::open(&source).map_err(|e| CliError::runtime(e.to_string()))?;
-    let mut session = InspectSession::new(sig_policy, cli.debug);
-
-    let counters = Arc::new(TransferCounters::default());
-    let mut progress =
-        start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, false);
-
-    println!("Source: {}", source.display_label());
-    println!();
-    println!(
-        "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | {:>5}",
-        "#", "File", "GblSeq", "SliceSeq", "Channel", "ChFrmSeq", "Payload", "Flags", "Hash"
-    );
-    print_separator();
-
+fn inspect_media_loop(
+    reader: &mut RecordReader,
+    session: &mut InspectSession,
+    counters: &TransferCounters,
+    print_table: bool,
+) -> Result<(), CliError> {
     loop {
         match reader
             .next_record()
-            .map_err(|e| CliError::runtime(e.to_string()))?
+            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?
         {
             RecordEvent::End => break,
             RecordEvent::Filemark { .. } => {
                 session.stats.filemarks += 1;
-                println!(
-                    "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | {:>5}",
-                    "", "", "", "", "filemark", "", "", "", ""
-                );
+                if print_table {
+                    println!(
+                        "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | {:>5}",
+                        "", "", "", "", "filemark", "", "", "", ""
+                    );
+                }
             }
             RecordEvent::Record { data, file_num, .. } => {
                 counters.input_bytes.fetch_add(
@@ -426,6 +714,57 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             }
         }
     }
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<u8, CliError> {
+    let _ = cli.completions;
+    let sig_policy = load_signature_policy(&cli.verify_keys, cli.require_signed)?;
+    let source = cli.media.into_source();
+    let output_mode = if cli.json {
+        InspectOutputMode::Json {
+            include_frames: cli.no_summary,
+        }
+    } else if cli.no_summary {
+        InspectOutputMode::Table {
+            raw_bytes: cli.bytes,
+        }
+    } else {
+        InspectOutputMode::Summary
+    };
+    let print_table = matches!(output_mode, InspectOutputMode::Table { .. });
+    let collect_json_frames = matches!(
+        output_mode,
+        InspectOutputMode::Json {
+            include_frames: true
+        }
+    );
+    // Only suppress auto TTY progress when per-frame rows stream to stdout during scanning.
+    let render_mode = resolve_progress_mode(cli.progress.into(), print_table);
+    let total_bytes = if render_mode == ProgressRenderMode::Disabled {
+        None
+    } else {
+        spool_total_bytes(std::slice::from_ref(&source))
+    };
+    let mut reader = RecordReader::open(&source)
+        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+    let mut session = InspectSession::new(sig_policy, cli.debug, output_mode);
+
+    let counters = Arc::new(TransferCounters::default());
+    let mut progress =
+        start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, false);
+
+    if print_table {
+        println!("Source: {}", source.display_label());
+        println!();
+        println!(
+            "  {:>3} | {:>4} | {:>6} | {:>8} | {:>9} | {:>8} | {:>7} | {:>5} | {:>5}",
+            "#", "File", "GblSeq", "SliceSeq", "Channel", "ChFrmSeq", "Payload", "Flags", "Hash"
+        );
+        print_separator();
+    }
+
+    inspect_media_loop(&mut reader, &mut session, &counters, print_table)?;
 
     if let Some(ref mut p) = progress {
         p.stop();
@@ -437,15 +776,24 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             .push("no NeoTape frames found on medium".to_owned());
     }
 
-    print_separator();
-    print_summary(
-        &session.stats,
-        session.last_header.as_ref(),
-        session.end_summary,
-        session.starts_at_one,
-        session.saw_archive_end,
-        &session.issues,
-    );
+    if cli.json {
+        print_json_report(&source.display_label(), &session, collect_json_frames);
+    } else {
+        if print_table {
+            print_separator();
+        } else {
+            println!("Source: {}", source.display_label());
+        }
+        print_summary(
+            &session.stats,
+            session.last_header.as_ref(),
+            session.end_summary,
+            session.starts_at_one,
+            session.saw_archive_end,
+            &session.issues,
+            cli.bytes,
+        );
+    }
 
     Ok(if session.issues.is_empty() {
         EXIT_OK
@@ -455,6 +803,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("neotape-inspect") {
+        return code;
+    }
     let cli = Cli::parse();
     run_cli("neotape-inspect", || run(cli))
 }

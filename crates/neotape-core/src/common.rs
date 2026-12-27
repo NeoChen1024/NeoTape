@@ -458,6 +458,31 @@ pub fn escape_bytes_for_diagnostic(bytes: &[u8]) -> String {
     out
 }
 
+/// Encode a UTF-8 string as an RFC 8259 JSON string literal including surrounding quotes.
+#[must_use]
+pub fn json_quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +538,15 @@ mod tests {
         assert_eq!(
             escape_bytes_for_diagnostic("a\u{202e}b".as_bytes()),
             "a\\xe2\\x80\\xaeb"
+        );
+    }
+
+    #[test]
+    fn json_quote_escapes_controls_quotes_and_backslashes() {
+        assert_eq!(json_quote_str("hello"), "\"hello\"");
+        assert_eq!(
+            json_quote_str("a\"b\\c\n\t\x01"),
+            "\"a\\\"b\\\\c\\n\\t\\u0001\""
         );
     }
 }

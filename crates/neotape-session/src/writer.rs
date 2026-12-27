@@ -178,6 +178,10 @@ impl RecordSink {
     pub fn sync_pending(&mut self) -> Result<(), MediaError> {
         self.device.sync_pending()
     }
+
+    pub fn eject(&mut self) -> Result<(), MediaError> {
+        self.device.eject()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -849,6 +853,13 @@ fn output_thread_main(
         Err(err) => final_error = Some(err),
     }
 
+    let is_protocol_err = matches!(final_error, Some(WriterError::Protocol(_)));
+    let local_err_msg = match &final_error {
+        Some(WriterError::Media(e)) => Some(e.to_string()),
+        Some(WriterError::ResumePosition(m) | WriterError::Runtime(m)) => Some(m.clone()),
+        _ => None,
+    };
+
     {
         let mut st = shared
             .state
@@ -860,12 +871,20 @@ fn output_thread_main(
     }
     shared.cv.notify_all();
 
-    let tx = shared
+    let mut tx = shared
         .tx
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if final_status == SessionStatus::Failed {
-        let _ = tx.shutdown_read();
+        if let Some(msg) = local_err_msg {
+            let _ = tx.send_error(msg);
+        }
+        // Only abort the reader half on local media/resume faults; on a peer socket write
+        // failure (such as Broken pipe), leave rx open so receive_loop can read a queued
+        // MessageType::Error frame from the producer.
+        if !is_protocol_err {
+            let _ = tx.shutdown_read();
+        }
     } else {
         let _ = tx.shutdown_write();
     }
@@ -1057,6 +1076,10 @@ fn receive_loop(
             if st.status != SessionStatus::Running {
                 return Ok(());
             }
+            drop(st);
+            if let Some(msg) = rx_stream.read_pending_error_message() {
+                return Err(WriterError::Protocol(format!("source error: {msg}")));
+            }
             return Err(err);
         }
 
@@ -1193,7 +1216,21 @@ pub fn write_volume(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (st.status, st.error.take(), st.frames, st.last_global_seq)
     };
+    let is_source_err = |e: &WriterError| {
+        matches!(e, WriterError::Protocol(msg) if msg.starts_with("source error:"))
+    };
+    if let Some(err) = receive_error.as_ref()
+        && is_source_err(err)
+        && matches!(out_err, None | Some(WriterError::Protocol(_)))
+    {
+        return Err(receive_error.expect("checked Some"));
+    }
     if let Some(err) = out_err {
+        if matches!(err, WriterError::Protocol(_))
+            && let Some(msg) = rx_stream.read_pending_error_message()
+        {
+            return Err(WriterError::Protocol(format!("source error: {msg}")));
+        }
         return Err(err);
     }
     if let Some(err) = receive_error {

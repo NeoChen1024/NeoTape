@@ -13,7 +13,7 @@ use neotape_core::format::{
 use thiserror::Error;
 
 use crate::ioctl::{
-    MTBSF, MTBSR, MTEOM, MTFSF, MTFSR, MTREW, MTSETBLK, MTWEOF, TapeStatus, clear_nonblock,
+    MTBSF, MTBSR, MTEOM, MTFSF, MTFSR, MTOFFL, MTREW, MTSETBLK, MTWEOF, TapeStatus, clear_nonblock,
     mt_iocget, mt_ioctop,
 };
 use crate::spool::SpoolReader;
@@ -135,6 +135,14 @@ pub trait MediaDevice: Send + Debug {
     /// Flush any buffered/pending backend data durably to storage (used by spool writers).
     fn sync_pending(&mut self) -> Result<(), MediaError> {
         Ok(())
+    }
+    /// Rewind and eject/offline the tape cartridge (`MTOFFL` on Linux tape drives).
+    fn eject(&mut self) -> Result<(), MediaError> {
+        Err(MediaError::io(
+            self.device_label().to_owned(),
+            "eject",
+            io::Error::from_raw_os_error(libc::ENOTTY),
+        ))
     }
 }
 
@@ -381,6 +389,10 @@ impl<B: TapeBackend> MediaDevice for TapeCore<B> {
             .iocget()
             .map_err(|e| MediaError::io(&self.device_path, "status", e))
     }
+
+    fn eject(&mut self) -> Result<(), MediaError> {
+        self.do_mtop(MTOFFL, 1)
+    }
 }
 
 /// Linux `st` character tape device backend.
@@ -464,6 +476,10 @@ impl MediaDevice for LinuxTapeDevice {
 
     fn status(&self) -> Result<TapeStatus, MediaError> {
         self.0.status()
+    }
+
+    fn eject(&mut self) -> Result<(), MediaError> {
+        self.0.eject()
     }
 }
 
@@ -550,6 +566,11 @@ impl RecordReader {
     /// Query the underlying device status.
     pub fn status(&self) -> Result<TapeStatus, MediaError> {
         self.device.status()
+    }
+
+    /// Rewind and eject/offline the underlying tape cartridge (`MTOFFL`).
+    pub fn eject(&mut self) -> Result<(), MediaError> {
+        self.device.eject()
     }
 }
 
@@ -940,5 +961,20 @@ mod tests {
             unknown_core.read_record().unwrap_err().raw_os_error(),
             Some(libc::EIO)
         );
+    }
+
+    #[test]
+    fn tape_core_eject_issues_mtoffl() {
+        let fake = FakeTapeBackend {
+            mtop_results: VecDeque::from([(MTOFFL, Ok(()), false)]),
+            status: TapeStatus {
+                gstat: GMT_ONLINE,
+                ..TapeStatus::default()
+            },
+            ..FakeTapeBackend::default()
+        };
+        let mut core = TapeCore::new(fake, "/dev/mock0".to_owned());
+        core.eject().unwrap();
+        assert!(core.backend.mtop_results.is_empty());
     }
 }

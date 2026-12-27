@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use clap::{ArgAction, Parser, ValueEnum};
 use neotape_cli::{
-    CliError, CliProgressMode, EXIT_OK, UidSalt, current_utc_seconds,
-    effective_flushed_apparent_bytes, load_optional_signer, parse_block_size_kib_arg,
-    parse_created_utc_cli, parse_size_arg, parse_uid_hex_arg, parse_uid_salt_arg,
-    resolve_archive_uid, run_cli,
+    CliError, CliProgressMode, CliShell, EXIT_OK, UidSalt, current_utc_seconds,
+    effective_flushed_apparent_bytes, handle_completions_if_requested, load_optional_signer,
+    parse_block_size_kib_arg, parse_created_utc_cli, parse_size_arg, parse_uid_hex_arg,
+    parse_uid_salt_arg, resolve_archive_uid, run_cli,
 };
 use neotape_core::common::{
     CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode,
@@ -23,9 +23,7 @@ use neotape_core::common::{
 use neotape_core::format::{
     ARCHIVE_UID_SIZE, ArchiveUid, ChannelType, Hash, PayloadKind, encode_archive_name,
 };
-use neotape_core::plan::{
-    DEFAULT_METADATA_BUFFER_BYTES, PlanHeader, validate_and_summarize_plan,
-};
+use neotape_core::plan::{PlanHeader, validate_and_summarize_plan};
 use neotape_core::protocol::MAX_REPLAY_WINDOW;
 use neotape_core::resume::{
     ResumeHeader, ResumePoint, encode_resume_archive_end, encode_resume_header,
@@ -33,9 +31,7 @@ use neotape_core::resume::{
 };
 use neotape_core::signature::SignifySecretKey;
 use neotape_media::socket::parse_endpoint;
-use neotape_pax::pipeline::{
-    DEFAULT_PAX_BUFFER_BYTES, PaxProgressState, PaxSink, PaxWriterOptions, write_pax,
-};
+use neotape_pax::pipeline::{PaxProgressState, PaxSink, PaxWriterOptions, write_pax};
 use neotape_session::frame_builder::{FrameBuilder, FrameBuilderConfig};
 use neotape_session::progress::{
     PeriodicProgress, ProgressRenderMode, RateSampler, TransferCounters, buffer_percent,
@@ -95,107 +91,171 @@ fn parse_waterline(s: &str) -> Result<u8, String> {
 #[command(
     name = "neotape-archiver",
     version,
-    about = "Build payload_pax NeoTape frames from filesystem sources or a Plan v1 file and serve to neotape-write"
+    about = "Build payload_pax NeoTape frames from filesystem sources or a Plan v1 file and serve to neotape-write",
+    after_help = "Examples:\n  neotape-archiver -l tcp://0.0.0.0:9000 -p backup.plan -k backup.sec --resume-file backup.resume -j 4\n  neotape-archiver -l unix:///tmp/nt.sock -n photos -C /srv/photos ."
 )]
 struct Cli {
     /// Socket address to listen on (`tcp://host:port` or `unix:///path`).
-    #[arg(short = 'l', long, value_name = "ADDR", required = true)]
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "ADDR",
+        required = true,
+        help_heading = "Connection Options"
+    )]
     listen: String,
 
     /// NeoTape record block size (`4K` through `8M`, default `4M`).
-    #[arg(short = 'b', long, value_name = "SIZE", value_parser = parse_block_size_kib_arg)]
+    #[arg(
+        short = 'b',
+        long,
+        value_name = "SIZE",
+        value_parser = parse_block_size_kib_arg,
+        help_heading = "Archive Options"
+    )]
     block_size: Option<u16>,
 
     /// Human-readable UTF-8 archive label (max 63 bytes).
-    #[arg(short = 'n', long, value_name = "NAME")]
+    #[arg(short = 'n', long, value_name = "NAME", help_heading = "Archive Options")]
     archive_name: Option<String>,
 
     /// Creation UTC timestamp (`EPOCH`, `YYYY-MM-DDTHH:MM:SSZ`, or `none`).
-    #[arg(long, value_name = "TIME", value_parser = parse_created_utc_cli)]
+    #[arg(
+        long,
+        value_name = "TIME",
+        value_parser = parse_created_utc_cli,
+        help_heading = "Archive Options"
+    )]
     created_utc: Option<i64>,
 
     /// Explicit 32-byte `archive_uid` (64 lowercase hex characters; conflicts with --uid-salt).
-    #[arg(long, value_name = "HEX64", value_parser = parse_uid_hex_arg, conflicts_with = "uid_salt")]
+    #[arg(
+        long,
+        value_name = "HEX64",
+        value_parser = parse_uid_hex_arg,
+        conflicts_with = "uid_salt",
+        help_heading = "Archive Options"
+    )]
     archive_uid: Option<ArchiveUid>,
 
     /// Deterministic salt for `archive_uid` derivation (`hex:<HEX>` or raw UTF-8).
-    #[arg(long, value_name = "STR", value_parser = parse_uid_salt_arg)]
+    #[arg(
+        long,
+        value_name = "STR",
+        value_parser = parse_uid_salt_arg,
+        help_heading = "Archive Options"
+    )]
     uid_salt: Option<UidSalt>,
 
     /// Plan v1 file path (disables positional sources).
-    #[arg(short = 'p', long, value_name = "FILE")]
+    #[arg(short = 'p', long, value_name = "FILE", help_heading = "Source & Plan Options")]
     plan: Option<PathBuf>,
 
     /// Whether to write the Plan v1 stream as a leading `ch_catalog` tape file (requires --plan).
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help_heading = "Source & Plan Options")]
     catalog: Option<CatalogMode>,
 
     /// Create or continue a `.resume` checkpoint log (requires --plan).
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", help_heading = "Source & Plan Options")]
     resume_file: Option<PathBuf>,
 
     /// Abort on any source open, read, size, or BLAKE3 mismatch (requires --plan).
-    #[arg(long)]
+    #[arg(long, help_heading = "Source & Plan Options")]
     strict: bool,
 
     /// Change working directory before reading sources.
-    #[arg(short = 'C', long, value_name = "DIR")]
+    #[arg(short = 'C', long, value_name = "DIR", help_heading = "Source & Plan Options")]
     directory: Option<OsString>,
 
     /// Stay on the source filesystem during unplanned traversal.
-    #[arg(short = 'x', long)]
+    #[arg(short = 'x', long, help_heading = "Source & Plan Options")]
     one_file_system: bool,
 
-    /// Number of parallel I/O worker threads (default `1`).
-    #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = parse_io_threads)]
+    /// Number of parallel I/O worker threads.
+    #[arg(
+        short = 'j',
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = parse_io_threads,
+        help_heading = "Performance & Buffers"
+    )]
     io_threads: usize,
 
-    /// Bounded PAX output buffer capacity (default `256M`).
+    /// Bounded PAX output buffer capacity.
     #[arg(
         short = 'B',
         long,
         value_name = "SIZE",
-        default_value_t = DEFAULT_PAX_BUFFER_BYTES,
-        value_parser = parse_output_buffer_size
+        default_value = "256M",
+        value_parser = parse_output_buffer_size,
+        help_heading = "Performance & Buffers"
     )]
     output_buffer_size: usize,
 
-    /// Output buffer fill waterline percentage (`0..=100`, default `0`).
-    #[arg(long, value_name = "PCT", default_value_t = 0, value_parser = parse_waterline)]
+    /// Output buffer fill waterline percentage (`0..=100`).
+    #[arg(
+        long,
+        value_name = "PCT",
+        default_value_t = 0,
+        value_parser = parse_waterline,
+        help_heading = "Performance & Buffers"
+    )]
     buffer_waterline: u8,
 
-    /// Per-slice hardlink-target metadata buffer size (default `256M`).
+    /// Per-slice hardlink-target metadata buffer size.
     #[arg(
         long,
         value_name = "SIZE",
-        default_value_t = DEFAULT_METADATA_BUFFER_BYTES,
-        value_parser = parse_metadata_buffer_size
+        default_value = "256M",
+        value_parser = parse_metadata_buffer_size,
+        help_heading = "Performance & Buffers"
     )]
     metadata_buffer_size: usize,
 
-    /// Retained unacknowledged frames for multi-volume replay (`1..=1024`, default `256`).
-    #[arg(long, value_name = "N", default_value_t = 256, value_parser = parse_replay_window)]
+    /// Retained unacknowledged frames for multi-volume replay (`1..=1024`).
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 256,
+        value_parser = parse_replay_window,
+        help_heading = "Performance & Buffers"
+    )]
     replay_window: u64,
 
     /// Signify `.sec` key file to sign every frame and authenticate to writers.
-    #[arg(short = 'k', long, value_name = "FILE.sec")]
+    #[arg(
+        short = 'k',
+        long,
+        value_name = "FILE.sec",
+        help_heading = "Signing & Verification"
+    )]
     sign_key: Option<PathBuf>,
 
     /// Passphrase file unlocking an encrypted `--sign-key`.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", help_heading = "Signing & Verification")]
     sign_passphrase_file: Option<PathBuf>,
 
-    /// Enable verbose per-slice and lifecycle diagnostics on stderr (`-v`, `-vv`).
-    #[arg(short = 'v', long, action = ArgAction::Count)]
+    /// Verbose diagnostics on stderr (`-v` catalog & per-slice summary, `-vv` per-entry details).
+    #[arg(short = 'v', long, action = ArgAction::Count, help_heading = "Output & Diagnostics")]
     verbose: u8,
 
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
 
     /// Enable internal protocol debug diagnostics.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output & Diagnostics")]
     debug: bool,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
 
     /// Source file or directory paths (required when `--plan` is omitted).
     #[arg(value_name = "PATH")]
@@ -809,11 +869,13 @@ fn build_configs(
         output_buffer_size: cli.output_buffer_size,
         buffer_waterline_pct: cli.buffer_waterline,
         metadata_buffer_size: cli.metadata_buffer_size,
+        verbose: cli.verbose,
     };
     (fb_cfg, pax_opts)
 }
 
 fn run(cli: &Cli) -> Result<u8, CliError> {
+    let _ = cli.completions;
     validate_cli_flags(cli)?;
     let listen_addr = parse_endpoint(&cli.listen).map_err(|e| CliError::usage(e.to_string()))?;
     let signer = load_optional_signer(
@@ -908,6 +970,9 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("neotape-archiver") {
+        return code;
+    }
     let cli = Cli::parse();
     run_cli("neotape-archiver", || run(&cli))
 }

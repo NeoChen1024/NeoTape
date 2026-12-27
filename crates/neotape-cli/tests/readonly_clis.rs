@@ -64,9 +64,40 @@ fn inspect_verifies_golden_unsigned_signed_dependent_and_rejects_negative_frames
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("GblSeq"), "default summary mode must omit per-frame table:\n{stdout}");
+    assert!(stdout.contains("Volume block:      4.0K (4096 bytes)"), "stdout:\n{stdout}");
     assert!(stdout.contains("Compliance: PASS"), "stdout:\n{stdout}");
     assert!(stdout.contains("Archive completeness: verified"), "stdout:\n{stdout}");
     assert!(stdout.contains("Replayed frames:   1"), "stdout:\n{stdout}");
+
+    // --json summary (omits frames) and --json --no-summary (includes frames) produce valid JSON.
+    let json_sum = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(dir.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(json_sum.status.code(), Some(0));
+    let json_sum_str = String::from_utf8_lossy(&json_sum.stdout);
+    assert!(json_sum_str.contains("\"compliance\": \"PASS\""));
+    assert!(!json_sum_str.contains("\"frames\":"));
+
+    let json_full = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(dir.path())
+        .args(["--json", "--no-summary"])
+        .output()
+        .unwrap();
+    assert_eq!(json_full.status.code(), Some(0));
+    let json_full_str = String::from_utf8_lossy(&json_full.stdout);
+    assert!(json_full_str.contains("\"frames\": ["));
+    let py_check = Command::new("python3")
+        .args(["-c", "import json,sys; d1=json.loads(sys.argv[1]); d2=json.loads(sys.argv[2]); assert d1['compliance']=='PASS' and 'frames' not in d1; assert len(d2['frames'])==4"])
+        .arg(json_sum_str.as_ref())
+        .arg(json_full_str.as_ref())
+        .status()
+        .unwrap();
+    assert!(py_check.success());
 
     // 2. Signed golden archive with --verify-key --require-signed (pass) and wrong key (fail).
     let signed_dir = TempDir::new().unwrap();
@@ -140,20 +171,32 @@ fn inspect_warns_on_dependent_archive_and_fails_on_negative_frame() {
     );
     assert!(String::from_utf8_lossy(&dep_out.stdout).contains("Base archive UID:"));
 
-    // 4. Negative golden frame fails compliance with exit 1.
+    // 4. Negative golden frame fails compliance with exit 1; --no-summary prints per-frame table.
     let neg_dir = TempDir::new().unwrap();
     fs::write(
         neg_dir.path().join("NT000000.NTS"),
         fs::read(golden_dir().join("neg_bad_frame_hash.bin")).unwrap(),
     )
     .unwrap();
-    let neg_out = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+    let neg_sum = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
         .args(["--spool"])
         .arg(neg_dir.path())
         .output()
         .unwrap();
+    assert_eq!(neg_sum.status.code(), Some(1));
+    let neg_sum_stdout = String::from_utf8_lossy(&neg_sum.stdout);
+    assert!(!neg_sum_stdout.contains("GblSeq"), "stdout:\n{neg_sum_stdout}");
+    assert!(neg_sum_stdout.contains("Compliance: FAIL"), "stdout:\n{neg_sum_stdout}");
+
+    let neg_out = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(neg_dir.path())
+        .arg("--no-summary")
+        .output()
+        .unwrap();
     assert_eq!(neg_out.status.code(), Some(1));
     let neg_stdout = String::from_utf8_lossy(&neg_out.stdout);
+    assert!(neg_stdout.contains("GblSeq"), "stdout:\n{neg_stdout}");
     assert!(neg_stdout.contains("MISMATCH"), "stdout:\n{neg_stdout}");
     assert!(neg_stdout.contains("Compliance: FAIL"), "stdout:\n{neg_stdout}");
 }
@@ -185,7 +228,7 @@ fn catalog_extracts_and_formats_golden_spool_and_local_plan() {
     let plan_bytes = fs::read(&plan_out).unwrap();
     assert!(plan_bytes.starts_with(b"/neotape-plan/1\0\n"));
 
-    // --format list on spool prints slice 1 hello.txt.
+    // --format list on spool prints human-readable sizes by default.
     let list = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
         .args(["--spool"])
         .arg(dir.path())
@@ -195,10 +238,11 @@ fn catalog_extracts_and_formats_golden_spool_and_local_plan() {
     assert_eq!(list.status.code(), Some(0));
     let list_str = String::from_utf8_lossy(&list.stdout);
     assert!(list_str.contains("hello.txt"), "stdout:\n{list_str}");
+    assert!(list_str.contains("40B"), "expected default human-readable size:\n{list_str}");
     assert!(list_str.contains("alice/staff"), "stdout:\n{list_str}");
     assert!(list_str.contains("2024-06-14T21:20:00Z"), "stdout:\n{list_str}");
 
-    // --format summary on local --plan file prints 1-based slice 1 totals.
+    // --format summary on local --plan prints human-readable sizes by default, and exact bytes with --bytes.
     let summary = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
         .args(["--plan"])
         .arg(&plan_out)
@@ -208,9 +252,38 @@ fn catalog_extracts_and_formats_golden_spool_and_local_plan() {
     assert_eq!(summary.status.code(), Some(0));
     let sum_str = String::from_utf8_lossy(&summary.stdout);
     assert!(
-        sum_str.contains("total: slices=1 entries=1 bytes=40"),
+        sum_str.contains("total: slices=1 entries=1 size=40B (40 bytes)"),
         "stdout:\n{sum_str}"
     );
+
+    let summary_bytes = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+        .args(["--plan"])
+        .arg(&plan_out)
+        .args(["--format", "summary", "--bytes"])
+        .output()
+        .unwrap();
+    assert_eq!(summary_bytes.status.code(), Some(0));
+    let sum_bytes_str = String::from_utf8_lossy(&summary_bytes.stdout);
+    assert!(
+        sum_bytes_str.contains("total: slices=1 entries=1 bytes=40"),
+        "stdout:\n{sum_bytes_str}"
+    );
+
+    // --format json emits valid JSON with header metadata and exact entry fields.
+    let json_cat = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+        .args(["--plan"])
+        .arg(&plan_out)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_cat.status.code(), Some(0));
+    let json_cat_str = String::from_utf8_lossy(&json_cat.stdout);
+    let py_cat = Command::new("python3")
+        .args(["-c", "import json,sys; d=json.loads(sys.argv[1]); assert len(d['entries'])==1 and d['entries'][0]['size']==40 and d['entries'][0]['path']=='hello.txt'"])
+        .arg(json_cat_str.as_ref())
+        .status()
+        .unwrap();
+    assert!(py_cat.success(), "invalid catalog JSON:\n{json_cat_str}");
 
     // Usage error: --verify-key with --plan exits 2.
     let bad_usage = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))

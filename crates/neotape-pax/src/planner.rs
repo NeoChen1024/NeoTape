@@ -55,7 +55,8 @@ pub struct PlannerConfig {
     pub one_file_system: bool,
     pub hash_files: bool,
     pub io_threads: usize,
-    pub verbose: bool,
+    /// Verbosity level: `0` = summary only, `1` (`-v`) = per-slice summaries, `2+` (`-vv`) = per-entry listings.
+    pub verbose: u8,
     pub progress: Option<Arc<PlanProgressState>>,
 }
 
@@ -71,7 +72,7 @@ impl Default for PlannerConfig {
             one_file_system: false,
             hash_files: false,
             io_threads: 1,
-            verbose: false,
+            verbose: 0,
             progress: None,
         }
     }
@@ -145,7 +146,7 @@ struct SlicePacker<'a, W: Write, R: PlanReporter> {
     slice_size: u64,
     metadata_buffer_size: usize,
     hash_files: bool,
-    verbose: bool,
+    verbose: u8,
     next_slice_num: u64,
     pending: VecDeque<SlicePlan>,
     total_allocated_bytes: usize,
@@ -201,9 +202,11 @@ impl<'a, W: Write, R: PlanReporter> SlicePacker<'a, W, R> {
             };
             write_plan_entry(self.out, &plan_entry)?;
         }
-        self.reporter
-            .slice_emitted(slice_num, slice.entries.len(), slice.apparent_bytes);
-        if self.verbose {
+        if self.verbose >= 1 {
+            self.reporter
+                .slice_emitted(slice_num, slice.entries.len(), slice.apparent_bytes);
+        }
+        if self.verbose >= 2 {
             for e in &slice.entries {
                 self.reporter.entry_emitted(e);
             }
@@ -676,7 +679,7 @@ mod tests {
             one_file_system: false,
             hash_files: true,
             io_threads: 3,
-            verbose: false,
+            verbose: 0,
             progress: None,
         };
         let mut plan_bytes = Vec::new();

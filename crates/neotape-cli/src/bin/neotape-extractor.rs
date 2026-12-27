@@ -7,7 +7,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use neotape_cli::{
-    CliError, CliProgressMode, EXIT_OK, load_signature_policy, open_output_writer, run_cli,
+    CliError, CliProgressMode, CliShell, EXIT_OK, handle_completions_if_requested,
+    load_signature_policy, open_output_writer, run_cli,
 };
 use neotape_media::socket::parse_endpoint;
 use neotape_session::extractor::{ExtractorOptions, run_tcp_extractor};
@@ -17,43 +18,65 @@ use neotape_session::progress::write_diagnostic;
 #[command(
     name = "neotape-extractor",
     version,
-    about = "Listen for neotape-read connections, validate frames, and write restored ch_content"
+    about = "Listen for neotape-read connections, validate frames, and write restored ch_content",
+    after_help = "Examples:\n  neotape-extractor -l tcp://0.0.0.0:9001 -k backup.pub --require-signed | bsdtar -xpf - -C /restore\n  neotape-extractor -l unix:///tmp/ext.sock -o restored.img --catalog-output catalog.plan"
 )]
 struct Cli {
     /// Socket address to listen on (`tcp://host:port` or `unix:///path`).
-    #[arg(short = 'l', long, value_name = "ADDR", required = true)]
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "ADDR",
+        required = true,
+        help_heading = "Connection Options"
+    )]
     listen: String,
 
     /// Output file path or `-` for stdout.
-    #[arg(short = 'o', long, value_name = "FILE|-")]
+    #[arg(short = 'o', long, value_name = "FILE|-", help_heading = "Output Options")]
     output: Option<PathBuf>,
 
     /// Optional file to write verified leading `ch_catalog` bytes.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", help_heading = "Output Options")]
     catalog_output: Option<PathBuf>,
 
     /// Trusted signify `.pub` key file (repeatable).
-    #[arg(short = 'k', long = "verify-key", value_name = "FILE.pub")]
+    #[arg(
+        short = 'k',
+        long = "verify-key",
+        value_name = "FILE.pub",
+        help_heading = "Signing & Verification"
+    )]
     verify_keys: Vec<PathBuf>,
 
     /// Reject unsigned or untrusted frames (requires at least one --verify-key).
-    #[arg(long)]
+    #[arg(long, help_heading = "Signing & Verification")]
     require_signed: bool,
 
     /// Best-effort recovery: skip damaged frames and relax sequence continuity checks.
-    #[arg(long)]
+    #[arg(long, help_heading = "Recovery Options")]
     salvage: bool,
 
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
 
     /// Enable internal protocol debug diagnostics.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output & Diagnostics")]
     debug: bool,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
 }
 
 fn run(cli: Cli) -> Result<u8, CliError> {
+    let _ = cli.completions;
     let listen_addr = parse_endpoint(&cli.listen).map_err(|e| CliError::usage(e.to_string()))?;
     let sig_policy = load_signature_policy(&cli.verify_keys, cli.require_signed)?;
 
@@ -106,6 +129,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("neotape-extractor") {
+        return code;
+    }
     let cli = Cli::parse();
     run_cli("neotape-extractor", || run(cli))
 }

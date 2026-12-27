@@ -8,7 +8,8 @@ use std::sync::atomic::Ordering;
 
 use clap::{Args, Parser};
 use neotape_cli::{
-    CliError, CliProgressMode, EXIT_OK, run_cli, spool_total_bytes, start_frame_read_progress,
+    CliError, CliProgressMode, CliShell, EXIT_OK, format_media_error_with_hint,
+    handle_completions_if_requested, run_cli, spool_total_bytes, start_frame_read_progress,
 };
 use neotape_core::format::{ChannelType, has_frame_magic, verify_record_integrity};
 use neotape_core::protocol::{
@@ -24,10 +25,10 @@ use neotape_session::progress::{
 #[group(required = true, multiple = false)]
 struct SingleMedia {
     /// Linux tape device path (for example /dev/nst0).
-    #[arg(long, value_name = "DEV")]
+    #[arg(long, value_name = "DEV", help_heading = "Media Options")]
     tape: Option<PathBuf>,
     /// Spool directory path.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", help_heading = "Media Options")]
     spool: Option<PathBuf>,
 }
 
@@ -45,23 +46,43 @@ impl SingleMedia {
 #[command(
     name = "neotape-read",
     version,
-    about = "Read one volume of NeoTape records from tape or spool and forward to neotape-extractor"
+    about = "Read one volume of NeoTape records from tape or spool and forward to neotape-extractor",
+    after_help = "Examples:\n  neotape-read -c tcp://127.0.0.1:9001 --tape /dev/nst0 --eject\n  neotape-read -c unix:///tmp/ext.sock --spool ./vol1"
 )]
 struct Cli {
     #[command(flatten)]
     media: SingleMedia,
 
+    /// Rewind and eject the tape cartridge after reading the volume (`--tape` only).
+    #[arg(long, help_heading = "Media Options")]
+    eject: bool,
+
     /// Extractor server socket address (`tcp://host:port` or `unix:///path`).
-    #[arg(short = 'c', long, value_name = "ADDR", required = true)]
+    #[arg(
+        short = 'c',
+        long,
+        value_name = "ADDR",
+        required = true,
+        help_heading = "Connection Options"
+    )]
     connect: String,
 
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
 
     /// Enable internal protocol debug diagnostics.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output & Diagnostics")]
     debug: bool,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
 }
 
 const OFF_GLOBAL_FRAME_SEQ_NUM: usize = 192;
@@ -307,9 +328,12 @@ fn forward_volume_loop(
         let Some(fwd) = next else {
             session.state = MediaReadState::DrainingAfterEof;
             session.credits = 0;
-            stream
-                .write_message(&Message::tape_eof())
-                .map_err(|e| CliError::runtime(e.to_string()))?;
+            if let Err(e) = stream.write_message(&Message::tape_eof()) {
+                if let Some(peer_err) = stream.read_pending_error_message() {
+                    return Err(CliError::runtime(peer_err));
+                }
+                return Err(CliError::runtime(e.to_string()));
+            }
             continue;
         };
 
@@ -332,9 +356,12 @@ fn forward_volume_loop(
             session.credits = 0;
         }
         let fwd_len = u64::try_from(fwd.data.len()).expect("usize fits in u64");
-        stream
-            .write_message(&Message::frame_record(fwd.data))
-            .map_err(|e| CliError::runtime(e.to_string()))?;
+        if let Err(e) = stream.write_message(&Message::frame_record(fwd.data)) {
+            if let Some(peer_err) = stream.read_pending_error_message() {
+                return Err(CliError::runtime(peer_err));
+            }
+            return Err(CliError::runtime(e.to_string()));
+        }
         counters.output_bytes.fetch_add(fwd_len, Ordering::Relaxed);
         counters.items.fetch_add(1, Ordering::Relaxed);
         counters.volume.store(fwd.volume_seq, Ordering::Relaxed);
@@ -347,15 +374,20 @@ fn forward_volume_loop(
 }
 
 fn run(cli: Cli) -> Result<u8, CliError> {
+    let _ = cli.completions;
     let connect_addr = parse_endpoint(&cli.connect).map_err(|e| CliError::usage(e.to_string()))?;
     let source = cli.media.into_source();
+    if cli.eject && !matches!(source, MediaSource::Tape(_)) {
+        return Err(CliError::usage("--eject is only valid with --tape"));
+    }
     let render_mode = resolve_progress_mode(cli.progress.into(), false);
     let total_bytes = if render_mode == ProgressRenderMode::Disabled {
         None
     } else {
         spool_total_bytes(std::slice::from_ref(&source))
     };
-    let mut reader = RecordReader::open(&source).map_err(|e| CliError::runtime(e.to_string()))?;
+    let mut reader = RecordReader::open(&source)
+        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
     let mut stream =
         SocketStream::connect(&connect_addr).map_err(|e| CliError::runtime(e.to_string()))?;
 
@@ -378,6 +410,15 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     if let Some(ref mut p) = progress {
         p.stop();
     }
+    if cli.eject {
+        reader
+            .eject()
+            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+        write_diagnostic(&format!(
+            "neotape-read: ejected {}",
+            source.display_label()
+        ));
+    }
     write_diagnostic(&format!(
         "neotape-read: volume complete: forwarded_frames={record_count} filemarks={filemark_count}"
     ));
@@ -385,6 +426,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("neotape-read") {
+        return code;
+    }
     let cli = Cli::parse();
     run_cli("neotape-read", || run(cli))
 }

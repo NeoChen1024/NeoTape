@@ -8,17 +8,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use clap::Parser;
+use clap::{ArgAction, Parser};
 use neotape_cli::{
-    AtomicOutputWriter, CliError, CliProgressMode, EXIT_OK, current_utc_seconds,
-    parse_created_utc_cli, parse_size_arg, run_cli,
+    AtomicOutputWriter, CliError, CliProgressMode, CliShell, EXIT_OK, current_utc_seconds,
+    handle_completions_if_requested, parse_created_utc_cli, parse_size_arg, run_cli,
 };
 use neotape_core::common::{CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic};
 use neotape_core::format::encode_archive_name;
-use neotape_core::plan::DEFAULT_METADATA_BUFFER_BYTES;
-use neotape_pax::planner::{
-    DEFAULT_SLICE_SIZE_BYTES, PlanProgressState, PlanReporter, PlannerConfig, generate_plan,
-};
+use neotape_pax::planner::{PlanProgressState, PlanReporter, PlannerConfig, generate_plan};
 use neotape_pax::walker::{ScannedEntry, display_path};
 use neotape_session::progress::{
     PeriodicProgress, ProgressRenderMode, RateSampler, count_rate, fmt_seq_or_dash,
@@ -50,62 +47,92 @@ fn parse_io_threads(s: &str) -> Result<usize, String> {
 #[command(
     name = "neotape-plan",
     version,
-    about = "Scan source filesystem trees and emit a deterministic 1-based Plan v1 stream"
+    about = "Scan source filesystem trees and emit a deterministic 1-based Plan v1 stream",
+    after_help = "Examples:\n  neotape-plan -C /data -n backup-2026 --hash -j 4 -o backup.plan .\n  neotape-plan --slice-size 32G -o photos.plan /srv/photos"
 )]
 struct Cli {
     /// Output Plan v1 file path or `-` for stdout.
-    #[arg(short = 'o', long, value_name = "FILE|-", default_value = "-")]
+    #[arg(
+        short = 'o',
+        long,
+        value_name = "FILE|-",
+        default_value = "-",
+        help_heading = "Output Options"
+    )]
     output: PathBuf,
 
     /// Optional UTF-8 archive label recorded as `/archive_name/` (max 63 bytes).
-    #[arg(short = 'n', long, value_name = "NAME")]
+    #[arg(short = 'n', long, value_name = "NAME", help_heading = "Archive Metadata")]
     archive_name: Option<String>,
 
     /// Creation UTC timestamp recorded as `/created_utc/` (`EPOCH`, ISO-8601, or `none` to omit).
-    #[arg(long, value_name = "TIME", value_parser = parse_created_utc_cli)]
+    #[arg(
+        long,
+        value_name = "TIME",
+        value_parser = parse_created_utc_cli,
+        help_heading = "Archive Metadata"
+    )]
     created_utc: Option<i64>,
 
     /// Change working directory before scanning (recorded verbatim as `/chdir/`).
-    #[arg(short = 'C', long, value_name = "DIR")]
+    #[arg(short = 'C', long, value_name = "DIR", help_heading = "Traversal Options")]
     directory: Option<OsString>,
 
-    /// Target apparent byte size per slice (default `64G`).
+    /// Stay on the source filesystem during directory traversal.
+    #[arg(short = 'x', long, help_heading = "Traversal Options")]
+    one_file_system: bool,
+
+    /// Compute and record full-file BLAKE3 digests for regular files.
+    #[arg(long, help_heading = "Traversal Options")]
+    hash: bool,
+
+    /// Target apparent byte size per slice.
     #[arg(
         long,
         value_name = "SIZE",
-        default_value_t = DEFAULT_SLICE_SIZE_BYTES,
-        value_parser = parse_slice_size
+        default_value = "64G",
+        value_parser = parse_slice_size,
+        help_heading = "Performance & Buffers"
     )]
     slice_size: u64,
 
-    /// Metadata memory budget per slice for intra-slice hardlink grouping (default `256M`).
+    /// Metadata memory budget per slice for intra-slice hardlink grouping.
     #[arg(
         long,
         value_name = "SIZE",
-        default_value_t = DEFAULT_METADATA_BUFFER_BYTES,
-        value_parser = parse_metadata_buffer_size
+        default_value = "256M",
+        value_parser = parse_metadata_buffer_size,
+        help_heading = "Performance & Buffers"
     )]
     metadata_buffer_size: usize,
 
-    /// Compute and record full-file BLAKE3 digests for regular files.
-    #[arg(long)]
-    hash: bool,
-
-    /// Stay on the source filesystem during directory traversal.
-    #[arg(short = 'x', long)]
-    one_file_system: bool,
-
-    /// Number of parallel I/O worker threads for `lstat` and optional `--hash` (default `1`).
-    #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = parse_io_threads)]
+    /// Number of parallel I/O worker threads for `lstat` and optional `--hash`.
+    #[arg(
+        short = 'j',
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = parse_io_threads,
+        help_heading = "Performance & Buffers"
+    )]
     io_threads: usize,
 
-    /// Print every planned entry to stderr.
-    #[arg(short = 'v', long)]
-    verbose: bool,
+    /// Verbose diagnostics on stderr (`-v` per-slice summary, `-vv` per-entry details).
+    #[arg(short = 'v', long, action = ArgAction::Count, help_heading = "Output & Diagnostics")]
+    verbose: u8,
 
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
 
     /// Source file or directory paths to scan.
     #[arg(value_name = "PATH", required = true)]
@@ -176,6 +203,7 @@ fn start_plan_progress(
 }
 
 fn run(cli: &Cli) -> Result<u8, CliError> {
+    let _ = cli.completions;
     if let Some(ref name) = cli.archive_name {
         if name.is_empty() {
             return Err(CliError::usage("--archive-name must not be empty"));
@@ -256,6 +284,9 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("neotape-plan") {
+        return code;
+    }
     let cli = Cli::parse();
     run_cli("neotape-plan", || run(&cli))
 }

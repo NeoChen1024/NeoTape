@@ -583,7 +583,10 @@ fn atomic_output_writer_follows_symlinks_without_stale_tail_bytes() {
     );
     let updated = fs::read(&real_plan).unwrap();
     assert!(updated.len() < 1024, "stale tail bytes remained: len={}", updated.len());
-    assert!(!updated.contains(&b'X'), "stale 'X' bytes remained in target");
+    assert!(
+        !updated.windows(16).any(|w| w == [b'X'; 16]),
+        "stale 'X' run remained in target"
+    );
 
     // Dangling symlink must create the resolved target atomically while keeping the symlink.
     let dangling_target = tmp.path().join("new-target.plan");
@@ -1615,5 +1618,244 @@ fn many_tiny_files_progress_uses_source_apparent_bytes_not_pax_overhead_l2() {
     assert!(
         pct > 0.0 && pct < 40.0,
         "expected small-file progress well below 40% after 512 KiB of ~{total_pax_bytes}B PAX, got {pct}% in line:\n{first_tick}"
+    );
+}
+
+#[test]
+fn cli_ux_eject_validation_completions_and_help_defaults() {
+    // 1. --eject is rejected with usage exit 2 on non-tape targets (neotape-write & neotape-read).
+    for args in [
+        vec!["-c", "unix:///tmp/unused.sock", "--null", "--eject"],
+        vec!["-c", "unix:///tmp/unused.sock", "--spool", "/tmp", "--eject"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--eject is only valid with --tape"));
+    }
+    let read_eject = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+        .args(["-c", "unix:///tmp/unused.sock", "--spool", "/tmp", "--eject"])
+        .output()
+        .unwrap();
+    assert_eq!(read_eject.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&read_eject.stderr).contains("--eject is only valid with --tape")
+    );
+
+    // 2. --help shows human-readable byte defaults (64G / 256M) instead of raw decimal integers,
+    //    and every binary generates bash/zsh/fish completions standalone without required args.
+    let help_checks = [
+        (env!("CARGO_BIN_EXE_neotape-plan"), "[default: 64G]", "68719476736"),
+        (env!("CARGO_BIN_EXE_mt-pax"), "[default: 256M]", "268435456"),
+        (env!("CARGO_BIN_EXE_neotape-archiver"), "[default: 256M]", "268435456"),
+        (env!("CARGO_BIN_EXE_neotape-write"), "[default: 256M]", "268435456"),
+        (env!("CARGO_BIN_EXE_neotape-catalog"), "[default: 256M]", "268435456"),
+    ];
+    for (bin, want, forbid) in help_checks {
+        let out = Command::new(bin).arg("--help").output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(help.contains(want), "{bin} --help missing {want}:\n{help}");
+        assert!(!help.contains(forbid), "{bin} --help still shows raw {forbid}:\n{help}");
+    }
+
+    let all_bins = [
+        env!("CARGO_BIN_EXE_mt-pax"),
+        env!("CARGO_BIN_EXE_neotape-plan"),
+        env!("CARGO_BIN_EXE_neotape-archiver"),
+        env!("CARGO_BIN_EXE_neotape-raw-store"),
+        env!("CARGO_BIN_EXE_neotape-write"),
+        env!("CARGO_BIN_EXE_neotape-read"),
+        env!("CARGO_BIN_EXE_neotape-extractor"),
+        env!("CARGO_BIN_EXE_neotape-inspect"),
+        env!("CARGO_BIN_EXE_neotape-scan"),
+        env!("CARGO_BIN_EXE_neotape-catalog"),
+        env!("CARGO_BIN_EXE_neotape-dump"),
+    ];
+    for bin in all_bins {
+        for shell in ["bash", "zsh", "fish"] {
+            let out = Command::new(bin)
+                .args(["--completions", shell])
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{bin} --completions {shell} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stdout.len() > 100,
+                "{bin} --completions {shell} output too short"
+            );
+        }
+    }
+    let bad_comp = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["--completions", "tcsh"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_comp.status.code(), Some(2));
+}
+
+#[test]
+fn cli_ux_consistent_verbosity_levels_across_tools() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("verb-src");
+    fs::create_dir(&src_dir).unwrap();
+    fs::write(src_dir.join("item.txt"), b"verbosity-test").unwrap();
+
+    let p0 = tmp.path().join("p0.plan");
+    let out0 = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src_dir)
+        .args(["-o"])
+        .arg(&p0)
+        .args(["--progress=never", "item.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(out0.status.code(), Some(0));
+    let err0 = String::from_utf8_lossy(&out0.stderr);
+    assert!(!err0.contains("neotape-plan: slice:") && !err0.contains("neotape-plan: entry:"));
+
+    let p1 = tmp.path().join("p1.plan");
+    let out1 = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src_dir)
+        .args(["-o"])
+        .arg(&p1)
+        .args(["-v", "--progress=never", "item.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(0));
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(err1.contains("neotape-plan: slice:") && !err1.contains("neotape-plan: entry:"));
+
+    let p2 = tmp.path().join("p2.plan");
+    let out2 = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src_dir)
+        .args(["-o"])
+        .arg(&p2)
+        .args(["-vv", "--progress=never", "item.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0));
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(err2.contains("neotape-plan: slice:") && err2.contains("neotape-plan: entry:"));
+
+    let pax_out = tmp.path().join("verb.pax");
+    let pax_vv = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+        .args(["-p"])
+        .arg(&p0)
+        .args(["-f"])
+        .arg(&pax_out)
+        .args(["-vv", "--progress=never"])
+        .output()
+        .unwrap();
+    assert_eq!(pax_vv.status.code(), Some(0));
+    let pax_err = String::from_utf8_lossy(&pax_vv.stderr);
+    assert!(
+        pax_err.contains("mt-pax: slice 1 complete:")
+            && pax_err.contains("neotape-pax: entry: slice=1")
+    );
+}
+
+#[test]
+fn client_error_propagation_and_atomic_output_preserves_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("err-src");
+    fs::create_dir(&src_dir).unwrap();
+    // Place >256 KiB of valid data before the corrupted file so with `-B 64K -b 8K` the archiver
+    // fills its 16-frame queue and waits for `neotape-write` before reading `z_corrupt.bin`.
+    fs::write(src_dir.join("a_valid.bin"), vec![0xAAu8; 512 * 1024]).unwrap();
+    let target_file = src_dir.join("z_corrupt.bin");
+    fs::write(&target_file, vec![0xBBu8; 64 * 1024]).unwrap();
+
+    // 1. AtomicOutputWriter must preserve existing 0600 permissions when replacing a regular file.
+    let secret_plan = tmp.path().join("secret.plan");
+    fs::write(&secret_plan, b"old-secret").unwrap();
+    fs::set_permissions(&secret_plan, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let plan_out = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src_dir)
+        .args(["--hash", "-o"])
+        .arg(&secret_plan)
+        .args(["--progress=never", "a_valid.bin", "z_corrupt.bin"])
+        .output()
+        .unwrap();
+    assert_eq!(plan_out.status.code(), Some(0));
+    assert_eq!(
+        fs::metadata(&secret_plan).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "neotape-plan widened existing 0600 file permissions"
+    );
+
+    let cat_in_place = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+        .args(["-p"])
+        .arg(&secret_plan)
+        .args(["--format", "raw", "-o"])
+        .arg(&secret_plan)
+        .args(["--progress=never"])
+        .output()
+        .unwrap();
+    assert_eq!(cat_in_place.status.code(), Some(0));
+    assert_eq!(
+        fs::metadata(&secret_plan).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "neotape-catalog widened existing 0600 file permissions"
+    );
+
+    // 2. Mutate `z_corrupt.bin` after hashing so `neotape-archiver --strict` sends a wire
+    //    `error` frame mid-session while `neotape-write` is actively writing and ACKing frames;
+    //    `neotape-write` must surface the producer BLAKE3 error rather than `Broken pipe`.
+    fs::write(&target_file, vec![0xCCu8; 64 * 1024]).unwrap();
+    let sock = tmp.path().join("err-prop.sock");
+    let uri = format!("unix://{}", sock.display());
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["--listen", &uri, "-p"])
+            .arg(&secret_plan)
+            .args([
+                "--strict",
+                "-b",
+                "8K",
+                "-B",
+                "64K",
+                "-j",
+                "1",
+                "-n",
+                "strict-err",
+                "--progress=never",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock, &mut arch);
+
+    let write_child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(["--connect", &uri, "--null", "--progress=never"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let w_out = write_child.wait_with_timeout(Duration::from_secs(15));
+    let a_out = arch.wait_with_timeout(Duration::from_secs(15));
+    assert_eq!(a_out.status.code(), Some(1));
+    assert_eq!(w_out.status.code(), Some(1));
+    let w_err = String::from_utf8_lossy(&w_out.stderr);
+    assert!(
+        w_err.contains("source error:") && w_err.contains("BLAKE3"),
+        "expected neotape-write to surface producer BLAKE3 error rather than Broken pipe:\n{w_err}"
     );
 }

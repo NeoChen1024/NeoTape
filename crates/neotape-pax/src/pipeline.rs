@@ -52,6 +52,8 @@ pub struct PaxWriterOptions {
     pub output_buffer_size: usize,
     pub buffer_waterline_pct: u8,
     pub metadata_buffer_size: usize,
+    /// Verbosity level (`>= 2` emits per-entry trace lines to stderr).
+    pub verbose: u8,
 }
 
 impl Default for PaxWriterOptions {
@@ -67,6 +69,7 @@ impl Default for PaxWriterOptions {
             output_buffer_size: DEFAULT_PAX_BUFFER_BYTES,
             buffer_waterline_pct: 0,
             metadata_buffer_size: DEFAULT_METADATA_BUFFER_BYTES,
+            verbose: 0,
         }
     }
 }
@@ -1216,6 +1219,15 @@ impl<'a> SliceDriver<'a> {
     fn emit_plan_entry(&mut self, base_dir: &Path, entry: &PlanEntry) -> Result<(), PaxPipelineError> {
         self.ensure_slice(entry.slice)?;
         self.stats.walked_entries.fetch_add(1, Ordering::Relaxed);
+        if self.opts.verbose >= 2 {
+            neotape_core::common::write_diagnostic(&format!(
+                "neotape-pax: entry: slice={} kind={} size={} path={}",
+                entry.slice,
+                char::from(entry.kind.as_byte()),
+                entry.size,
+                escape_bytes_for_diagnostic(&entry.path)
+            ));
+        }
         let open_path = base_dir.join(OsStr::from_bytes(&entry.path));
         let meta = PaxEntryMeta::from(entry);
         let pipe = self.active.as_mut().expect("active slice");
@@ -1247,6 +1259,14 @@ impl<'a> SliceDriver<'a> {
     ) -> Result<(), PaxPipelineError> {
         self.ensure_slice(1)?;
         self.stats.walked_entries.fetch_add(1, Ordering::Relaxed);
+        if self.opts.verbose >= 2 {
+            neotape_core::common::write_diagnostic(&format!(
+                "neotape-pax: entry: slice=1 kind={} size={} path={}",
+                char::from(meta.kind.as_byte()),
+                meta.size,
+                escape_bytes_for_diagnostic(&meta.path)
+            ));
+        }
         let pipe = self.active.as_mut().expect("active slice");
         match meta.kind {
             PlanKind::Hardlink => pipe.enqueue_planned_hardlink(open_path, meta, false),

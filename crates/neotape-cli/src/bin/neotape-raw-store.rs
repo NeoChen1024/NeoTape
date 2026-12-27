@@ -9,9 +9,9 @@ use std::sync::atomic::Ordering;
 
 use clap::Parser;
 use neotape_cli::{
-    CliError, CliProgressMode, EXIT_OK, UidSalt, current_utc_seconds, load_optional_signer,
-    parse_block_size_kib_arg, parse_created_utc_cli, parse_uid_hex_arg, parse_uid_salt_arg,
-    resolve_archive_uid, run_cli,
+    CliError, CliProgressMode, CliShell, EXIT_OK, UidSalt, current_utc_seconds,
+    handle_completions_if_requested, load_optional_signer, parse_block_size_kib_arg,
+    parse_created_utc_cli, parse_uid_hex_arg, parse_uid_salt_arg, resolve_archive_uid, run_cli,
 };
 use neotape_core::common::hex_encode;
 use neotape_core::format::{ARCHIVE_UID_SIZE, ArchiveUid, PayloadKind};
@@ -36,45 +36,86 @@ fn parse_replay_window(s: &str) -> Result<u64, String> {
 #[command(
     name = "neotape-raw-store",
     version,
-    about = "Pack a raw byte stream into payload_raw NeoTape frames and serve to neotape-write"
+    about = "Pack a raw byte stream into payload_raw NeoTape frames and serve to neotape-write",
+    after_help = "Examples:\n  neotape-raw-store -l tcp://0.0.0.0:9000 -i disk.img -n disk-backup -k backup.sec\n  zfs send pool/ds@snap | neotape-raw-store -l unix:///tmp/raw.sock -n zfs-snap"
 )]
 struct Cli {
     /// Socket address to listen on (`tcp://host:port` or `unix:///path`).
-    #[arg(short = 'l', long, value_name = "ADDR", required = true)]
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "ADDR",
+        required = true,
+        help_heading = "Connection Options"
+    )]
     listen: String,
 
     /// Input file path or `-` for stdin.
-    #[arg(short = 'i', long, value_name = "FILE|-", default_value = "-")]
+    #[arg(
+        short = 'i',
+        long,
+        value_name = "FILE|-",
+        default_value = "-",
+        help_heading = "Input Options"
+    )]
     input: PathBuf,
 
-    /// NeoTape record block size (`4K` through `8M`, default `4M`).
+    /// NeoTape record block size (`4K` through `8M`).
     #[arg(
         short = 'b',
         long,
         value_name = "SIZE",
         default_value = "4M",
-        value_parser = parse_block_size_kib_arg
+        value_parser = parse_block_size_kib_arg,
+        help_heading = "Archive Options"
     )]
     block_size: u16,
 
     /// Human-readable UTF-8 archive label (max 63 bytes).
-    #[arg(short = 'n', long, value_name = "NAME", default_value = "raw")]
+    #[arg(
+        short = 'n',
+        long,
+        value_name = "NAME",
+        default_value = "raw",
+        help_heading = "Archive Options"
+    )]
     archive_name: String,
 
     /// Creation UTC timestamp (`EPOCH`, `YYYY-MM-DDTHH:MM:SSZ`, or `none`).
-    #[arg(long, value_name = "TIME", value_parser = parse_created_utc_cli)]
+    #[arg(
+        long,
+        value_name = "TIME",
+        value_parser = parse_created_utc_cli,
+        help_heading = "Archive Options"
+    )]
     created_utc: Option<i64>,
 
     /// Explicit 32-byte `archive_uid` (64 lowercase hex characters; conflicts with --uid-salt).
-    #[arg(long, value_name = "HEX64", value_parser = parse_uid_hex_arg, conflicts_with = "uid_salt")]
+    #[arg(
+        long,
+        value_name = "HEX64",
+        value_parser = parse_uid_hex_arg,
+        conflicts_with = "uid_salt",
+        help_heading = "Archive Options"
+    )]
     archive_uid: Option<ArchiveUid>,
 
     /// Deterministic salt for `archive_uid` derivation (`hex:<HEX>` or raw UTF-8).
-    #[arg(long, value_name = "STR", value_parser = parse_uid_salt_arg)]
+    #[arg(
+        long,
+        value_name = "STR",
+        value_parser = parse_uid_salt_arg,
+        help_heading = "Archive Options"
+    )]
     uid_salt: Option<UidSalt>,
 
     /// Optional parent `base_archive_uid` (64 lowercase hex characters) for dependent streams.
-    #[arg(long, value_name = "HEX64", value_parser = parse_uid_hex_arg)]
+    #[arg(
+        long,
+        value_name = "HEX64",
+        value_parser = parse_uid_hex_arg,
+        help_heading = "Archive Options"
+    )]
     base_archive_uid: Option<ArchiveUid>,
 
     /// Retained unacknowledged frames for multi-volume replay (`1..=1024`).
@@ -82,25 +123,40 @@ struct Cli {
         long,
         value_name = "N",
         default_value_t = 256,
-        value_parser = parse_replay_window
+        value_parser = parse_replay_window,
+        help_heading = "Performance & Buffers"
     )]
     replay_window: u64,
 
     /// Signify `.sec` key file to sign every frame and authenticate to writers.
-    #[arg(short = 'k', long, value_name = "FILE.sec")]
+    #[arg(
+        short = 'k',
+        long,
+        value_name = "FILE.sec",
+        help_heading = "Signing & Verification"
+    )]
     sign_key: Option<PathBuf>,
 
     /// Passphrase file unlocking an encrypted `--sign-key`.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", help_heading = "Signing & Verification")]
     sign_passphrase_file: Option<PathBuf>,
 
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
 
     /// Enable internal protocol debug diagnostics.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output & Diagnostics")]
     debug: bool,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
 }
 
 fn start_raw_store_progress(
@@ -172,6 +228,7 @@ fn produce_raw_stream(
 }
 
 fn run(cli: Cli) -> Result<u8, CliError> {
+    let _ = cli.completions;
     let listen_addr = parse_endpoint(&cli.listen).map_err(|e| CliError::usage(e.to_string()))?;
     let signer = load_optional_signer(
         cli.sign_key.as_deref(),
@@ -266,6 +323,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("neotape-raw-store") {
+        return code;
+    }
     let cli = Cli::parse();
     run_cli("neotape-raw-store", || run(cli))
 }

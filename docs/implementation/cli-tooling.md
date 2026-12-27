@@ -16,7 +16,7 @@ across all NeoTape tools:
 | --- | --- | --- | --- |
 | `-h` | `--help` | Print help text and exit 0. | All 11 |
 | `-V` | `--version` | Print version and exit 0. | All 11 |
-| `-v` | `--verbose` | Enable extra per-item or per-slice detail diagnostics on stderr. | `plan`, `mt-pax`, `archiver`, `scan`, `dump` |
+| `-v` | `--verbose` | Enable extra stderr detail (`-v` per slice/file, `-vv` per entry/record). | `plan`, `mt-pax`, `archiver`, `scan`, `dump` |
 | `-l` | `--listen` | Server socket address (`tcp://host:port` or `unix:///path`). | `archiver`, `raw-store`, `extractor` |
 | `-c` | `--connect` | Client socket address (`tcp://host:port` or `unix:///path`). | `write`, `read` |
 | `-i` | `--input` | Input regular file or `-` for stdin. | `raw-store` |
@@ -32,9 +32,12 @@ across all NeoTape tools:
 | `-B` | `--output-buffer-size` | Output buffer capacity. | `mt-pax`, `archiver`, `write` |
 
 All media selectors (`--tape`, `--spool`, `--null`), destructive modes,
-security flags, `--progress <auto|always|never>`, and advanced options are
-long-only. `--debug` enables internal protocol and validation diagnostics
-separately from `-v, --verbose`.
+security flags, `--progress <auto|always|never>`, `--completions <bash|zsh|fish>`,
+and advanced options are long-only. `--debug` enables internal protocol and
+validation diagnostics separately from `-v, --verbose`.
+
+Every tool accepts `--completions <bash|zsh|fish>` to print a shell completion
+script to stdout and exit `0` without requiring other options.
 
 ### Media and Socket Options
 
@@ -133,6 +136,8 @@ neotape-write --connect tcp://tapehost:9000 --null --max-volume-bytes 1T
 - `--tape <DEV>` | `--spool <DIR>` | `--null` (exactly one required).
 - `--erase` | `--append` | `--resume` (mutually exclusive; default refuses to
   overwrite non-empty media).
+- `--eject`: rewind and eject the tape cartridge (`MTOFFL`) after a completed
+  or full volume (`--tape` only).
 - `--skip-position-check`: bypass the media position check (requires
   `--resume`).
 - `--recovery-bundle <FILE.tar>`: write a BOT tar bundle before the first
@@ -308,7 +313,8 @@ Options:
 - `--slice-size <SIZE>` (default `64G`).
 - `--metadata-buffer-size <SIZE>` (default `256M`).
 - `--hash`: compute and record full-file BLAKE3 digests for regular files.
-- `-x, --one-file-system`, `-j, --io-threads <N>`, `-v, --verbose`.
+- `-x, --one-file-system`, `-j, --io-threads <N>`, `-v, --verbose` (repeatable:
+  `-v` per-slice summary, `-vv` per-entry details).
 - `<PATH>...` (required).
 
 ## Catalog Preview (`neotape-catalog`)
@@ -320,9 +326,10 @@ neotape-catalog --tape /dev/nst0 > home.plan
 # Read a multi-volume catalog in order:
 neotape-catalog --spool ./vol1 --spool ./vol2 > home.plan
 
-# Format entries or per-slice totals:
+# Format entries, per-slice totals, or streaming JSON:
 neotape-catalog --spool ./in --format list
 neotape-catalog --plan home.plan --format summary
+neotape-catalog --plan home.plan --format json -o catalog.json
 ```
 
 Reads the leading `ch_catalog` tape file from media (stopping at `END = 1`) or
@@ -333,7 +340,9 @@ carries a non-zero `base_archive_uid`.
 Options:
 - `--tape <DEV>` / `--spool <DIR>` (repeatable in volume order) |
   `-p, --plan <FILE>` (exactly one source mode required).
-- `--format <raw|list|summary>` (default `raw`).
+- `--format <raw|list|summary|json>` (default `raw`).
+- `--bytes`: show exact decimal byte counts instead of human-readable sizes in
+  `list` and `summary` formats.
 - `-o, --output <FILE|->` (default `-`).
 - `--metadata-buffer-size <SIZE>` (default `256M`).
 - `-k, --verify-key <FILE.pub>` (repeatable), `--require-signed` (media only).
@@ -374,6 +383,8 @@ keeps listening for the correct volume.
 
 - `--tape <DEV>` | `--spool <DIR>` (exactly one required).
 - `-c, --connect <tcp://|unix://>` (required).
+- `--eject`: rewind and eject the tape cartridge (`MTOFFL`) after reading the
+  volume (`--tape` only).
 - `--debug`.
 
 ## Inspect (`neotape-inspect`)
@@ -381,17 +392,25 @@ keeps listening for the correct volume.
 ```sh
 neotape-inspect --spool ./out
 neotape-inspect --tape /dev/nst0 -k trusted.pub --require-signed
+neotape-inspect --spool ./out --no-summary
+neotape-inspect --spool ./out --json
 ```
 
-Reads every record from the current medium position, prints a frame table, and
-enforces the full conformance rules from
-[04-validation.md](../spec/04-validation.md). Skips non-NeoTape prefix records
-(such as a BOT recovery bundle) without reporting an error. Emits a prominent
-stderr warning on non-zero `base_archive_uid`.
+Reads every record from the current medium position and enforces the full
+conformance rules from [04-validation.md](../spec/04-validation.md). By
+default, `neotape-inspect` prints the archive summary with human-readable sizes
+and allows inline stderr progress on a terminal. Pass `--no-summary` to print
+the per-frame table. Skips non-NeoTape prefix records (such as a BOT recovery
+bundle) without reporting an error. Emits a prominent stderr warning on
+non-zero `base_archive_uid`.
 
 Options:
 - `--tape <DEV>` | `--spool <DIR>` (exactly one required).
-- `-k, --verify-key <FILE.pub>` (repeatable), `--require-signed`, `--debug`.
+- `-k, --verify-key <FILE.pub>` (repeatable), `--require-signed`.
+- `--no-summary`: print the per-frame table (or include `frames` in `--json`).
+- `--bytes`: display exact raw byte counts instead of human-readable sizes.
+- `--json`: emit machine-readable JSON output.
+- `--debug`.
 
 ## Scan (`neotape-scan`)
 
@@ -404,13 +423,15 @@ neotape-scan --spool ./vol1 --spool ./vol2 --resume-output rebuilt.resume
 Reads only the first NeoTape frame of each tape file, deduplicates archives by
 `archive_uid`, and prints each discovered archive identity. With `-v`, also
 prints every tape file's first frame. With `--resume-output`, scans all records
-from global frame 1 across the ordered volumes to reconstruct a `.resume` file.
+from global frame 1 across the ordered volumes to reconstruct a `.resume` file;
+`-vv` also prints every validated frame.
 
 Options:
 - `--tape <DEV>` / `--spool <DIR>` (at least one required; multiple volumes
   require `--resume-output`).
 - `--resume-output <FILE>`.
-- `-v, --verbose`.
+- `-v, --verbose` (repeatable: `-v` per-tapefile, `-vv` per-frame in
+  `--resume-output`).
 
 ## Raw Tape Dump (`neotape-dump`)
 
@@ -425,7 +446,8 @@ parsing headers. The destination directory must be empty.
 Options:
 - `--tape <DEV>` (required).
 - `--spool <DIR>` (required).
-- `-v, --verbose`.
+- `-v, --verbose` (repeatable: `-v` per completed file, `-vv` per physical
+  record).
 
 ## Signing and Verification
 

@@ -11,12 +11,11 @@ use std::sync::Arc;
 
 use clap::{ArgAction, Parser};
 use neotape_cli::{
-    CliError, CliProgressMode, EXIT_OK, parse_size_arg, run_cli, start_pax_progress,
+    CliError, CliProgressMode, CliShell, EXIT_OK, handle_completions_if_requested, parse_size_arg,
+    run_cli, start_pax_progress,
 };
-use neotape_core::plan::{DEFAULT_METADATA_BUFFER_BYTES, validate_and_summarize_plan};
-use neotape_pax::pipeline::{
-    DEFAULT_PAX_BUFFER_BYTES, PaxProgressState, PaxSink, PaxWriterOptions, write_pax,
-};
+use neotape_core::plan::validate_and_summarize_plan;
+use neotape_pax::pipeline::{PaxProgressState, PaxSink, PaxWriterOptions, write_pax};
 use neotape_session::progress::{
     ProgressRenderMode, finish_progress_line, humanize_bytes, resolve_progress_mode,
     write_diagnostic,
@@ -58,67 +57,103 @@ fn parse_waterline(s: &str) -> Result<u8, String> {
 #[command(
     name = "mt-pax",
     version,
-    about = "Multi-threaded POSIX PAX archive writer supporting planned and unplanned sources"
+    about = "Multi-threaded POSIX PAX archive writer supporting planned and unplanned sources",
+    after_help = "Examples:\n  mt-pax -p backup.plan -f backup.pax -j 4\n  mt-pax -C /data -f - -j 4 . | zstd > backup.pax.zst"
 )]
 struct Cli {
     /// Output PAX file path or `-` for stdout (default `-`).
-    #[arg(short = 'f', long, value_name = "FILE|-", conflicts_with = "slice_output_prefix")]
+    #[arg(
+        short = 'f',
+        long,
+        value_name = "FILE|-",
+        conflicts_with = "slice_output_prefix",
+        help_heading = "Output Options"
+    )]
     file: Option<PathBuf>,
 
-    /// Plan v1 file path (disables positional sources).
-    #[arg(short = 'p', long, value_name = "FILE")]
-    plan: Option<PathBuf>,
-
     /// Per-slice output prefix (`<PREFIX>.<slice>.pax`, 1-based; requires --plan).
-    #[arg(long, value_name = "PREFIX", conflicts_with = "file")]
+    #[arg(
+        long,
+        value_name = "PREFIX",
+        conflicts_with = "file",
+        help_heading = "Output Options"
+    )]
     slice_output_prefix: Option<String>,
 
+    /// Plan v1 file path (disables positional sources).
+    #[arg(short = 'p', long, value_name = "FILE", help_heading = "Input Options")]
+    plan: Option<PathBuf>,
+
     /// Abort on any source open, read, size, or BLAKE3 mismatch (requires --plan).
-    #[arg(long)]
+    #[arg(long, help_heading = "Input Options")]
     strict: bool,
 
     /// Change working directory before reading sources.
-    #[arg(short = 'C', long, value_name = "DIR")]
+    #[arg(short = 'C', long, value_name = "DIR", help_heading = "Input Options")]
     directory: Option<OsString>,
 
     /// Stay on the source filesystem during unplanned traversal.
-    #[arg(short = 'x', long)]
+    #[arg(short = 'x', long, help_heading = "Input Options")]
     one_file_system: bool,
 
-    /// Number of parallel I/O worker threads (default `1`).
-    #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = parse_io_threads)]
+    /// Number of parallel I/O worker threads.
+    #[arg(
+        short = 'j',
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = parse_io_threads,
+        help_heading = "Performance & Buffers"
+    )]
     io_threads: usize,
 
-    /// Bounded output buffer capacity (default `256M`).
+    /// Bounded output buffer capacity.
     #[arg(
         short = 'B',
         long,
         value_name = "SIZE",
-        default_value_t = DEFAULT_PAX_BUFFER_BYTES,
-        value_parser = parse_output_buffer_size
+        default_value = "256M",
+        value_parser = parse_output_buffer_size,
+        help_heading = "Performance & Buffers"
     )]
     output_buffer_size: usize,
 
-    /// Output buffer fill waterline percentage (`0..=100`, default `0`).
-    #[arg(long, value_name = "PCT", default_value_t = 0, value_parser = parse_waterline)]
+    /// Output buffer fill waterline percentage (`0..=100`).
+    #[arg(
+        long,
+        value_name = "PCT",
+        default_value_t = 0,
+        value_parser = parse_waterline,
+        help_heading = "Performance & Buffers"
+    )]
     buffer_waterline: u8,
 
-    /// Per-slice hardlink-target metadata buffer size (default `256M`).
+    /// Per-slice hardlink-target metadata buffer size.
     #[arg(
         long,
         value_name = "SIZE",
-        default_value_t = DEFAULT_METADATA_BUFFER_BYTES,
-        value_parser = parse_metadata_buffer_size
+        default_value = "256M",
+        value_parser = parse_metadata_buffer_size,
+        help_heading = "Performance & Buffers"
     )]
     metadata_buffer_size: usize,
 
-    /// Enable verbose per-slice and lifecycle diagnostics on stderr (`-v`, `-vv`).
-    #[arg(short = 'v', long, action = ArgAction::Count)]
+    /// Verbose diagnostics on stderr (`-v` per-slice summary, `-vv` per-entry details).
+    #[arg(short = 'v', long, action = ArgAction::Count, help_heading = "Output & Diagnostics")]
     verbose: u8,
 
     /// Periodic 1-second progress display mode.
-    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliProgressMode::Auto,
+        help_heading = "Output & Diagnostics"
+    )]
     progress: CliProgressMode,
+
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", help_heading = "Output & Diagnostics")]
+    completions: Option<CliShell>,
 
     /// Source file or directory paths (required when `--plan` is omitted).
     #[arg(value_name = "PATH")]
@@ -243,6 +278,7 @@ fn validate_cli(cli: &Cli) -> Result<LocalOutputMode, CliError> {
 }
 
 fn run(cli: &Cli) -> Result<u8, CliError> {
+    let _ = cli.completions;
     let mode = validate_cli(cli)?;
     let stdout_output = matches!(mode, LocalOutputMode::Stdout);
     let render_mode = resolve_progress_mode(cli.progress.into(), stdout_output);
@@ -273,6 +309,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         output_buffer_size: cli.output_buffer_size,
         buffer_waterline_pct: cli.buffer_waterline,
         metadata_buffer_size: cli.metadata_buffer_size,
+        verbose: cli.verbose,
     };
 
     let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;
@@ -302,6 +339,9 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = handle_completions_if_requested::<Cli>("mt-pax") {
+        return code;
+    }
     let cli = Cli::parse();
     run_cli("mt-pax", || run(&cli))
 }

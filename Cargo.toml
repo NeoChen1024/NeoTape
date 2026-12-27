@@ -35,6 +35,7 @@ base64 = "0.23"
 bcrypt-pbkdf = "0.11"
 blake3 = "1.8"
 clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
 crossbeam-channel = "0.5"
 ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 getrandom = "0.4"
