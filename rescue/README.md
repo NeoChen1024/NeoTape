@@ -14,19 +14,28 @@ directory or in `rescue/`:
 make
 ```
 
-If `make` is not available, compile the binary directly with one offline
-command from the extracted bundle directory:
+By default, `make` enables runtime-dispatched BLAKE3 C SIMD intrinsics
+(`SSE2`/`SSE4.1`/`AVX2`/`AVX-512` on `x86_64`, `NEON` on `aarch64`) and a
+3-stage POSIX `pthread` pipeline (reader, verifier, writer) so restore keeps up
+with high-speed LTO drives.
+
+To build without SIMD or without `pthreads`, pass `PORTABLE=1` and/or
+`THREADS=0`:
 
 ```sh
-cc -O2 -std=c99 -Iblake3 \
+make PORTABLE=1 THREADS=0
+```
+
+If `make` is not available, compile a portable single-threaded binary directly
+with one offline command from the extracted bundle directory:
+
+```sh
+cc -O2 -std=c99 -Iblake3 -DNEOTAPE_RESCUE_NO_THREADS \
   -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 \
   -DBLAKE3_USE_NEON=0 \
   neotape_rescue.c blake3/blake3.c blake3/blake3_dispatch.c blake3/blake3_portable.c \
   -o neotape_rescue
 ```
-
-These preprocessor flags force the portable C99 BLAKE3 implementation and avoid
-architecture-specific assembly files.
 
 ## Restore from Tape
 
@@ -56,7 +65,9 @@ Set `LC_ALL=C.UTF-8` when you unpack with `bsdtar` so UTF-8 pathnames decode
 correctly in non-UTF-8 shells.
 
 If an archive spans multiple cartridges on one drive, `--prompt-next` pauses on
-`/dev/tty` at end-of-data so the operator can load the next cartridge.
+`/dev/tty` at end-of-data so the operator can load the next cartridge. Use
+`-B SIZE` (default `64M`, for example `-B 256M` on LTO-8/9) to adjust the
+total pipeline buffer budget, or `-B 0` to run synchronously on one thread.
 
 ## Restore from Spool Directories
 
@@ -96,8 +107,8 @@ Ed25519 signatures.
 ## Building the BOT Recovery Bundle
 
 From the NeoTape repository root, run `rescue/build_bundle.sh` to generate a
-POSIX pax tarball (`bot.tar`) that contains this tool, the portable BLAKE3 C
-files, and `docs/spec/*.md`:
+POSIX pax tarball (`bot.tar`) that contains this tool, the BLAKE3 C sources,
+and `docs/spec/*.md`:
 
 ```sh
 rescue/build_bundle.sh output/bot.tar

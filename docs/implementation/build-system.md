@@ -8,8 +8,8 @@ under `crates/`, paired with a standalone C99 rescue extractor under `rescue/`.
 - Rust toolchain supporting Edition 2024 (`cargo`, `rustc`, `clippy`).
 - Standard C99 compiler (`cc`), `make`, and `tar` for `rescue/` and BOT
   recovery bundle packaging.
-- Submodule `3rdparty/BLAKE3` for the portable C99 BLAKE3 sources bundled into
-  `rescue/`.
+- Submodule `3rdparty/BLAKE3` for the C99 BLAKE3 sources (portable + C SIMD
+  intrinsics) bundled into `rescue/`.
 - For integration tests and vector checks: `bsdtar`, GNU `tar`, `b3sum`,
   `mkfifo`, and Python 3.11+. OpenBSD `signify` (`signify-openbsd`) is needed
   only when regenerating or re-signing committed golden vectors.

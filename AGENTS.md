@@ -51,8 +51,9 @@ Release binaries live under `target/release/`. Use `cargo build --release
 - `crates/neotape-cli/`: 11 binaries parsed with `clap` (`OsString` for paths,
   unified exit codes `0`/`1`/`2`/`3`).
 - `rescue/`: standalone C99 `neotape_rescue.c` using `3rdparty/BLAKE3/c/`
-  portable C sources only. Keep it free of Cargo/Rust or non-POSIX
-  dependencies.
+  C sources (runtime-dispatched SIMD intrinsics + POSIX `pthreads` by default,
+  with `PORTABLE=1 THREADS=0` scalar fallback). Keep it free of Cargo/Rust or
+  non-POSIX dependencies.
 - Comments explain intent, invariants, or non-obvious control flow, not the
   next statement.
 

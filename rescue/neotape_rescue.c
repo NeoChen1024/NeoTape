@@ -7,9 +7,10 @@
  * suppression, non-interleaved channel ordering, and archive_end chain
  * verification, and writes verified ch_content bytes to stdout (or -o FILE).
  *
- * Dependencies: standard C99 + POSIX headers (+ <sys/mtio.h> on Linux) and the
- * portable BLAKE3 C implementation (blake3.c, blake3_dispatch.c,
- * blake3_portable.c).
+ * Dependencies: standard C99 + POSIX headers (+ <sys/mtio.h> on Linux,
+ * optional POSIX <pthread.h> unless -DNEOTAPE_RESCUE_NO_THREADS is set) and
+ * the BLAKE3 C implementation (blake3.c, blake3_dispatch.c, blake3_portable.c,
+ * plus optional C SIMD intrinsics files).
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -22,6 +23,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +32,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+#include <pthread.h>
+#endif
 
 #ifdef __linux__
 #include <sys/ioctl.h>
@@ -50,6 +56,10 @@
 #define NT_MAX_BLOCK_KIB 8192U
 #define NT_MAX_RECORD_SIZE (NT_MAX_BLOCK_KIB * 1024U)
 #define NT_MAX_REPLAY_WINDOW 1024U
+
+#define NT_DEFAULT_BUFFER_SIZE (64U * 1024U * 1024U)
+#define NT_MIN_BUFFER_SIZE (2U * 1024U * 1024U)
+#define NT_MAX_BUFFER_SIZE (UINT64_C(2) * 1024U * 1024U * 1024U)
 
 #define NT_HEADER_VERSION 1U
 
@@ -636,7 +646,8 @@ static bool can_accept_advisory_catalog_drop(const RescueState *st,
 }
 
 static bool process_neotape_record(RescueState *st, const uint8_t *rec,
-                                   size_t rec_len) {
+                                   size_t rec_len, size_t *content_len_out) {
+  *content_len_out = 0;
   FrameHeader hdr;
   uint8_t logical_hash[NT_HASH_SIZE];
   const char *integrity_err = NULL;
@@ -831,10 +842,7 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
       fprintf(stderr, "neotape_rescue: total_content_bytes overflow\n");
       return false;
     }
-    if (hdr.frame_payload_size > 0 &&
-        !write_all(st->out_fd, rec + NT_HEADER_SIZE, hdr.frame_payload_size)) {
-      return false;
-    }
+    *content_len_out = (size_t)hdr.frame_payload_size;
     st->total_content_bytes += hdr.frame_payload_size;
     st->content_frames++;
     chain_archive_digest(st->digest_chain, logical_hash);
@@ -881,6 +889,529 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
   st->next_global_seq++;
   st->phase = PHASE_CLOSED;
   return true;
+}
+
+/* ---- Zero-copy 3-stage POSIX pthread pipeline (Reader -> Verifier -> Writer) ---- */
+
+typedef struct Chunk {
+  struct Chunk *next;
+  uint8_t *buf;
+  size_t alloc_size;
+  size_t off;
+  size_t len;
+  bool is_barrier;
+} Chunk;
+
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+
+typedef struct {
+  pthread_mutex_t mu;
+  Chunk *free_head;
+  size_t count;
+  size_t max_count;
+} BufferPool;
+
+static void buffer_pool_init(BufferPool *pool, size_t max_count) {
+  pthread_mutex_init(&pool->mu, NULL);
+  pool->free_head = NULL;
+  pool->count = 0;
+  pool->max_count = max_count;
+}
+
+static void buffer_pool_destroy(BufferPool *pool) {
+  Chunk *cur = pool->free_head;
+  while (cur != NULL) {
+    Chunk *next = cur->next;
+    free(cur->buf);
+    free(cur);
+    cur = next;
+  }
+  pool->free_head = NULL;
+  pool->count = 0;
+  pthread_mutex_destroy(&pool->mu);
+}
+
+static Chunk *buffer_pool_acquire(BufferPool *pool, size_t wanted_size) {
+  Chunk *reused = NULL;
+  Chunk *discard = NULL;
+
+  pthread_mutex_lock(&pool->mu);
+  while (pool->free_head != NULL) {
+    Chunk *c = pool->free_head;
+    pool->free_head = c->next;
+    pool->count--;
+    c->next = NULL;
+    if (c->alloc_size == wanted_size) {
+      reused = c;
+      break;
+    }
+    c->next = discard;
+    discard = c;
+  }
+  pthread_mutex_unlock(&pool->mu);
+
+  while (discard != NULL) {
+    Chunk *next = discard->next;
+    free(discard->buf);
+    free(discard);
+    discard = next;
+  }
+
+  if (reused != NULL) {
+    reused->off = 0;
+    reused->len = 0;
+    reused->is_barrier = false;
+    return reused;
+  }
+
+  Chunk *c = malloc(sizeof(*c));
+  if (c == NULL) {
+    return NULL;
+  }
+  c->buf = malloc(wanted_size);
+  if (c->buf == NULL) {
+    free(c);
+    return NULL;
+  }
+  c->next = NULL;
+  c->alloc_size = wanted_size;
+  c->off = 0;
+  c->len = 0;
+  c->is_barrier = false;
+  return c;
+}
+
+static void buffer_pool_release(BufferPool *pool, Chunk *c) {
+  if (c == NULL) {
+    return;
+  }
+  if (c->is_barrier || c->buf == NULL) {
+    free(c->buf);
+    free(c);
+    return;
+  }
+  pthread_mutex_lock(&pool->mu);
+  if (pool->count < pool->max_count) {
+    c->next = pool->free_head;
+    pool->free_head = c;
+    pool->count++;
+    pthread_mutex_unlock(&pool->mu);
+    return;
+  }
+  pthread_mutex_unlock(&pool->mu);
+  free(c->buf);
+  free(c);
+}
+
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t not_empty;
+  pthread_cond_t not_full;
+  pthread_cond_t barrier_done;
+  Chunk *head;
+  Chunk *tail;
+  size_t queued_bytes;
+  size_t cap_bytes;
+  bool closed;
+  bool aborted;
+  bool barrier_pending;
+  bool closed_archive;
+  BufferPool *pool;
+} ByteQueue;
+
+static void byte_queue_init(ByteQueue *q, size_t cap_bytes, BufferPool *pool) {
+  memset(q, 0, sizeof(*q));
+  pthread_mutex_init(&q->mu, NULL);
+  pthread_cond_init(&q->not_empty, NULL);
+  pthread_cond_init(&q->not_full, NULL);
+  pthread_cond_init(&q->barrier_done, NULL);
+  q->cap_bytes = cap_bytes;
+  q->pool = pool;
+}
+
+static void byte_queue_release_list(BufferPool *pool, Chunk *list) {
+  while (list != NULL) {
+    Chunk *next = list->next;
+    list->next = NULL;
+    buffer_pool_release(pool, list);
+    list = next;
+  }
+}
+
+static void byte_queue_destroy(ByteQueue *q) {
+  byte_queue_release_list(q->pool, q->head);
+  q->head = NULL;
+  q->tail = NULL;
+  pthread_cond_destroy(&q->barrier_done);
+  pthread_cond_destroy(&q->not_full);
+  pthread_cond_destroy(&q->not_empty);
+  pthread_mutex_destroy(&q->mu);
+}
+
+static bool byte_queue_push(ByteQueue *q, Chunk *c) {
+  c->next = NULL;
+  pthread_mutex_lock(&q->mu);
+  /* Always allow at least 1 chunk when empty so a large record cannot deadlock a small cap. */
+  while (!q->closed && !q->aborted && q->head != NULL &&
+         q->queued_bytes + c->len > q->cap_bytes) {
+    pthread_cond_wait(&q->not_full, &q->mu);
+  }
+  if (q->closed || q->aborted) {
+    pthread_mutex_unlock(&q->mu);
+    buffer_pool_release(q->pool, c);
+    return false;
+  }
+  if (q->tail != NULL) {
+    q->tail->next = c;
+  } else {
+    q->head = c;
+  }
+  q->tail = c;
+  q->queued_bytes += c->len;
+  pthread_cond_signal(&q->not_empty);
+  pthread_mutex_unlock(&q->mu);
+  return true;
+}
+
+static Chunk *byte_queue_pop(ByteQueue *q) {
+  pthread_mutex_lock(&q->mu);
+  while (q->head == NULL && !q->closed && !q->aborted) {
+    pthread_cond_wait(&q->not_empty, &q->mu);
+  }
+  if (q->aborted || (q->head == NULL && q->closed)) {
+    pthread_mutex_unlock(&q->mu);
+    return NULL;
+  }
+  Chunk *c = q->head;
+  q->head = c->next;
+  if (q->head == NULL) {
+    q->tail = NULL;
+  }
+  c->next = NULL;
+  q->queued_bytes -= c->len;
+  pthread_cond_signal(&q->not_full);
+  pthread_mutex_unlock(&q->mu);
+  return c;
+}
+
+static void byte_queue_abort(ByteQueue *q) {
+  pthread_mutex_lock(&q->mu);
+  q->aborted = true;
+  Chunk *dropped = q->head;
+  q->head = NULL;
+  q->tail = NULL;
+  q->queued_bytes = 0;
+  q->barrier_pending = false;
+  pthread_cond_broadcast(&q->not_empty);
+  pthread_cond_broadcast(&q->not_full);
+  pthread_cond_broadcast(&q->barrier_done);
+  pthread_mutex_unlock(&q->mu);
+  /* Release outside q->mu so pool->mu is never nested under q->mu. */
+  byte_queue_release_list(q->pool, dropped);
+}
+
+static void byte_queue_close(ByteQueue *q) {
+  pthread_mutex_lock(&q->mu);
+  q->closed = true;
+  pthread_cond_broadcast(&q->not_empty);
+  pthread_cond_broadcast(&q->not_full);
+  pthread_cond_broadcast(&q->barrier_done);
+  pthread_mutex_unlock(&q->mu);
+}
+
+static void byte_queue_mark_archive_closed(ByteQueue *q) {
+  pthread_mutex_lock(&q->mu);
+  q->closed_archive = true;
+  q->closed = true;
+  q->barrier_pending = false;
+  Chunk *dropped = q->head;
+  q->head = NULL;
+  q->tail = NULL;
+  q->queued_bytes = 0;
+  pthread_cond_broadcast(&q->not_empty);
+  pthread_cond_broadcast(&q->not_full);
+  pthread_cond_broadcast(&q->barrier_done);
+  pthread_mutex_unlock(&q->mu);
+  byte_queue_release_list(q->pool, dropped);
+}
+
+static void byte_queue_finish_barrier(ByteQueue *q, bool archive_closed) {
+  pthread_mutex_lock(&q->mu);
+  q->closed_archive = archive_closed;
+  q->barrier_pending = false;
+  pthread_cond_broadcast(&q->barrier_done);
+  pthread_mutex_unlock(&q->mu);
+}
+
+static bool byte_queue_barrier(ByteQueue *q, bool *archive_closed_out) {
+  Chunk *b = calloc(1, sizeof(*b));
+  if (b == NULL) {
+    fprintf(stderr, "neotape_rescue: out of memory\n");
+    byte_queue_abort(q);
+    return false;
+  }
+  b->is_barrier = true;
+
+  pthread_mutex_lock(&q->mu);
+  if (q->aborted) {
+    pthread_mutex_unlock(&q->mu);
+    free(b);
+    return false;
+  }
+  if (q->closed) {
+    *archive_closed_out = q->closed_archive;
+    pthread_mutex_unlock(&q->mu);
+    free(b);
+    return true;
+  }
+  q->barrier_pending = true;
+  if (q->tail != NULL) {
+    q->tail->next = b;
+  } else {
+    q->head = b;
+  }
+  q->tail = b;
+  pthread_cond_signal(&q->not_empty);
+  while (q->barrier_pending && !q->aborted && !q->closed) {
+    pthread_cond_wait(&q->barrier_done, &q->mu);
+  }
+  *archive_closed_out = q->closed_archive;
+  bool ok = !q->aborted;
+  pthread_mutex_unlock(&q->mu);
+  return ok;
+}
+
+static bool byte_queue_should_stop(ByteQueue *q, bool *aborted_out) {
+  pthread_mutex_lock(&q->mu);
+  bool stop = q->closed || q->aborted;
+  if (aborted_out != NULL) {
+    *aborted_out = q->aborted;
+  }
+  pthread_mutex_unlock(&q->mu);
+  return stop;
+}
+
+#endif /* !NEOTAPE_RESCUE_NO_THREADS */
+
+typedef struct {
+  RescueState *st;
+  bool threaded;
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  BufferPool pool;
+  ByteQueue raw_q;
+  ByteQueue out_q;
+  pthread_t verifier_tid;
+  pthread_t writer_tid;
+  bool started;
+  bool verifier_failed;
+  bool writer_failed;
+#endif
+} RescuePipeline;
+
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+
+static void *writer_thread_main(void *arg) {
+  RescuePipeline *pipe = (RescuePipeline *)arg;
+  for (;;) {
+    Chunk *c = byte_queue_pop(&pipe->out_q);
+    if (c == NULL) {
+      break;
+    }
+    bool ok = write_all(pipe->st->out_fd, c->buf + c->off, c->len);
+    buffer_pool_release(&pipe->pool, c);
+    if (!ok) {
+      pipe->writer_failed = true;
+      byte_queue_abort(&pipe->out_q);
+      byte_queue_abort(&pipe->raw_q);
+      return NULL;
+    }
+  }
+  return NULL;
+}
+
+static void *verifier_thread_main(void *arg) {
+  RescuePipeline *pipe = (RescuePipeline *)arg;
+  for (;;) {
+    Chunk *c = byte_queue_pop(&pipe->raw_q);
+    if (c == NULL) {
+      break;
+    }
+    if (c->is_barrier) {
+      free(c);
+      byte_queue_finish_barrier(&pipe->raw_q, pipe->st->phase == PHASE_CLOSED);
+      continue;
+    }
+    size_t content_len = 0;
+    if (!process_neotape_record(pipe->st, c->buf, c->len, &content_len)) {
+      buffer_pool_release(&pipe->pool, c);
+      pipe->verifier_failed = true;
+      byte_queue_abort(&pipe->raw_q);
+      byte_queue_abort(&pipe->out_q);
+      return NULL;
+    }
+    if (content_len > 0) {
+      c->off = NT_HEADER_SIZE;
+      c->len = content_len;
+      if (!byte_queue_push(&pipe->out_q, c)) {
+        /* out_q was aborted by writer failure. */
+        pipe->verifier_failed = true;
+        byte_queue_abort(&pipe->raw_q);
+        return NULL;
+      }
+    } else {
+      buffer_pool_release(&pipe->pool, c);
+    }
+    if (pipe->st->phase == PHASE_CLOSED) {
+      byte_queue_mark_archive_closed(&pipe->raw_q);
+      break;
+    }
+  }
+  byte_queue_close(&pipe->out_q);
+  return NULL;
+}
+
+#endif /* !NEOTAPE_RESCUE_NO_THREADS */
+
+static bool pipeline_init(RescuePipeline *pipe, RescueState *st,
+                          size_t buffer_bytes) {
+  memset(pipe, 0, sizeof(*pipe));
+  pipe->st = st;
+#ifdef NEOTAPE_RESCUE_NO_THREADS
+  (void)buffer_bytes;
+  pipe->threaded = false;
+  return true;
+#else
+  if (buffer_bytes == 0) {
+    pipe->threaded = false;
+    return true;
+  }
+  size_t half = buffer_bytes / 2U;
+  if (half < 1024U * 1024U) {
+    half = 1024U * 1024U;
+  }
+  size_t max_pool = buffer_bytes / (256U * 1024U);
+  if (max_pool < 16U) {
+    max_pool = 16U;
+  } else if (max_pool > 512U) {
+    max_pool = 512U;
+  }
+  buffer_pool_init(&pipe->pool, max_pool);
+  byte_queue_init(&pipe->raw_q, half, &pipe->pool);
+  byte_queue_init(&pipe->out_q, half, &pipe->pool);
+
+  if (pthread_create(&pipe->writer_tid, NULL, writer_thread_main, pipe) != 0) {
+    fprintf(stderr, "neotape_rescue: failed to start writer thread\n");
+    byte_queue_destroy(&pipe->out_q);
+    byte_queue_destroy(&pipe->raw_q);
+    buffer_pool_destroy(&pipe->pool);
+    return false;
+  }
+  if (pthread_create(&pipe->verifier_tid, NULL, verifier_thread_main, pipe) !=
+      0) {
+    fprintf(stderr, "neotape_rescue: failed to start verifier thread\n");
+    byte_queue_abort(&pipe->out_q);
+    pthread_join(pipe->writer_tid, NULL);
+    byte_queue_destroy(&pipe->out_q);
+    byte_queue_destroy(&pipe->raw_q);
+    buffer_pool_destroy(&pipe->pool);
+    return false;
+  }
+  pipe->threaded = true;
+  pipe->started = true;
+  return true;
+#endif
+}
+
+static bool pipeline_should_stop(RescuePipeline *pipe, bool *aborted_out) {
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (pipe->threaded) {
+    return byte_queue_should_stop(&pipe->raw_q, aborted_out);
+  }
+#endif
+  if (aborted_out != NULL) {
+    *aborted_out = false;
+  }
+  return pipe->st->phase == PHASE_CLOSED;
+}
+
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+static Chunk *pipeline_acquire_chunk(RescuePipeline *pipe, size_t alloc_size) {
+  return buffer_pool_acquire(&pipe->pool, alloc_size);
+}
+
+static void pipeline_release_chunk(RescuePipeline *pipe, Chunk *c) {
+  buffer_pool_release(&pipe->pool, c);
+}
+
+static bool pipeline_submit_chunk(RescuePipeline *pipe, Chunk *c) {
+  if (!byte_queue_push(&pipe->raw_q, c)) {
+    bool aborted = false;
+    (void)byte_queue_should_stop(&pipe->raw_q, &aborted);
+    return !aborted;
+  }
+  return true;
+}
+#endif
+
+static bool pipeline_submit_copy(RescuePipeline *pipe, const uint8_t *data,
+                                 size_t len) {
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (pipe->threaded) {
+    Chunk *c = buffer_pool_acquire(&pipe->pool, len);
+    if (c == NULL) {
+      fprintf(stderr, "neotape_rescue: out of memory\n");
+      return false;
+    }
+    memcpy(c->buf, data, len);
+    c->len = len;
+    return pipeline_submit_chunk(pipe, c);
+  }
+#endif
+  size_t content_len = 0;
+  if (!process_neotape_record(pipe->st, data, len, &content_len)) {
+    return false;
+  }
+  if (content_len > 0 &&
+      !write_all(pipe->st->out_fd, data + NT_HEADER_SIZE, content_len)) {
+    return false;
+  }
+  return true;
+}
+
+static bool pipeline_volume_barrier(RescuePipeline *pipe,
+                                    bool *archive_closed_out) {
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (pipe->threaded) {
+    return byte_queue_barrier(&pipe->raw_q, archive_closed_out);
+  }
+#endif
+  *archive_closed_out = (pipe->st->phase == PHASE_CLOSED);
+  return true;
+}
+
+static bool pipeline_finish(RescuePipeline *pipe, bool reader_ok) {
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (!pipe->started) {
+    return reader_ok;
+  }
+  if (!reader_ok) {
+    byte_queue_abort(&pipe->raw_q);
+    byte_queue_abort(&pipe->out_q);
+  } else {
+    byte_queue_close(&pipe->raw_q);
+  }
+  pthread_join(pipe->verifier_tid, NULL);
+  pthread_join(pipe->writer_tid, NULL);
+  bool ok = reader_ok && !pipe->verifier_failed && !pipe->writer_failed;
+  byte_queue_destroy(&pipe->out_q);
+  byte_queue_destroy(&pipe->raw_q);
+  buffer_pool_destroy(&pipe->pool);
+  pipe->started = false;
+  return ok;
+#else
+  (void)pipe;
+  return reader_ok;
+#endif
 }
 
 /* ---- Spool directory backend (06-spool-dir.md) ---- */
@@ -955,7 +1486,13 @@ static bool read_full_or_eof(int fd, uint8_t *buf, size_t want,
   return true;
 }
 
-static bool read_spool_volume(RescueState *st, const char *dir_path,
+static bool is_archive_end_candidate(const uint8_t *rec, size_t len) {
+  return len >= NT_HEADER_SIZE &&
+         memcmp(rec, NT_MAGIC, sizeof(NT_MAGIC)) == 0 &&
+         rec[176] == NT_CH_ARCHIVE_END;
+}
+
+static bool read_spool_volume(RescuePipeline *pipe, const char *dir_path,
                               uint8_t *buf) {
   DIR *dp = opendir(dir_path);
   if (dp == NULL) {
@@ -1059,7 +1596,15 @@ static bool read_spool_volume(RescueState *st, const char *dir_path,
   size_t vol_block_size = 0;
   uint64_t skipped_prefix_files = 0;
 
-  for (size_t i = 0; ok && i < count && st->phase != PHASE_CLOSED; i++) {
+  for (size_t i = 0; ok && i < count; i++) {
+    bool aborted = false;
+    if (pipeline_should_stop(pipe, &aborted)) {
+      if (aborted) {
+        ok = false;
+      }
+      break;
+    }
+
     int fd = open(files[i].path, O_RDONLY);
     if (fd < 0) {
       fprintf(stderr, "neotape_rescue: open %s failed: %s\n", files[i].path,
@@ -1068,7 +1613,61 @@ static bool read_spool_volume(RescueState *st, const char *dir_path,
       break;
     }
 
-    while (ok && st->phase != PHASE_CLOSED) {
+    while (ok) {
+      if (pipeline_should_stop(pipe, &aborted)) {
+        if (aborted) {
+          ok = false;
+        }
+        break;
+      }
+
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+      if (saw_neotape_on_vol && pipe->threaded) {
+        Chunk *c = pipeline_acquire_chunk(pipe, vol_block_size);
+        if (c == NULL) {
+          fprintf(stderr, "neotape_rescue: out of memory\n");
+          ok = false;
+          break;
+        }
+        size_t got = 0;
+        if (!read_full_or_eof(fd, c->buf, vol_block_size, &got,
+                              files[i].path)) {
+          pipeline_release_chunk(pipe, c);
+          ok = false;
+          break;
+        }
+        if (got == 0) {
+          pipeline_release_chunk(pipe, c);
+          break;
+        }
+        if (got < vol_block_size) {
+          fprintf(stderr,
+                  "neotape_rescue: warning: ignoring partial record at the end "
+                  "of %s\n",
+                  files[i].name);
+          pipeline_release_chunk(pipe, c);
+          break;
+        }
+        bool maybe_end = is_archive_end_candidate(c->buf, vol_block_size);
+        c->len = vol_block_size;
+        if (!pipeline_submit_chunk(pipe, c)) {
+          ok = false;
+          break;
+        }
+        if (maybe_end) {
+          bool closed_now = false;
+          if (!pipeline_volume_barrier(pipe, &closed_now)) {
+            ok = false;
+            break;
+          }
+          if (closed_now) {
+            break;
+          }
+        }
+        continue;
+      }
+#endif
+
       size_t got = 0;
       if (!read_full_or_eof(fd, buf, NT_HEADER_SIZE, &got, files[i].path)) {
         ok = false;
@@ -1130,9 +1729,20 @@ static bool read_spool_volume(RescueState *st, const char *dir_path,
         break;
       }
 
-      if (!process_neotape_record(st, buf, vol_block_size)) {
+      bool maybe_end = is_archive_end_candidate(buf, vol_block_size);
+      if (!pipeline_submit_copy(pipe, buf, vol_block_size)) {
         ok = false;
         break;
+      }
+      if (maybe_end) {
+        bool closed_now = false;
+        if (!pipeline_volume_barrier(pipe, &closed_now)) {
+          ok = false;
+          break;
+        }
+        if (closed_now) {
+          break;
+        }
       }
     }
 
@@ -1160,7 +1770,7 @@ static bool tape_is_at_eod(int fd) {
 }
 #endif
 
-static bool read_tape_volume(RescueState *st, const char *dev_path,
+static bool read_tape_volume(RescuePipeline *pipe, const char *dev_path,
                              uint8_t *buf) {
   int fd = open(dev_path, O_RDONLY | O_NONBLOCK);
   if (fd < 0) {
@@ -1199,15 +1809,41 @@ static bool read_tape_volume(RescueState *st, const char *dev_path,
 
   bool ok = true;
   bool saw_neotape_on_vol = false;
+  size_t vol_block_size = 0;
   uint64_t skipped_prefix_records = 0;
   unsigned consecutive_eof = 0;
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  Chunk *reuse_chunk = NULL;
+#endif
 
-  while (ok && st->phase != PHASE_CLOSED) {
+  while (ok) {
+    bool aborted = false;
+    if (pipeline_should_stop(pipe, &aborted)) {
+      if (aborted) {
+        ok = false;
+      }
+      break;
+    }
+
+    uint8_t *dst = buf;
     size_t read_len =
-        (saw_neotape_on_vol && st->archive_record_size > 0)
-            ? st->archive_record_size
-            : NT_MAX_RECORD_SIZE;
-    ssize_t n = read(fd, buf, read_len);
+        (vol_block_size > 0) ? vol_block_size : NT_MAX_RECORD_SIZE;
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+    if (vol_block_size > 0 && pipe->threaded) {
+      if (reuse_chunk == NULL) {
+        reuse_chunk = pipeline_acquire_chunk(pipe, vol_block_size);
+        if (reuse_chunk == NULL) {
+          fprintf(stderr, "neotape_rescue: out of memory\n");
+          ok = false;
+          break;
+        }
+      }
+      dst = reuse_chunk->buf;
+      read_len = vol_block_size;
+    }
+#endif
+
+    ssize_t n = read(fd, dst, read_len);
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -1239,11 +1875,18 @@ static bool read_tape_volume(RescueState *st, const char *dev_path,
     size_t rec_len = (size_t)n;
     if (!saw_neotape_on_vol) {
       if (rec_len < sizeof(NT_MAGIC) ||
-          memcmp(buf, NT_MAGIC, sizeof(NT_MAGIC)) != 0) {
+          memcmp(dst, NT_MAGIC, sizeof(NT_MAGIC)) != 0) {
         skipped_prefix_records++;
         continue;
       }
       saw_neotape_on_vol = true;
+      if (rec_len >= NT_HEADER_SIZE) {
+        uint16_t kib = read_le16(dst + 10);
+        if (kib >= NT_MIN_BLOCK_KIB && kib <= NT_MAX_BLOCK_KIB &&
+            rec_len == (size_t)kib * 1024U) {
+          vol_block_size = rec_len;
+        }
+      }
       if (skipped_prefix_records > 0) {
         fprintf(stderr,
                 "neotape_rescue: skipped %" PRIu64
@@ -1252,14 +1895,99 @@ static bool read_tape_volume(RescueState *st, const char *dev_path,
       }
     }
 
-    if (!process_neotape_record(st, buf, rec_len)) {
+    bool maybe_end = is_archive_end_candidate(dst, rec_len);
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+    if (reuse_chunk != NULL) {
+      Chunk *c = reuse_chunk;
+      reuse_chunk = NULL;
+      c->len = rec_len;
+      if (!pipeline_submit_chunk(pipe, c)) {
+        ok = false;
+        break;
+      }
+      if (maybe_end) {
+        bool closed_now = false;
+        if (!pipeline_volume_barrier(pipe, &closed_now)) {
+          ok = false;
+          break;
+        }
+        if (closed_now) {
+          break;
+        }
+      }
+      continue;
+    }
+#endif
+
+    if (!pipeline_submit_copy(pipe, dst, rec_len)) {
       ok = false;
       break;
     }
+    if (maybe_end) {
+      bool closed_now = false;
+      if (!pipeline_volume_barrier(pipe, &closed_now)) {
+        ok = false;
+        break;
+      }
+      if (closed_now) {
+        break;
+      }
+    }
   }
 
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (reuse_chunk != NULL) {
+    pipeline_release_chunk(pipe, reuse_chunk);
+  }
+#endif
   close(fd);
   return ok;
+}
+
+static bool parse_buffer_size(const char *s, size_t *out) {
+  if (s == NULL || s[0] == '\0') {
+    return false;
+  }
+  uint64_t val = 0;
+  size_t i = 0;
+  while (s[i] >= '0' && s[i] <= '9') {
+    uint64_t digit = (uint64_t)(s[i] - '0');
+    if (val > (UINT64_MAX - digit) / 10U) {
+      return false;
+    }
+    val = val * 10U + digit;
+    i++;
+  }
+  if (i == 0) {
+    return false;
+  }
+  uint64_t mult = 1U;
+  if (s[i] != '\0') {
+    if (s[i + 1] != '\0') {
+      return false;
+    }
+    char u = ascii_upper(s[i]);
+    if (u == 'K') {
+      mult = 1024U;
+    } else if (u == 'M') {
+      mult = 1024U * 1024U;
+    } else if (u == 'G') {
+      mult = 1024U * 1024U * 1024U;
+    } else {
+      return false;
+    }
+  }
+  if (val > UINT64_MAX / mult) {
+    return false;
+  }
+  uint64_t total = val * mult;
+  if (total > SIZE_MAX ||
+      (total != 0 &&
+       (total < NT_MIN_BUFFER_SIZE || total > NT_MAX_BUFFER_SIZE))) {
+    return false;
+  }
+  *out = (size_t)total;
+  return true;
 }
 
 static bool prompt_next_cartridge(const char *dev_path) {
@@ -1308,18 +2036,21 @@ static void print_usage(FILE *out) {
       "to stderr.\n"
       "\n"
       "Options:\n"
-      "  --tape DEV       Read one volume from a tape device (repeatable, "
+      "  --tape DEV           Read one volume from a tape device (repeatable, "
       "in volume order)\n"
-      "  --spool DIR      Read one volume from a spool directory (repeatable, "
-      "in volume order)\n"
-      "  --prompt-next    Prompt on /dev/tty to load the next cartridge into "
-      "the last --tape\n"
-      "                   device if the archive has not reached archive_end\n"
-      "  --strict         Reject damaged ch_catalog frames instead of "
+      "  --spool DIR          Read one volume from a spool directory "
+      "(repeatable, in volume order)\n"
+      "  --prompt-next        Prompt on /dev/tty to load the next cartridge "
+      "into the last --tape\n"
+      "                       device if the archive has not reached "
+      "archive_end\n"
+      "  --strict             Reject damaged ch_catalog frames instead of "
       "downgrading them\n"
-      "  -o, --output F   Write verified ch_content to F instead of stdout "
-      "('-' = stdout)\n"
-      "  -h, --help       Show this help text and exit 0\n");
+      "  -B, --buffer-size S  Total pipeline buffer size (`2M`..`2G`, default "
+      "`64M`, `0` = single-threaded)\n"
+      "  -o, --output F       Write verified ch_content to F instead of "
+      "stdout ('-' = stdout)\n"
+      "  -h, --help           Show this help text and exit 0\n");
 }
 
 int main(int argc, char **argv) {
@@ -1329,6 +2060,7 @@ int main(int argc, char **argv) {
   const char *output_path = NULL;
   bool prompt_next = false;
   bool strict = false;
+  size_t buffer_bytes = NT_DEFAULT_BUFFER_SIZE;
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
@@ -1361,6 +2093,18 @@ int main(int argc, char **argv) {
       prompt_next = true;
     } else if (strcmp(arg, "--strict") == 0) {
       strict = true;
+    } else if (strcmp(arg, "-B") == 0 || strcmp(arg, "--buffer-size") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "neotape_rescue: %s requires a value\n", arg);
+        free(volumes);
+        return 2;
+      }
+      if (!parse_buffer_size(argv[++i], &buffer_bytes)) {
+        fprintf(stderr,
+                "neotape_rescue: invalid --buffer-size (expected 0 or 2M..2G)\n");
+        free(volumes);
+        return 2;
+      }
     } else if (strcmp(arg, "-o") == 0 || strcmp(arg, "--output") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "neotape_rescue: %s requires a value\n", arg);
@@ -1392,6 +2136,8 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+  signal(SIGPIPE, SIG_IGN);
+
   int out_fd = STDOUT_FILENO;
   bool close_out = false;
   if (output_path != NULL && strcmp(output_path, "-") != 0) {
@@ -1418,24 +2164,43 @@ int main(int argc, char **argv) {
   RescueState st;
   rescue_state_init(&st, out_fd, strict);
 
+  RescuePipeline pipe;
+  if (!pipeline_init(&pipe, &st, buffer_bytes)) {
+    if (close_out) {
+      close(out_fd);
+    }
+    free(buf);
+    free(volumes);
+    return 1;
+  }
+
   bool ok = true;
-  for (size_t i = 0; ok && i < vol_count && st.phase != PHASE_CLOSED; i++) {
+  bool archive_closed = false;
+  for (size_t i = 0; ok && i < vol_count && !archive_closed; i++) {
     if (volumes[i].kind == VOL_TAPE) {
-      ok = read_tape_volume(&st, volumes[i].path, buf);
+      ok = read_tape_volume(&pipe, volumes[i].path, buf);
     } else {
-      ok = read_spool_volume(&st, volumes[i].path, buf);
+      ok = read_spool_volume(&pipe, volumes[i].path, buf);
+    }
+    if (ok) {
+      ok = pipeline_volume_barrier(&pipe, &archive_closed);
     }
   }
 
-  while (ok && prompt_next && st.phase != PHASE_CLOSED) {
+  while (ok && prompt_next && !archive_closed) {
     const char *dev = volumes[vol_count - 1].path;
     if (!prompt_next_cartridge(dev)) {
       fprintf(stderr, "neotape_rescue: aborted before archive_end\n");
       ok = false;
       break;
     }
-    ok = read_tape_volume(&st, dev, buf);
+    ok = read_tape_volume(&pipe, dev, buf);
+    if (ok) {
+      ok = pipeline_volume_barrier(&pipe, &archive_closed);
+    }
   }
+
+  ok = pipeline_finish(&pipe, ok);
 
   if (ok && st.phase != PHASE_CLOSED) {
     fprintf(stderr,

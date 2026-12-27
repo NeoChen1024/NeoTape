@@ -13,12 +13,12 @@ toolchain:
 - The **main Rust workspace** provides the day-to-day CLI tools, multi-threaded
   archiving, signing, catalog inspection, and socket pipelines.
 - The **minimal C99 rescue extractor** (`rescue/neotape_rescue.c`) requires
-  only a standard C99 compiler and the bundled portable BLAKE3 C files from
-  `3rdparty/BLAKE3/c/`. An operator can compile it decades later on an offline
-  host with a single `cc -O2` command (passing the portable BLAKE3 feature
-  macros `-DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2
-  -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0`, or using the bundled `Makefile`) and
-  pipe raw `ch_content` directly into `tar` or `bsdtar`.
+  only a standard C99 compiler and the bundled BLAKE3 C files from
+  `3rdparty/BLAKE3/c/`. Running `make` enables runtime-dispatched BLAKE3 C SIMD
+  intrinsics and a 3-stage POSIX `pthread` pipeline to match LTO streaming
+  rates, while `make PORTABLE=1 THREADS=0` (or one offline `cc -O2 -std=c99`
+  command with `-DNEOTAPE_RESCUE_NO_THREADS` and portable BLAKE3 macros) builds
+  a zero-SIMD, single-threaded fallback decades later.
 
 ## Scope of `rescue/neotape_rescue.c`
 
@@ -63,9 +63,10 @@ The bundle builder (`rescue/build_bundle.sh`) creates a POSIX pax tar archive
 
 - `neotape_rescue.c`, `Makefile`, and `README.md` (documenting the exact
   portable `cc -O2` command, BLAKE3 flags, and UTF-8 locale note for `bsdtar`)
-- Portable C sources copied from `3rdparty/BLAKE3/c/` into `blake3/`
-  (`blake3.c`, `blake3_dispatch.c`, `blake3_portable.c`, `blake3.h`,
-  `blake3_impl.h`)
+- BLAKE3 C sources copied from `3rdparty/BLAKE3/c/` into `blake3/`
+  (`blake3.c`, `blake3_dispatch.c`, `blake3_portable.c`, `blake3_sse2.c`,
+  `blake3_sse41.c`, `blake3_avx2.c`, `blake3_avx512.c`, `blake3_neon.c`,
+  `blake3.h`, `blake3_impl.h`)
 - Normative format specification documents copied from `docs/spec/` into
   `spec/`
 

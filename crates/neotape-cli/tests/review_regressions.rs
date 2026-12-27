@@ -341,33 +341,16 @@ fn c99_rescue_default_advisory_catalog_exception_and_strict_mode() {
         .unwrap();
     assert_eq!(unpack.status.code(), Some(0));
     let bundle_dir = extract_dir.join("neotape-rescue");
-    let compile = Command::new("cc")
+    let compile = Command::new("make")
         .current_dir(&bundle_dir)
-        .args([
-            "-O2",
-            "-std=c99",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Iblake3",
-            "-DBLAKE3_NO_SSE2",
-            "-DBLAKE3_NO_SSE41",
-            "-DBLAKE3_NO_AVX2",
-            "-DBLAKE3_NO_AVX512",
-            "-DBLAKE3_USE_NEON=0",
-            "neotape_rescue.c",
-            "blake3/blake3.c",
-            "blake3/blake3_dispatch.c",
-            "blake3/blake3_portable.c",
-            "-o",
-            "neotape_rescue",
-        ])
+        .arg("CFLAGS=-O2 -Werror")
         .output()
         .unwrap();
     assert_eq!(
         compile.status.code(),
         Some(0),
-        "cc failed:\n{}",
+        "make failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&compile.stdout),
         String::from_utf8_lossy(&compile.stderr)
     );
     let rescue_bin = bundle_dir.join("neotape_rescue");
@@ -384,30 +367,38 @@ fn c99_rescue_default_advisory_catalog_exception_and_strict_mode() {
     fs::write(spool.join("NT000001.NTS"), &f2).unwrap();
     fs::write(spool.join("NT000002.NTS"), &f3).unwrap();
 
-    let lenient = Command::new(&rescue_bin)
-        .args(["--spool"])
-        .arg(&spool)
-        .output()
-        .unwrap();
-    assert_eq!(
-        lenient.status.code(),
-        Some(0),
-        "default lenient mode failed:\n{}",
-        String::from_utf8_lossy(&lenient.stderr)
-    );
-    let lenient_err = String::from_utf8_lossy(&lenient.stderr);
-    assert!(lenient_err.contains("downgraded advisory ch_catalog"));
-    assert!(lenient_err.contains("archive_digest mismatch downgraded"));
-    let f2_len = u32::from_le_bytes(f2[180..184].try_into().unwrap()) as usize;
-    assert_eq!(lenient.stdout, f2[512..512 + f2_len]);
+    for extra in [&[][..], &["-B", "0"][..]] {
+        let lenient = Command::new(&rescue_bin)
+            .args(extra)
+            .args(["--spool"])
+            .arg(&spool)
+            .output()
+            .unwrap();
+        assert_eq!(
+            lenient.status.code(),
+            Some(0),
+            "default lenient mode ({extra:?}) failed:\n{}",
+            String::from_utf8_lossy(&lenient.stderr)
+        );
+        let lenient_err = String::from_utf8_lossy(&lenient.stderr);
+        assert!(lenient_err.contains("downgraded advisory ch_catalog"));
+        assert!(lenient_err.contains("archive_digest mismatch downgraded"));
+        let f2_len = u32::from_le_bytes(f2[180..184].try_into().unwrap()) as usize;
+        assert_eq!(lenient.stdout, f2[512..512 + f2_len]);
 
-    let strict = Command::new(&rescue_bin)
-        .args(["--strict", "--spool"])
-        .arg(&spool)
-        .output()
-        .unwrap();
-    assert_eq!(strict.status.code(), Some(1), "--strict must reject damaged catalog");
-    assert!(String::from_utf8_lossy(&strict.stderr).contains("frame_hash mismatch"));
+        let strict = Command::new(&rescue_bin)
+            .args(extra)
+            .args(["--strict", "--spool"])
+            .arg(&spool)
+            .output()
+            .unwrap();
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
+            "--strict ({extra:?}) must reject damaged catalog"
+        );
+        assert!(String::from_utf8_lossy(&strict.stderr).contains("frame_hash mismatch"));
+    }
 }
 
 #[test]

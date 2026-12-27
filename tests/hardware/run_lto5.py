@@ -547,11 +547,7 @@ def main():
                         f"rm -rf {shlex.quote(bot_work)} && mkdir -p {shlex.quote(bot_work)} && "
                         f"tar -b 512 -xf {shlex.quote(opts.device)} -C {shlex.quote(bot_work)} && "
                         f"cd {shlex.quote(bot_work)}/neotape-rescue && "
-                        "cc -O2 -std=c99 -Wall -Wextra -Werror -Iblake3 "
-                        "-DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 "
-                        "-DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0 "
-                        "neotape_rescue.c blake3/blake3.c blake3/blake3_dispatch.c "
-                        "blake3/blake3_portable.c -o neotape_rescue && "
+                        "make CFLAGS='-O2 -Werror' && "
                         "./neotape_rescue --help"
                     )
                     if remote:

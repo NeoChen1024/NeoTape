@@ -102,9 +102,8 @@ fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-/// Build `bot.tar` via `rescue/build_bundle.sh`, extract it into `extract_dir`,
-/// and compile `neotape_rescue` using the exact documented offline portable C99 command.
-fn build_and_compile_rescue_from_bundle(tar_path: &Path, extract_dir: &Path) -> PathBuf {
+/// Build `bot.tar` via `rescue/build_bundle.sh` and extract it into `extract_dir`.
+fn build_and_extract_rescue_bundle(tar_path: &Path, extract_dir: &Path) -> PathBuf {
     let script = repo_root().join("rescue/build_bundle.sh");
     let build = Command::new(&script)
         .arg(tar_path)
@@ -131,8 +130,32 @@ fn build_and_compile_rescue_from_bundle(tar_path: &Path, extract_dir: &Path) -> 
         "tar -xf failed: {}",
         String::from_utf8_lossy(&unpack.stderr)
     );
+    extract_dir.join("neotape-rescue")
+}
 
-    let bundle_dir = extract_dir.join("neotape-rescue");
+/// Build `bot.tar`, extract it, and compile the default SIMD + 3-stage pthread
+/// `neotape_rescue` binary via `make`.
+fn build_and_make_rescue_from_bundle(tar_path: &Path, extract_dir: &Path) -> PathBuf {
+    let bundle_dir = build_and_extract_rescue_bundle(tar_path, extract_dir);
+    let make = Command::new("make")
+        .current_dir(&bundle_dir)
+        .arg("CFLAGS=-O2 -Werror")
+        .output()
+        .expect("make neotape_rescue");
+    assert_eq!(
+        make.status.code(),
+        Some(0),
+        "make failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&make.stdout),
+        String::from_utf8_lossy(&make.stderr)
+    );
+    bundle_dir.join("neotape_rescue")
+}
+
+/// Build `bot.tar`, extract it, and compile `neotape_rescue` using the exact
+/// documented zero-SIMD, zero-pthread single-line offline C99 command.
+fn build_and_compile_portable_rescue_from_bundle(tar_path: &Path, extract_dir: &Path) -> PathBuf {
+    let bundle_dir = build_and_extract_rescue_bundle(tar_path, extract_dir);
     let bin_path = bundle_dir.join("neotape_rescue");
     let compile = Command::new("cc")
         .current_dir(&bundle_dir)
@@ -143,6 +166,7 @@ fn build_and_compile_rescue_from_bundle(tar_path: &Path, extract_dir: &Path) -> 
             "-Wextra",
             "-Werror",
             "-Iblake3",
+            "-DNEOTAPE_RESCUE_NO_THREADS",
             "-DBLAKE3_NO_SSE2",
             "-DBLAKE3_NO_SSE41",
             "-DBLAKE3_NO_AVX2",
@@ -306,8 +330,7 @@ fn raw_store_multi_volume_signed_lost_ack_replay_and_bot_bundle_roundtrip() {
     fs::write(&source_file, &source_bytes).unwrap();
 
     let bot_tar = tmp.path().join("bot.tar");
-    let rescue_bin =
-        build_and_compile_rescue_from_bundle(&bot_tar, &tmp.path().join("rescue-build"));
+    let rescue_bin = build_and_make_rescue_from_bundle(&bot_tar, &tmp.path().join("rescue-build"));
     let bot_size = fs::metadata(&bot_tar).unwrap().len();
 
     let base_uid_hex = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
@@ -750,9 +773,11 @@ fn verify_resumed_outputs(
     assert_eq!(fs::read(&out_content).unwrap(), content_bytes);
     assert_eq!(fs::read(&out_catalog).unwrap(), catalog_bytes);
 
-    // Also restore via C99 neotape_rescue: must skip ch_catalog, verify chain, emit only content!
+    // Also restore via portable single-line C99 neotape_rescue (zero SIMD, zero pthread):
+    // must skip ch_catalog, verify chain, emit only content!
     let bot_tar = work.join("bot.tar");
-    let rescue_bin = build_and_compile_rescue_from_bundle(&bot_tar, &work.join("c99"));
+    let rescue_bin =
+        build_and_compile_portable_rescue_from_bundle(&bot_tar, &work.join("c99-portable"));
     let c99_out_file = work.join("c99_content.bin");
     let c99 = Command::new(&rescue_bin)
         .args(["--spool"])
@@ -787,7 +812,7 @@ fn verify_resumed_outputs(
 fn c99_rescue_verifies_golden_archives_and_rejects_truncated_and_negative_frames() {
     let tmp = TempDir::new().unwrap();
     let bot_tar = tmp.path().join("bot.tar");
-    let rescue_bin = build_and_compile_rescue_from_bundle(&bot_tar, &tmp.path().join("c99"));
+    let rescue_bin = build_and_make_rescue_from_bundle(&bot_tar, &tmp.path().join("c99"));
 
     // 1. Independent Python golden archive: catalog + content + vol-2 replay + archive_end.
     let golden_spool = tmp.path().join("golden-unsigned");
@@ -894,4 +919,115 @@ fn c99_rescue_verifies_golden_archives_and_rejects_truncated_and_negative_frames
         );
     }
     assert_eq!(neg_count, 36, "expected all 36 negative golden vectors");
+}
+
+#[test]
+fn c99_rescue_pipeline_buffer_modes_trailing_archive_and_epipe() {
+    let tmp = TempDir::new().unwrap();
+    let bot_tar = tmp.path().join("bot.tar");
+    let rescue_bin = build_and_make_rescue_from_bundle(&bot_tar, &tmp.path().join("c99"));
+
+    // 1. Multi-file golden archive followed by a corrupt trailing NT000003.NTS after archive_end:
+    //    both default threaded mode, tight -B 2M, and synchronous -B 0 must stop at archive_end.
+    let multi_spool = tmp.path().join("multi-archive-spool");
+    fs::create_dir_all(&multi_spool).unwrap();
+    fs::copy(
+        golden_dir().join("unsigned_f1_catalog.bin"),
+        multi_spool.join("NT000000.NTS"),
+    )
+    .unwrap();
+    fs::copy(
+        golden_dir().join("unsigned_f2_content.bin"),
+        multi_spool.join("NT000001.NTS"),
+    )
+    .unwrap();
+    fs::copy(
+        golden_dir().join("unsigned_f3_end.bin"),
+        multi_spool.join("NT000002.NTS"),
+    )
+    .unwrap();
+    fs::copy(
+        golden_dir().join("neg_bad_magic.bin"),
+        multi_spool.join("NT000003.NTS"),
+    )
+    .unwrap();
+
+    let f2_raw = fs::read(golden_dir().join("unsigned_f2_content.bin")).unwrap();
+    let f2_len = u32::from_le_bytes(f2_raw[180..184].try_into().unwrap()) as usize;
+    let expected = &f2_raw[512..512 + f2_len];
+
+    for extra in [&[][..], &["-B", "2M"][..], &["-B", "0"][..]] {
+        let out_multi = Command::new(&rescue_bin)
+            .args(extra)
+            .args(["--spool"])
+            .arg(&multi_spool)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_multi.status.code(),
+            Some(0),
+            "trailing file after archive_end ({extra:?}) failed:\n{}",
+            String::from_utf8_lossy(&out_multi.stderr)
+        );
+        assert_eq!(out_multi.stdout, expected);
+    }
+
+    // 2. Invalid --buffer-size values must exit 2.
+    for bad_buf in ["1M", "4G", "abc", "-1"] {
+        let res = Command::new(&rescue_bin)
+            .args(["-B", bad_buf, "--spool"])
+            .arg(&multi_spool)
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for -B {bad_buf}"
+        );
+    }
+
+    // 3. Broken stdout pipe (EPIPE) must exit 1 cleanly without hanging or SIGPIPE death.
+    let big_spool = tmp.path().join("epipe-spool");
+    fs::create_dir_all(&big_spool).unwrap();
+    let mut fb = FrameBuilder::new(FrameBuilderConfig {
+        payload_kind: PayloadKind::Raw,
+        volume_block_size_kib: 64,
+        archive_name: "epipe-test".to_owned(),
+        archive_uid: [0x77u8; 32],
+        base_archive_uid: [0u8; 32],
+        created_utc: 1_700_000_000,
+        signed: false,
+        first_global_seq: 1,
+        initial_content_bytes: 0,
+        initial_archive_digest: [0u8; 32],
+    })
+    .unwrap();
+    fb.begin_content_slice(1).unwrap();
+    let mut big_recs = Vec::new();
+    let chunk = vec![0x5Au8; 64 * 1024];
+    for _ in 0..32 {
+        for f in fb.feed(&chunk).unwrap() {
+            big_recs.extend_from_slice(&f.record);
+        }
+    }
+    big_recs.extend_from_slice(&fb.finish_stream().unwrap().record);
+    big_recs.extend_from_slice(&fb.build_archive_end().unwrap().record);
+    fs::write(big_spool.join("NT000000.NTS"), &big_recs).unwrap();
+
+    let mut child = Command::new(&rescue_bin)
+        .args(["-B", "2M", "--spool"])
+        .arg(&big_spool)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let epipe_out = ChildGuard::new(child).wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(
+        epipe_out.status.code(),
+        Some(1),
+        "expected exit 1 on broken stdout pipe; status={:?} stderr:\n{}",
+        epipe_out.status,
+        String::from_utf8_lossy(&epipe_out.stderr)
+    );
 }
