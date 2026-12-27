@@ -158,7 +158,7 @@ fn scan_spool_fast(
     counters: &TransferCounters,
 ) -> Result<Vec<String>, CliError> {
     let scan = scan_spool_files(root)
-        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, false)))?;
     for w in scan.warnings {
         write_diagnostic(&format!("neotape-scan: warning: {w}"));
     }
@@ -209,13 +209,13 @@ fn scan_tape_fast(
     counters: &TransferCounters,
 ) -> Result<Vec<String>, CliError> {
     let mut reader = RecordReader::open(&MediaSource::Tape(dev.to_path_buf()))
-        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, true)))?;
     let mut issues = Vec::new();
     let mut saw_frame = false;
     loop {
         match reader
             .next_record()
-            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?
+            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, true)))?
         {
             RecordEvent::End => break,
             RecordEvent::Filemark { .. } => {}
@@ -230,7 +230,7 @@ fn scan_tape_fast(
                     }
                     reader
                         .skip_file()
-                        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+                        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, true)))?;
                     continue;
                 }
                 saw_frame = true;
@@ -247,7 +247,7 @@ fn scan_tape_fast(
                 }
                 reader
                     .skip_file()
-                    .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+                    .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, true)))?;
             }
         }
     }
@@ -329,16 +329,17 @@ fn scan_volume_for_resume(
     verbose: u8,
     counters: &TransferCounters,
 ) -> Result<(), CliError> {
+    let is_tape = matches!(source, MediaSource::Tape(_));
     println!("Source: {}", source.display_label());
     let mut reader = RecordReader::open(source)
-        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?;
     let mut saw_frame_on_volume = false;
     let mut first_in_file = true;
 
     loop {
         match reader
             .next_record()
-            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?
+            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?
         {
             RecordEvent::End => break,
             RecordEvent::Filemark { .. } => {
@@ -359,7 +360,7 @@ fn scan_volume_for_resume(
                     }
                     reader
                         .skip_file()
-                        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+                        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?;
                     first_in_file = true;
                     continue;
                 }
@@ -501,6 +502,15 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
     if sources.len() > 1 && cli.resume_output.is_none() {
         return Err(CliError::usage(
             "multiple --tape/--spool volumes require --resume-output",
+        ));
+    }
+    if cli
+        .resume_output
+        .as_deref()
+        .is_some_and(|p| p.as_os_str() == "-")
+    {
+        return Err(CliError::usage(
+            "--resume-output requires a file path, not '-'",
         ));
     }
 

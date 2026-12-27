@@ -12,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use neotape_core::format::{
@@ -379,16 +380,30 @@ impl ClientSession<'_> {
         }
     }
 
+    fn log_writer_error(&self, payload: &[u8]) {
+        let text = String::from_utf8_lossy(payload);
+        let msg = if text.is_empty() {
+            "writer reported error"
+        } else {
+            text.as_ref()
+        };
+        write_diagnostic(&format!(
+            "{}: writer reported error: {msg}",
+            self.opts.log_label
+        ));
+    }
+
     fn process_ack(&mut self, payload: &[u8]) -> RequestOutcome {
         let Ok(gseq) = decode_ack_frame(payload) else {
-            let _ = self.client.send_error("ack_frame payload must be 8 bytes");
+            self.send_error_and_drain("ack_frame payload must be 8 bytes", false);
             return RequestOutcome::Disconnect;
         };
         let expected = self.state.next_unacked_global_frame();
         if gseq != expected || gseq >= self.next_send_seq {
-            let _ = self
-                .client
-                .send_error(format!("ack {gseq} out of order; expected {expected}"));
+            self.send_error_and_drain(
+                &format!("ack {gseq} out of order; expected {expected}"),
+                false,
+            );
             return RequestOutcome::Disconnect;
         }
         if !self.volume_committed {
@@ -411,7 +426,7 @@ impl ClientSession<'_> {
             && let Some(ref mut cb) = self.opts.on_ack
             && let Err(err) = cb(&meta, self.state.next_volume_seq_num)
         {
-            let _ = self.client.send_error(&err);
+            self.send_error_and_drain(&err, false);
             self.fatal_error = Some(err);
             return RequestOutcome::Disconnect;
         }
@@ -421,26 +436,78 @@ impl ClientSession<'_> {
         RequestOutcome::Continue
     }
 
+    /// Send a fatal `error` message, half-close writes (`FIN`), and boundedly drain incoming
+    /// client traffic (optionally accepting in-flight `ack_frame` messages per spec 07 step 8)
+    /// until EOF so unread ACKs never trigger a TCP RST that discards the queued `error` frame.
+    fn send_error_and_drain(&mut self, reason: &str, accept_acks: bool) {
+        const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+        let _ = self.client.send_error(reason);
+        let _ = self.client.shutdown_write();
+
+        let deadline = Instant::now() + DRAIN_DEADLINE;
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            let poll_ms = i32::try_from(rem.as_millis()).unwrap_or(200).min(200);
+            match self.client.poll_readable_ms(poll_ms) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => break,
+            }
+            let _ = self
+                .client
+                .set_read_timeout(Some(rem.max(Duration::from_millis(1))));
+            match self.client.read_message() {
+                Ok(Some(req)) => match req.msg_type {
+                    MessageType::AckFrame if accept_acks => {
+                        let expected = self.state.next_unacked_global_frame();
+                        if let Ok(gseq) = decode_ack_frame(&req.payload)
+                            && gseq == expected
+                            && gseq < self.next_send_seq
+                        {
+                            self.volume_committed = true;
+                            self.state.last_acked_global_frame = Some(gseq);
+                            if let Some(meta) = self.retention.ack(gseq)
+                                && let Some(ref mut cb) = self.opts.on_ack
+                            {
+                                let _ = cb(&meta, self.state.next_volume_seq_num);
+                            }
+                        }
+                    }
+                    MessageType::Error => {
+                        self.log_writer_error(&req.payload);
+                    }
+                    _ => {}
+                },
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let _ = self.client.set_read_timeout(None);
+    }
+
     fn handle_request(&mut self, req: &Message) -> RequestOutcome {
+        if req.msg_type == MessageType::Error {
+            self.log_writer_error(&req.payload);
+            return RequestOutcome::Disconnect;
+        }
         if self.archive_end_seq.is_some()
             && !matches!(req.msg_type, MessageType::AckFrame | MessageType::NextFrame)
         {
-            let _ = self.client.send_error("unexpected request after archive end");
+            self.send_error_and_drain("unexpected request after archive end", false);
             return RequestOutcome::Disconnect;
         }
         match req.msg_type {
             MessageType::NextFrame => {
                 let Ok(credit) = decode_next_frame(&req.payload) else {
-                    let _ = self
-                        .client
-                        .send_error("next_frame payload must be 4-byte non-zero credit");
+                    self.send_error_and_drain(
+                        "next_frame payload must be 4-byte non-zero credit",
+                        false,
+                    );
                     return RequestOutcome::Disconnect;
                 };
                 if self.archive_end_seq.is_some() {
                     return RequestOutcome::Continue;
                 }
                 let Some(next) = self.peer_credits.checked_add(u64::from(credit)) else {
-                    let _ = self.client.send_error("next_frame credit overflow");
+                    self.send_error_and_drain("next_frame credit overflow", false);
                     return RequestOutcome::Disconnect;
                 };
                 self.peer_credits = next;
@@ -448,27 +515,30 @@ impl ClientSession<'_> {
             }
             MessageType::AckFrame => self.process_ack(&req.payload),
             MessageType::AuthChallenge => {
-                let _ = self
-                    .client
-                    .send_error("auth_challenge must be the first request");
+                self.send_error_and_drain("auth_challenge must be the first request", false);
                 RequestOutcome::Disconnect
             }
             MessageType::TapeEof
             | MessageType::AuthResponse
             | MessageType::FrameRecord
             | MessageType::Error => {
-                let _ = self.client.send_error("unexpected request type");
+                self.send_error_and_drain("unexpected request type", false);
                 RequestOutcome::Disconnect
             }
         }
     }
 
-    /// Drain any `ack_frame` messages already queued in the kernel receive buffer after a send error.
+    /// Drain any `ack_frame` (and diagnostic `error`) messages already queued in the kernel
+    /// receive buffer after a send error.
     fn drain_received_acks(&mut self) -> bool {
         while self.client.is_readable().unwrap_or(false) {
             let Ok(Some(req)) = self.client.read_message() else {
                 return false;
             };
+            if req.msg_type == MessageType::Error {
+                self.log_writer_error(&req.payload);
+                return false;
+            }
             if req.msg_type != MessageType::AckFrame {
                 continue;
             }
@@ -603,7 +673,7 @@ impl ClientSession<'_> {
                 .ok()
                 .and_then(|g| g.clone())
                 .unwrap_or_else(|| "frame queue closed before archive_end".to_owned());
-            let _ = self.client.send_error(&reason);
+            self.send_error_and_drain(&reason, true);
             self.fatal_error = Some(reason.clone());
             return Err(self.finish(false, reason));
         };
@@ -623,7 +693,7 @@ impl ClientSession<'_> {
             ProducerItem::Frame(frame) => {
                 let gseq = frame.global_frame_seq_num;
                 if gseq != self.next_send_seq {
-                    let _ = self.client.send_error("requested frame sequence mismatch");
+                    self.send_error_and_drain("requested frame sequence mismatch", false);
                     return Err(self.finish(false, "frame sequence mismatch".to_owned()));
                 }
                 let is_end = frame.channel_type == ChannelType::ArchiveEnd;
@@ -1034,5 +1104,146 @@ mod tests {
         assert_eq!(summary.committed_volumes, 1);
         assert_eq!(summary.committed_frames, 2);
         assert_eq!(summary.uncommitted_disconnects, 1);
+    }
+
+    #[test]
+    fn server_handles_writer_error_cleanly() {
+        // Writer sending MessageType::Error must cause clean disconnect (no "unexpected request type").
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("writer-err.sock");
+        let uid = [0x44u8; 32];
+        let mut fb = FrameBuilder::new(FrameBuilderConfig {
+            payload_kind: PayloadKind::Raw,
+            volume_block_size_kib: 4,
+            archive_name: "writer-err".to_owned(),
+            archive_uid: uid,
+            base_archive_uid: [0u8; 32],
+            created_utc: 1_718_400_000,
+            signed: false,
+            first_global_seq: 1,
+            initial_content_bytes: 0,
+            initial_archive_digest: [0u8; 32],
+        })
+        .unwrap();
+        fb.begin_content_slice(1).unwrap();
+        let _ = fb.feed(b"body").unwrap();
+        let f1 = fb.finish_stream().unwrap();
+        let f2 = fb.build_archive_end().unwrap();
+
+        let opts = test_opts(sock.clone(), uid);
+        let srv = thread::spawn(move || {
+            run_volume_server(opts, move |q| {
+                q.send_frame(f1)?;
+                q.send_frame(f2)?;
+                Ok(())
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut bad_writer = SocketStream::connect(&EndpointAddress::Unix(sock.clone())).unwrap();
+        bad_writer
+            .write_message(&Message::error("simulated local media EIO"))
+            .unwrap();
+        // Server should log the writer error and close without echoing an Error reply (m2).
+        assert_eq!(bad_writer.read_message().unwrap(), None);
+        drop(bad_writer);
+
+        // Next healthy writer completes the archive.
+        let mut ok_writer = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+        ok_writer.write_message(&Message::next_frame(2)).unwrap();
+        assert_eq!(
+            ok_writer.read_message().unwrap().unwrap().msg_type,
+            MessageType::FrameRecord
+        );
+        assert_eq!(
+            ok_writer.read_message().unwrap().unwrap().msg_type,
+            MessageType::FrameRecord
+        );
+        ok_writer.write_message(&Message::ack_frame(1)).unwrap();
+        ok_writer.write_message(&Message::ack_frame(2)).unwrap();
+        ok_writer.shutdown_write().unwrap();
+        drop(ok_writer);
+
+        let summary = srv.join().unwrap().unwrap();
+        assert_eq!(summary.committed_frames, 2);
+        assert_eq!(summary.uncommitted_disconnects, 1);
+    }
+
+    #[test]
+    fn server_drains_acks_and_delivers_tcp_producer_error() {
+        // TCP producer error queued behind >20 unread frames + in-flight ACKs must still
+        // deliver the producer Error message cleanly without TCP RST (M1a + M1b).
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let tcp_addr = EndpointAddress::Tcp {
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+        let mut tcp_opts = test_opts(PathBuf::new(), [0x55u8; 32]);
+        tcp_opts.listen_address = tcp_addr.clone();
+        tcp_opts.listen_display = format!("tcp://127.0.0.1:{port}");
+        // Keep queue_capacity (8) smaller than 24 frames so the producer blocks until the
+        // client connects and drains frames, firing the error mid-session rather than idle;
+        // set replay_window (64) > 24 so all 24 frames + the trailing Error queue ahead of
+        // the client's reads (testing M1b beyond the old 16-message cap).
+        tcp_opts.queue_capacity = 8;
+        tcp_opts.replay_window = 64;
+
+        let tcp_srv = thread::spawn(move || {
+            run_volume_server(tcp_opts, move |q| {
+                let mut b = FrameBuilder::new(FrameBuilderConfig {
+                    payload_kind: PayloadKind::Raw,
+                    volume_block_size_kib: 4,
+                    archive_name: "tcp-m1".to_owned(),
+                    archive_uid: [0x55u8; 32],
+                    base_archive_uid: [0u8; 32],
+                    created_utc: 1_718_400_000,
+                    signed: false,
+                    first_global_seq: 1,
+                    initial_content_bytes: 0,
+                    initial_archive_digest: [0u8; 32],
+                })
+                .map_err(|e| e.to_string())?;
+                b.begin_content_slice(1).map_err(|e| e.to_string())?;
+                let chunk = vec![0x77u8; 24 * 3584];
+                for frame in b.feed(&chunk).map_err(|e| e.to_string())? {
+                    q.send_frame(frame)?;
+                }
+                Err("strict BLAKE3 mismatch after 24 frames".to_owned())
+            })
+        });
+
+        let connect_deadline = Instant::now() + Duration::from_secs(5);
+        let mut client = loop {
+            match SocketStream::connect(&tcp_addr) {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(
+                        Instant::now() < connect_deadline,
+                        "TCP server did not accept connection: {e}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        client.write_message(&Message::next_frame(64)).unwrap();
+        let m1 = client.read_message().unwrap().unwrap();
+        assert_eq!(m1.msg_type, MessageType::FrameRecord);
+        client.write_message(&Message::ack_frame(1)).unwrap();
+        let err_text = client
+            .read_pending_error_message()
+            .expect("expected producer error behind >20 queued TCP frames");
+        assert!(
+            err_text.contains("strict BLAKE3 mismatch"),
+            "unexpected error text: {err_text}"
+        );
+        drop(client);
+        let srv_res = tcp_srv.join().unwrap();
+        assert!(matches!(srv_res, Err(VolumeServerError::Producer(_))));
     }
 }

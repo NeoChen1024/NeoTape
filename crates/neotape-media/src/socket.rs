@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use neotape_core::protocol::{Message, MessageType, ProtocolError, read_message, write_message};
 use thiserror::Error;
@@ -248,6 +249,19 @@ impl SocketStream {
         poll_readable(self.raw_fd())
     }
 
+    /// Bounded poll for incoming data, peer hang-up, or socket error.
+    pub fn poll_readable_ms(&self, timeout_ms: i32) -> io::Result<bool> {
+        poll_readable_timeout(self.raw_fd(), timeout_ms)
+    }
+
+    /// Configure the socket's `SO_RCVTIMEO` read timeout.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+            Self::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+
     /// Half-close the write side of the socket (used during clean Writer closing drain).
     pub fn shutdown_write(&self) -> io::Result<()> {
         match self {
@@ -279,29 +293,39 @@ impl SocketStream {
         write_message(self, &Message::error(text))
     }
 
-    /// Best-effort non-blocking/short-timeout drain looking for a peer `MessageType::Error`
-    /// already queued on this socket (used after a write `EPIPE` so the peer's diagnostic
-    /// surfaces instead of a generic `Broken pipe`).
+    /// Best-effort bounded drain looking for a peer `MessageType::Error` already queued on
+    /// this socket (used after a write `EPIPE` so the peer's diagnostic surfaces instead of a
+    /// generic `Broken pipe`, even when many frames are queued ahead of the error).
     pub fn read_pending_error_message(&mut self) -> Option<String> {
-        for _ in 0..16 {
-            let ready = poll_readable_timeout(self.raw_fd(), 50).ok()?;
-            if !ready {
-                return None;
+        const TOTAL_BUDGET: Duration = Duration::from_secs(2);
+        const IDLE_POLL_MS: i32 = 150;
+        let deadline = Instant::now() + TOTAL_BUDGET;
+        let mut found = None;
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            let poll_ms = i32::try_from(rem.as_millis())
+                .unwrap_or(IDLE_POLL_MS)
+                .min(IDLE_POLL_MS);
+            match poll_readable_timeout(self.raw_fd(), poll_ms) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => break,
             }
+            let _ = self.set_read_timeout(Some(rem.max(Duration::from_millis(1))));
             match self.read_message() {
                 Ok(Some(msg)) if msg.msg_type == MessageType::Error => {
                     let text = String::from_utf8_lossy(&msg.payload).into_owned();
-                    return Some(if text.is_empty() {
+                    found = Some(if text.is_empty() {
                         "peer reported error".to_owned()
                     } else {
                         text
                     });
+                    break;
                 }
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => return None,
+                Ok(None) | Err(_) => break,
             }
         }
-        None
+        let _ = self.set_read_timeout(None);
+        found
     }
 }
 

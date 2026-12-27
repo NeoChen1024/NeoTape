@@ -1758,7 +1758,68 @@ fn cli_ux_consistent_verbosity_levels_across_tools() {
     let pax_err = String::from_utf8_lossy(&pax_vv.stderr);
     assert!(
         pax_err.contains("mt-pax: slice 1 complete:")
-            && pax_err.contains("neotape-pax: entry: slice=1")
+            && pax_err.contains("mt-pax: entry: slice=1")
+            && !pax_err.contains("neotape-pax:"),
+        "unexpected mt-pax -vv stderr:\n{pax_err}"
+    );
+}
+
+fn assert_strict_error_propagates_to_writer(
+    plan_path: &Path,
+    uri: &str,
+    wait_sock: Option<&Path>,
+    tcp_port: Option<u16>,
+    block_size: &str,
+) {
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["--listen", uri, "-p"])
+            .arg(plan_path)
+            .args([
+                "--strict",
+                "-b",
+                block_size,
+                "-B",
+                "64K",
+                "-j",
+                "1",
+                "-n",
+                "strict-err",
+                "--progress=never",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    if let Some(sp) = wait_sock {
+        wait_for_socket(sp, &mut arch);
+    } else if let Some(port) = tcp_port {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "TCP archiver did not start");
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    let write_child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(["--connect", uri, "--null", "--progress=never"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let w_out = write_child.wait_with_timeout(Duration::from_secs(15));
+    let a_out = arch.wait_with_timeout(Duration::from_secs(15));
+    assert_eq!(a_out.status.code(), Some(1), "uri={uri}");
+    assert_eq!(w_out.status.code(), Some(1), "uri={uri}");
+    let w_err = String::from_utf8_lossy(&w_out.stderr);
+    assert!(
+        w_err.contains("source error:") && w_err.contains("BLAKE3"),
+        "uri={uri}: expected neotape-write to surface producer BLAKE3 error rather than Broken pipe:\n{w_err}"
     );
 }
 
@@ -1769,9 +1830,10 @@ fn client_error_propagation_and_atomic_output_preserves_permissions() {
     let tmp = TempDir::new().unwrap();
     let src_dir = tmp.path().join("err-src");
     fs::create_dir(&src_dir).unwrap();
-    // Place >256 KiB of valid data before the corrupted file so with `-B 64K -b 8K` the archiver
-    // fills its 16-frame queue and waits for `neotape-write` before reading `z_corrupt.bin`.
-    fs::write(src_dir.join("a_valid.bin"), vec![0xAAu8; 512 * 1024]).unwrap();
+    // Place >1 MiB of valid data before the corrupted file so with `-B 64K` and both `-b 8K`
+    // and `-b 64K` the archiver fills its 16-frame queue and waits for `neotape-write` before
+    // reading `z_corrupt.bin`.
+    fs::write(src_dir.join("a_valid.bin"), vec![0xAAu8; 2 * 1024 * 1024]).unwrap();
     let target_file = src_dir.join("z_corrupt.bin");
     fs::write(&target_file, vec![0xBBu8; 64 * 1024]).unwrap();
 
@@ -1810,52 +1872,111 @@ fn client_error_propagation_and_atomic_output_preserves_permissions() {
         "neotape-catalog widened existing 0600 file permissions"
     );
 
+    // 1b. Symlink to a 0600 regular file must preserve both the symlink and 0600 target mode (n4).
+    let link_plan = tmp.path().join("secret-link.plan");
+    std::os::unix::fs::symlink(&secret_plan, &link_plan).unwrap();
+    let plan_via_link = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src_dir)
+        .args(["--hash", "-o"])
+        .arg(&link_plan)
+        .args(["--progress=never", "a_valid.bin", "z_corrupt.bin"])
+        .output()
+        .unwrap();
+    assert_eq!(plan_via_link.status.code(), Some(0));
+    assert!(
+        fs::symlink_metadata(&link_plan)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "AtomicOutputWriter replaced symlink instead of target"
+    );
+    assert_eq!(
+        fs::metadata(&secret_plan).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "AtomicOutputWriter widened 0600 permissions behind symlink"
+    );
+
     // 2. Mutate `z_corrupt.bin` after hashing so `neotape-archiver --strict` sends a wire
     //    `error` frame mid-session while `neotape-write` is actively writing and ACKing frames;
-    //    `neotape-write` must surface the producer BLAKE3 error rather than `Broken pipe`.
+    //    test both Unix socket (-b 8K) and TCP loopback (-b 64K) for M1.
     fs::write(&target_file, vec![0xCCu8; 64 * 1024]).unwrap();
-    let sock = tmp.path().join("err-prop.sock");
-    let uri = format!("unix://{}", sock.display());
-    let mut arch = ChildGuard::new(
-        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
-            .args(["--listen", &uri, "-p"])
-            .arg(&secret_plan)
-            .args([
-                "--strict",
-                "-b",
-                "8K",
-                "-B",
-                "64K",
-                "-j",
-                "1",
-                "-n",
-                "strict-err",
-                "--progress=never",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    wait_for_socket(&sock, &mut arch);
 
-    let write_child = ChildGuard::new(
-        Command::new(env!("CARGO_BIN_EXE_neotape-write"))
-            .args(["--connect", &uri, "--null", "--progress=never"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let w_out = write_child.wait_with_timeout(Duration::from_secs(15));
-    let a_out = arch.wait_with_timeout(Duration::from_secs(15));
-    assert_eq!(a_out.status.code(), Some(1));
-    assert_eq!(w_out.status.code(), Some(1));
-    let w_err = String::from_utf8_lossy(&w_out.stderr);
+    let sock = tmp.path().join("err-prop.sock");
+    let unix_uri = format!("unix://{}", sock.display());
+    assert_strict_error_propagates_to_writer(&secret_plan, &unix_uri, Some(&sock), None, "8K");
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let tcp_uri = format!("tcp://127.0.0.1:{tcp_port}");
+    assert_strict_error_propagates_to_writer(&secret_plan, &tcp_uri, None, Some(tcp_port), "64K");
+}
+
+#[test]
+fn cli_ux_review_m3_n1_n2_regressions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let spool = tmp.path().join("spool");
+    fs::create_dir(&spool).unwrap();
+
+    // m3: neotape-scan --resume-output - must fail with usage exit 2 and never create '-'.
+    let scan_dash = Command::new(env!("CARGO_BIN_EXE_neotape-scan"))
+        .current_dir(tmp.path())
+        .args(["--spool"])
+        .arg(&spool)
+        .args(["--resume-output", "-"])
+        .output()
+        .unwrap();
+    assert_eq!(scan_dash.status.code(), Some(2));
+    assert!(!tmp.path().join("-").exists());
     assert!(
-        w_err.contains("source error:") && w_err.contains("BLAKE3"),
-        "expected neotape-write to surface producer BLAKE3 error rather than Broken pipe:\n{w_err}"
+        String::from_utf8_lossy(&scan_dash.stderr).contains("requires a file path, not '-'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&scan_dash.stderr)
     );
+
+    // n1: --completions redirected to /dev/full must exit 1 cleanly (never panic with 101).
+    if let Ok(dev_full) = fs::OpenOptions::new().write(true).open("/dev/full") {
+        let comp_full = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(["--completions", "bash"])
+            .stdout(Stdio::from(dev_full))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            comp_full.status.code(),
+            Some(1),
+            "stderr: {}",
+            String::from_utf8_lossy(&comp_full.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&comp_full.stderr).contains("write completions failed"),
+            "stderr: {}",
+            String::from_utf8_lossy(&comp_full.stderr)
+        );
+    }
+
+    // n2: unreadable spool directory EACCES must NOT suggest tape group membership.
+    let locked_spool = tmp.path().join("locked-spool");
+    fs::create_dir(&locked_spool).unwrap();
+    fs::set_permissions(&locked_spool, fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = fs::read_dir(&locked_spool).is_err();
+    if blocked {
+        let out = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+            .args(["--spool"])
+            .arg(&locked_spool)
+            .output()
+            .unwrap();
+        let _ = fs::set_permissions(&locked_spool, fs::Permissions::from_mode(0o700));
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("tape group") && err.contains("directory and file permissions"),
+            "unexpected spool EACCES hint:\n{err}"
+        );
+    } else {
+        let _ = fs::set_permissions(&locked_spool, fs::Permissions::from_mode(0o700));
+    }
 }

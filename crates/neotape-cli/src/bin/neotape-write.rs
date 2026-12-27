@@ -7,8 +7,9 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser};
 use neotape_cli::{
-    CliError, CliProgressMode, CliShell, EXIT_OK, EXIT_VOLUME_FULL, format_media_error_with_hint,
-    handle_completions_if_requested, parse_block_size_kib_arg, parse_size_arg, run_cli,
+    CliError, CliProgressMode, CliShell, EXIT_OK, EXIT_VOLUME_FULL,
+    finalize_eject_after_completion, format_media_error_with_hint, handle_completions_if_requested,
+    parse_block_size_kib_arg, parse_size_arg, run_cli,
 };
 use neotape_core::signature::{TrustedKeyRing, load_signify_public_key};
 use neotape_core::validate::SignaturePolicy;
@@ -296,9 +297,9 @@ fn open_target_device(
     match target {
         MediaTarget::Tape(path) => {
             let mut tape = LinuxTapeDevice::open(path, true)
-                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, true)))?;
             tape.set_blocking()
-                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, true)))?;
             if let Err(err) = tape.set_variable_block_mode() {
                 write_diagnostic(&format!(
                     "neotape-write: warning: variable block mode unavailable: {err}"
@@ -314,7 +315,7 @@ fn open_target_device(
                 ));
             }
             let spool = SpoolWriter::open(root)
-                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, false)))?;
             Ok((Box::new(spool), false))
         }
         MediaTarget::Null => Ok((Box::new(NullDevice::new()), false)),
@@ -336,7 +337,7 @@ fn prepare_target_sink(
     {
         let st = device
             .status()
-            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?;
         if !st.bot() {
             return Err(CliError::runtime(
                 "medium is not at BOT (hint: pass --erase to rewind and overwrite, --append to space to EOD, or --resume to continue from this position)",
@@ -353,11 +354,11 @@ fn prepare_target_sink(
         if cli.mode.append {
             device
                 .space_to_eod()
-                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?;
         } else if !cli.mode.resume {
             device
                 .rewind()
-                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+                .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?;
         }
     }
 
@@ -438,7 +439,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
 
     let _ = cli.completions;
     let (sink, before_first_write) = prepare_target_sink(&target, cli)?;
-    let (mut returned_sink, result) = write_volume(
+    let (returned_sink, result) = write_volume(
         stream,
         sink,
         WriteVolumeOptions {
@@ -454,33 +455,47 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
     )
     .map_err(|e| CliError::runtime(e.to_string()))?;
 
-    if cli.eject {
-        returned_sink
-            .eject()
-            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
-        write_diagnostic(&format!(
-            "neotape-write: ejected {}",
-            target.display_label()
-        ));
-    }
-    drop(returned_sink);
+    let final_code = complete_write_volume(
+        &target.display_label(),
+        &result,
+        cli.eject,
+        returned_sink,
+    );
+    Ok(final_code)
+}
 
-    if result.status == WriteStatus::VolumeFull {
+fn complete_write_volume(
+    target_label: &str,
+    result: &neotape_session::writer::WriteResult,
+    eject_requested: bool,
+    mut returned_sink: RecordSink,
+) -> u8 {
+    let base_code = if result.status == WriteStatus::VolumeFull {
         write_diagnostic(&format!(
-            "neotape-write: volume capacity reached: target={} committed_frames={}",
-            target.display_label(),
+            "neotape-write: volume capacity reached: target={target_label} committed_frames={}",
             result.frames
         ));
-        return Ok(EXIT_VOLUME_FULL);
-    }
+        EXIT_VOLUME_FULL
+    } else {
+        write_diagnostic(&format!(
+            "neotape-write: archive complete: target={target_label} volume_frames={} final_global_seq={}",
+            result.frames, result.final_global_seq
+        ));
+        EXIT_OK
+    };
 
-    write_diagnostic(&format!(
-        "neotape-write: archive complete: target={} volume_frames={} final_global_seq={}",
-        target.display_label(),
-        result.frames,
-        result.final_global_seq
-    ));
-    Ok(EXIT_OK)
+    let final_code = if eject_requested {
+        finalize_eject_after_completion(
+            "neotape-write",
+            target_label,
+            returned_sink.eject(),
+            base_code,
+        )
+    } else {
+        base_code
+    };
+    drop(returned_sink);
+    final_code
 }
 
 fn main() -> ExitCode {
@@ -489,4 +504,194 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     run_cli("neotape-write", || run(&cli))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use neotape_core::format::{
+        ArchiveEndSideband, ChannelType, FLAG_END, FLAG_SIDEBAND, PayloadKind, build_record,
+        chain_archive_digest_step, default_header_template,
+    };
+    use neotape_core::protocol::{Message, MessageType};
+    use neotape_media::ioctl::{GMT_ONLINE, TapeStatus};
+    use neotape_media::socket::{EndpointAddress, SocketListener};
+    use neotape_media::tape::{MediaError, RecordEvent};
+    use neotape_session::progress::ProgressMode;
+    use tempfile::TempDir;
+
+    #[derive(Debug)]
+    struct MockEjectTape {
+        full_after_records: Option<usize>,
+        written_records: usize,
+        fail_eject: bool,
+        ejected: Arc<AtomicBool>,
+    }
+
+    impl MediaDevice for MockEjectTape {
+        fn device_label(&self) -> &'static str {
+            "mock-eject-tape"
+        }
+        fn read_record(&mut self) -> Result<RecordEvent, MediaError> {
+            Ok(RecordEvent::End)
+        }
+        fn write_record(&mut self, _data: &[u8]) -> Result<(), MediaError> {
+            if self
+                .full_after_records
+                .is_some_and(|lim| self.written_records >= lim)
+            {
+                return Err(MediaError::io(
+                    "mock-eject-tape",
+                    "write",
+                    io::Error::from_raw_os_error(libc::ENOSPC),
+                ));
+            }
+            self.written_records += 1;
+            Ok(())
+        }
+        fn write_filemark(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn rewind(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn eject(&mut self) -> Result<(), MediaError> {
+            self.ejected.store(true, Ordering::SeqCst);
+            if self.fail_eject {
+                Err(MediaError::io(
+                    "mock-eject-tape",
+                    "ioctl(MTOFFL)",
+                    io::Error::from_raw_os_error(libc::EIO),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        fn space_to_eod(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn set_variable_block_mode(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn status(&self) -> Result<TapeStatus, MediaError> {
+            Ok(TapeStatus {
+                gstat: GMT_ONLINE,
+                ..TapeStatus::default()
+            })
+        }
+    }
+
+    fn run_mock_write(full_after_records: Option<usize>, fail_eject: bool) -> (u8, bool) {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("eject.sock");
+        let listener = SocketListener::bind(&EndpointAddress::Unix(sock.clone())).unwrap();
+
+        let uid = [0x5Au8; 32];
+        let mut h1 = default_header_template(
+            PayloadKind::Raw,
+            4,
+            "eject-test".to_owned(),
+            uid,
+            [0u8; 32],
+            1_718_400_000,
+        );
+        h1.slice_seq_num = 1;
+        h1.global_frame_seq_num = 1;
+        h1.channel_frame_seq_num = 1;
+        h1.volume_seq_num = 1;
+        h1.flags = FLAG_END;
+        let (f1, lh1, _) =
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h1, b"frame-one", None).unwrap();
+        let digest = chain_archive_digest_step(&[0u8; 32], &lh1);
+        let mut h2 = h1;
+        h2.channel_type = ChannelType::ArchiveEnd;
+        h2.slice_seq_num = 0;
+        h2.global_frame_seq_num = 2;
+        h2.channel_frame_seq_num = 0;
+        h2.flags = FLAG_END | FLAG_SIDEBAND;
+        h2.sideband_data = ArchiveEndSideband {
+            total_slices: 1,
+            total_content_bytes: 9,
+            archive_digest: digest,
+        }
+        .encode();
+        let (f2, _, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h2, &[], None).unwrap();
+
+        let server = thread::spawn(move || {
+            let mut client = listener.accept().unwrap();
+            let mut outbound = std::collections::VecDeque::from([
+                Message::frame_record(f1),
+                Message::tape_eof(),
+                Message::frame_record(f2),
+            ]);
+            let mut credits = 0u32;
+            while let Ok(Some(req)) = client.read_message() {
+                if req.msg_type == MessageType::NextFrame {
+                    credits += neotape_core::protocol::decode_next_frame(&req.payload).unwrap();
+                    while credits > 0 {
+                        let Some(msg) = outbound.pop_front() else {
+                            break;
+                        };
+                        credits -= 1;
+                        if client.write_message(&msg).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        let stream = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+        let ejected = Arc::new(AtomicBool::new(false));
+        let mock = MockEjectTape {
+            full_after_records,
+            written_records: 0,
+            fail_eject,
+            ejected: Arc::clone(&ejected),
+        };
+        let sink = RecordSink::new(Box::new(mock), true, None, 0).unwrap();
+        let (returned_sink, result) = write_volume(
+            stream,
+            sink,
+            WriteVolumeOptions {
+                sig_policy: SignaturePolicy::IntegrityOnly,
+                pinned_uid: None,
+                buffer_capacity: 64 * 1024,
+                resume_mode: false,
+                before_first_write: None,
+                progress_mode: ProgressMode::Never,
+                total_bytes: None,
+                debug: false,
+            },
+        )
+        .unwrap();
+        let code = complete_write_volume("mock-eject-tape", &result, true, returned_sink);
+        server.join().unwrap();
+        (code, ejected.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn write_volume_eject_exit_codes_0_3_4_and_7() {
+        assert_eq!(run_mock_write(None, false), (0, true));
+        assert_eq!(run_mock_write(None, true), (4, true));
+        assert_eq!(run_mock_write(Some(1), false), (3, true));
+        assert_eq!(run_mock_write(Some(1), true), (7, true));
+    }
 }

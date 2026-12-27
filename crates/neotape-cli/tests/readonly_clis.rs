@@ -269,21 +269,14 @@ fn catalog_extracts_and_formats_golden_spool_and_local_plan() {
         "stdout:\n{sum_bytes_str}"
     );
 
-    // --format json emits valid JSON with header metadata and exact entry fields.
-    let json_cat = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+    // --format json was intentionally removed (Plan v1 raw is already machine-readable).
+    let removed_json = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
         .args(["--plan"])
         .arg(&plan_out)
         .args(["--format", "json"])
         .output()
         .unwrap();
-    assert_eq!(json_cat.status.code(), Some(0));
-    let json_cat_str = String::from_utf8_lossy(&json_cat.stdout);
-    let py_cat = Command::new("python3")
-        .args(["-c", "import json,sys; d=json.loads(sys.argv[1]); assert len(d['entries'])==1 and d['entries'][0]['size']==40 and d['entries'][0]['path']=='hello.txt'"])
-        .arg(json_cat_str.as_ref())
-        .status()
-        .unwrap();
-    assert!(py_cat.success(), "invalid catalog JSON:\n{json_cat_str}");
+    assert_eq!(removed_json.status.code(), Some(2));
 
     // Usage error: --verify-key with --plan exits 2.
     let bad_usage = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
@@ -499,4 +492,107 @@ fn dump_rejects_non_char_device_and_non_empty_target() {
         "stderr: {}",
         String::from_utf8_lossy(&non_empty_out.stderr)
     );
+}
+
+#[test]
+fn inspect_json_escapes_special_names_and_reports_mid_scan_media_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let spool = tmp.path().join("spool \"quoted\" \\ dir");
+    fs::create_dir(&spool).unwrap();
+
+    let special_name = "arch\"quote\\slash\t\n中文";
+    let uid = [0x88u8; 32];
+    let mut h1 = default_header_template(
+        PayloadKind::Raw,
+        4,
+        special_name.to_owned(),
+        uid,
+        [0u8; 32],
+        1_718_400_000,
+    );
+    h1.slice_seq_num = 1;
+    h1.global_frame_seq_num = 1;
+    h1.channel_frame_seq_num = 1;
+    h1.volume_seq_num = 1;
+    h1.flags = FLAG_END;
+    let (f1, lh1, _) =
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h1, b"payload-data", None).unwrap();
+    let digest = chain_archive_digest_step(&[0u8; 32], &lh1);
+    let mut h2 = h1;
+    h2.channel_type = ChannelType::ArchiveEnd;
+    h2.slice_seq_num = 0;
+    h2.global_frame_seq_num = 2;
+    h2.channel_frame_seq_num = 0;
+    h2.flags = FLAG_END | FLAG_SIDEBAND;
+    h2.sideband_data = ArchiveEndSideband {
+        total_slices: 1,
+        total_content_bytes: 12,
+        archive_digest: digest,
+    }
+    .encode();
+    let (f2, _, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h2, &[], None).unwrap();
+
+    fs::write(spool.join("NT000000.NTS"), &f1).unwrap();
+    fs::write(spool.join("NT000001.NTS"), &f2).unwrap();
+
+    let ok_json = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(&spool)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(ok_json.status.code(), Some(0));
+    let py = Command::new("python3")
+        .args([
+            "-c",
+            "import json,sys; d=json.loads(sys.argv[1]); assert d['compliance']=='PASS'; assert d['archive']['archive_name']==sys.argv[2]",
+        ])
+        .arg(String::from_utf8_lossy(&ok_json.stdout).as_ref())
+        .arg(special_name)
+        .status()
+        .unwrap();
+    assert!(py.success(), "JSON check failed:\n{}", String::from_utf8_lossy(&ok_json.stdout));
+
+    // Mid-scan media error (m5): make NT000001.NTS unreadable after valid NT000000.NTS.
+    // Even if chmod 0o000 is bypassed under uid 0, skip only the EACCES portion cleanly.
+    let f2_path = spool.join("NT000001.NTS");
+    fs::set_permissions(&f2_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::File::open(&f2_path).is_err();
+    if unreadable {
+        let sum_out = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+            .args(["--spool"])
+            .arg(&spool)
+            .output()
+            .unwrap();
+        let json_out = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+            .args(["--spool"])
+            .arg(&spool)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let _ = fs::set_permissions(&f2_path, fs::Permissions::from_mode(0o600));
+
+        assert_eq!(sum_out.status.code(), Some(1));
+        let sum_str = String::from_utf8_lossy(&sum_out.stdout);
+        assert!(
+            sum_str.contains("Compliance: FAIL") && sum_str.contains("Media read error:"),
+            "expected summary with mid-scan media error:\n{sum_str}"
+        );
+
+        assert_eq!(json_out.status.code(), Some(1));
+        let json_str = String::from_utf8_lossy(&json_out.stdout);
+        let py_err = Command::new("python3")
+            .args([
+                "-c",
+                "import json,sys; d=json.loads(sys.argv[1]); assert d['compliance']=='FAIL'; assert d['stats']['total_frames']==1; assert any('Media read error:' in i for i in d['issues'])",
+            ])
+            .arg(json_str.as_ref())
+            .status()
+            .unwrap();
+        assert!(py_err.success(), "mid-scan JSON check failed:\n{json_str}");
+    } else {
+        let _ = fs::set_permissions(&f2_path, fs::Permissions::from_mode(0o600));
+    }
 }

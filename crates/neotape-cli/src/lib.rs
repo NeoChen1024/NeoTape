@@ -38,6 +38,9 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_VOLUME_FULL: u8 = 3;
+/// Flag bit combined with [`EXIT_OK`] (`4`) or [`EXIT_VOLUME_FULL`] (`7`) when the volume
+/// succeeded cleanly but `--eject` failed.
+pub const EXIT_EJECT_FAILED_BIT: u8 = 4;
 
 /// Shared `--completions <bash|zsh|fish>` CLI flag enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -104,27 +107,62 @@ pub fn handle_completions_if_requested<T: CommandFactory>(bin_name: &str) -> Opt
     };
     let shell = Shell::from(parsed);
     let mut cmd = T::command();
-    clap_complete::generate(shell, &mut cmd, bin_name, &mut io::stdout());
-    let _ = io::stdout().flush();
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut cmd, bin_name, &mut buf);
+    let mut out = io::stdout().lock();
+    if let Err(err) = out.write_all(&buf).and_then(|()| out.flush()) {
+        write_diagnostic(&format!("{bin_name}: error: write completions failed: {err}"));
+        return Some(ExitCode::from(EXIT_ERROR));
+    }
     Some(ExitCode::from(EXIT_OK))
 }
 
 /// Format a [`MediaError`] with an actionable operator recovery hint for common OS error codes.
 #[must_use]
-pub fn format_media_error_with_hint(err: &MediaError) -> String {
+pub fn format_media_error_with_hint(err: &MediaError, is_tape: bool) -> String {
     let base = err.to_string();
     let hint = match err.raw_os_error() {
-        Some(libc::EROFS) => Some("check the cartridge write-protect switch"),
-        Some(libc::ENOMEDIUM) => Some("load a cartridge into the drive and retry"),
-        Some(libc::EBUSY) => Some("check that no other process holds the tape device"),
-        Some(libc::EACCES | libc::EPERM) => {
-            Some("check device permissions or tape group membership")
-        }
+        Some(libc::EROFS) => Some(if is_tape {
+            "check the cartridge write-protect switch"
+        } else {
+            "check that the destination filesystem is writable"
+        }),
+        Some(libc::ENOMEDIUM) if is_tape => Some("load a cartridge into the drive and retry"),
+        Some(libc::EBUSY) if is_tape => Some("check that no other process holds the tape device"),
+        Some(libc::EACCES | libc::EPERM) => Some(if is_tape {
+            "check device permissions or tape group membership"
+        } else {
+            "check directory and file permissions"
+        }),
         _ => None,
     };
     match hint {
         Some(h) => format!("{base} (hint: {h})"),
         None => base,
+    }
+}
+
+/// Apply optional `--eject` after a volume has already completed cleanly, preserving
+/// completion diagnostics and setting [`EXIT_EJECT_FAILED_BIT`] (`4` or `7`) if eject fails.
+#[must_use]
+pub fn finalize_eject_after_completion(
+    program: &str,
+    target_label: &str,
+    eject_result: Result<(), MediaError>,
+    base_exit_code: u8,
+) -> u8 {
+    match eject_result {
+        Ok(()) => {
+            write_diagnostic(&format!("{program}: ejected {target_label}"));
+            base_exit_code
+        }
+        Err(err) => {
+            write_diagnostic(&format!(
+                "{program}: error: volume completed cleanly, but eject failed: {}",
+                format_media_error_with_hint(&err, true)
+            ));
+            base_exit_code | EXIT_EJECT_FAILED_BIT
+        }
     }
 }
 
@@ -761,4 +799,104 @@ pub fn load_optional_signer(
     let key = load_signify_secret_key(key_path, pass.as_ref().map(|z| z.as_slice()))
         .map_err(|e| CliError::runtime(format!("load sign key {}: {e}", key_path.display())))?;
     Ok(Some(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_eject_sets_bit_4_without_losing_base_code() {
+        let eio = MediaError::io(
+            "/dev/nst0",
+            "ioctl(MTOFFL)",
+            io::Error::from_raw_os_error(libc::EIO),
+        );
+        assert_eq!(
+            finalize_eject_after_completion("neotape-write", "/dev/nst0", Ok(()), EXIT_OK),
+            0
+        );
+        assert_eq!(
+            finalize_eject_after_completion(
+                "neotape-write",
+                "/dev/nst0",
+                Ok(()),
+                EXIT_VOLUME_FULL
+            ),
+            3
+        );
+        assert_eq!(
+            finalize_eject_after_completion(
+                "neotape-write",
+                "/dev/nst0",
+                Err(eio),
+                EXIT_OK
+            ),
+            4
+        );
+        let eio2 = MediaError::io(
+            "/dev/nst0",
+            "ioctl(MTOFFL)",
+            io::Error::from_raw_os_error(libc::EIO),
+        );
+        assert_eq!(
+            finalize_eject_after_completion(
+                "neotape-write",
+                "/dev/nst0",
+                Err(eio2),
+                EXIT_VOLUME_FULL
+            ),
+            7
+        );
+        let eio3 = MediaError::io(
+            "/dev/nst0",
+            "ioctl(MTOFFL)",
+            io::Error::from_raw_os_error(libc::EIO),
+        );
+        assert_eq!(
+            finalize_eject_after_completion(
+                "neotape-read",
+                "/dev/nst0",
+                Err(eio3),
+                EXIT_OK
+            ),
+            4
+        );
+    }
+
+    #[test]
+    fn media_error_hints_differentiate_tape_and_spool() {
+        let eacces = MediaError::io(
+            "/tmp/spool",
+            "open",
+            io::Error::from_raw_os_error(libc::EACCES),
+        );
+        let spool_hint = format_media_error_with_hint(&eacces, false);
+        assert!(
+            spool_hint.contains("directory and file permissions")
+                && !spool_hint.contains("tape group"),
+            "unexpected spool EACCES hint: {spool_hint}"
+        );
+        let tape_hint = format_media_error_with_hint(&eacces, true);
+        assert!(
+            tape_hint.contains("tape group"),
+            "expected tape group hint for tape EACCES: {tape_hint}"
+        );
+
+        let erofs = MediaError::io(
+            "/tmp/spool",
+            "open",
+            io::Error::from_raw_os_error(libc::EROFS),
+        );
+        let spool_ro = format_media_error_with_hint(&erofs, false);
+        assert!(
+            spool_ro.contains("filesystem is writable") && !spool_ro.contains("cartridge"),
+            "unexpected spool EROFS hint: {spool_ro}"
+        );
+        let tape_ro = format_media_error_with_hint(&erofs, true);
+        assert!(
+            tape_ro.contains("write-protect switch"),
+            "expected write-protect hint for tape EROFS: {tape_ro}"
+        );
+    }
 }

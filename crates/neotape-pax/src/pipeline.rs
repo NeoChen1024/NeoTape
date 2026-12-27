@@ -54,6 +54,8 @@ pub struct PaxWriterOptions {
     pub metadata_buffer_size: usize,
     /// Verbosity level (`>= 2` emits per-entry trace lines to stderr).
     pub verbose: u8,
+    /// Executable prefix used in `-vv` entry trace lines.
+    pub log_label: String,
 }
 
 impl Default for PaxWriterOptions {
@@ -70,6 +72,7 @@ impl Default for PaxWriterOptions {
             buffer_waterline_pct: 0,
             metadata_buffer_size: DEFAULT_METADATA_BUFFER_BYTES,
             verbose: 0,
+            log_label: "neotape-pax".to_owned(),
         }
     }
 }
@@ -1221,7 +1224,8 @@ impl<'a> SliceDriver<'a> {
         self.stats.walked_entries.fetch_add(1, Ordering::Relaxed);
         if self.opts.verbose >= 2 {
             neotape_core::common::write_diagnostic(&format!(
-                "neotape-pax: entry: slice={} kind={} size={} path={}",
+                "{}: entry: slice={} kind={} size={} path={}",
+                self.opts.log_label,
                 entry.slice,
                 char::from(entry.kind.as_byte()),
                 entry.size,
@@ -1261,7 +1265,8 @@ impl<'a> SliceDriver<'a> {
         self.stats.walked_entries.fetch_add(1, Ordering::Relaxed);
         if self.opts.verbose >= 2 {
             neotape_core::common::write_diagnostic(&format!(
-                "neotape-pax: entry: slice=1 kind={} size={} path={}",
+                "{}: entry: slice=1 kind={} size={} path={}",
+                self.opts.log_label,
                 char::from(meta.kind.as_byte()),
                 meta.size,
                 escape_bytes_for_diagnostic(&meta.path)

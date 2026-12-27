@@ -117,7 +117,7 @@ fn dump_reader_to_spool(
     loop {
         match reader
             .next_record()
-            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?
+            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, true)))?
         {
             RecordEvent::Record { data, .. } => {
                 let n = u64::try_from(data.len()).expect("usize fits in u64");
@@ -181,7 +181,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     let _ = cli.completions;
     prepare_empty_target(&cli.spool)?;
     let mut reader = RecordReader::open(&MediaSource::Tape(cli.tape))
-        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, true)))?;
     let counters = Arc::new(TransferCounters::default());
     let render_mode = resolve_progress_mode(cli.progress.into(), false);
     let mut progress = start_dump_progress(Arc::clone(&counters), render_mode);

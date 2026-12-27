@@ -310,6 +310,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         buffer_waterline_pct: cli.buffer_waterline,
         metadata_buffer_size: cli.metadata_buffer_size,
         verbose: cli.verbose,
+        log_label: "mt-pax".to_owned(),
     };
 
     let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;

@@ -49,7 +49,7 @@ Release binaries live under `target/release/`. Use `cargo build --release
 - `crates/neotape-session/`: `FrameBuilder`, `VolumeServer`, `writer`,
   `extractor`, `CatalogReader`, and stderr `progress`.
 - `crates/neotape-cli/`: 11 binaries parsed with `clap` (`OsString` for paths,
-  unified exit codes `0`/`1`/`2`/`3`).
+  unified exit codes `0`/`1`/`2`/`3`/`4`/`7`).
 - `rescue/`: standalone C99 `neotape_rescue.c` using `3rdparty/BLAKE3/c/`
   C sources (runtime-dispatched SIMD intrinsics + POSIX `pthreads` by default,
   with `PORTABLE=1 THREADS=0` scalar fallback). Keep it free of Cargo/Rust or

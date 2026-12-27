@@ -8,8 +8,9 @@ use std::sync::atomic::Ordering;
 
 use clap::{Args, Parser};
 use neotape_cli::{
-    CliError, CliProgressMode, CliShell, EXIT_OK, format_media_error_with_hint,
-    handle_completions_if_requested, run_cli, spool_total_bytes, start_frame_read_progress,
+    CliError, CliProgressMode, CliShell, EXIT_OK, finalize_eject_after_completion,
+    format_media_error_with_hint, handle_completions_if_requested, run_cli, spool_total_bytes,
+    start_frame_read_progress,
 };
 use neotape_core::format::{ChannelType, has_frame_magic, verify_record_integrity};
 use neotape_core::protocol::{
@@ -377,7 +378,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     let _ = cli.completions;
     let connect_addr = parse_endpoint(&cli.connect).map_err(|e| CliError::usage(e.to_string()))?;
     let source = cli.media.into_source();
-    if cli.eject && !matches!(source, MediaSource::Tape(_)) {
+    let is_tape = matches!(source, MediaSource::Tape(_));
+    if cli.eject && !is_tape {
         return Err(CliError::usage("--eject is only valid with --tape"));
     }
     let render_mode = resolve_progress_mode(cli.progress.into(), false);
@@ -387,7 +389,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         spool_total_bytes(std::slice::from_ref(&source))
     };
     let mut reader = RecordReader::open(&source)
-        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?;
     let mut stream =
         SocketStream::connect(&connect_addr).map_err(|e| CliError::runtime(e.to_string()))?;
 
@@ -410,19 +412,31 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     if let Some(ref mut p) = progress {
         p.stop();
     }
-    if cli.eject {
-        reader
-            .eject()
-            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
-        write_diagnostic(&format!(
-            "neotape-read: ejected {}",
-            source.display_label()
-        ));
-    }
+    let final_code = complete_read_volume(
+        &source.display_label(),
+        record_count,
+        filemark_count,
+        cli.eject,
+        &mut reader,
+    );
+    Ok(final_code)
+}
+
+fn complete_read_volume(
+    source_label: &str,
+    record_count: u64,
+    filemark_count: u64,
+    eject_requested: bool,
+    reader: &mut RecordReader,
+) -> u8 {
     write_diagnostic(&format!(
         "neotape-read: volume complete: forwarded_frames={record_count} filemarks={filemark_count}"
     ));
-    Ok(EXIT_OK)
+    if eject_requested {
+        finalize_eject_after_completion("neotape-read", source_label, reader.eject(), EXIT_OK)
+    } else {
+        EXIT_OK
+    }
 }
 
 fn main() -> ExitCode {
@@ -431,4 +445,177 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     run_cli("neotape-read", || run(cli))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use neotape_core::format::{
+        ArchiveEndSideband, FLAG_END, FLAG_SIDEBAND, PayloadKind, build_record,
+        chain_archive_digest_step, default_header_template,
+    };
+    use neotape_media::ioctl::{GMT_ONLINE, TapeStatus};
+    use neotape_media::socket::{EndpointAddress, SocketListener};
+    use neotape_media::tape::{MediaDevice, MediaError};
+    use tempfile::TempDir;
+
+    #[derive(Debug)]
+    struct MockEjectReadTape {
+        events: VecDeque<RecordEvent>,
+        fail_eject: bool,
+        ejected: Arc<AtomicBool>,
+    }
+
+    impl MediaDevice for MockEjectReadTape {
+        fn device_label(&self) -> &'static str {
+            "mock-read-tape"
+        }
+        fn read_record(&mut self) -> Result<RecordEvent, MediaError> {
+            Ok(self.events.pop_front().unwrap_or(RecordEvent::End))
+        }
+        fn write_record(&mut self, _data: &[u8]) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn write_filemark(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn rewind(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn eject(&mut self) -> Result<(), MediaError> {
+            self.ejected.store(true, Ordering::SeqCst);
+            if self.fail_eject {
+                Err(MediaError::io(
+                    "mock-read-tape",
+                    "ioctl(MTOFFL)",
+                    io::Error::from_raw_os_error(libc::EIO),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        fn space_to_eod(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn set_variable_block_mode(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn status(&self) -> Result<TapeStatus, MediaError> {
+            Ok(TapeStatus {
+                gstat: GMT_ONLINE,
+                ..TapeStatus::default()
+            })
+        }
+    }
+
+    fn run_mock_read(fail_eject: bool) -> (u8, bool) {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("read-eject.sock");
+        let listener = SocketListener::bind(&EndpointAddress::Unix(sock.clone())).unwrap();
+
+        let uid = [0x6Bu8; 32];
+        let mut h1 = default_header_template(
+            PayloadKind::Raw,
+            4,
+            "read-eject".to_owned(),
+            uid,
+            [0u8; 32],
+            1_718_400_000,
+        );
+        h1.slice_seq_num = 1;
+        h1.global_frame_seq_num = 1;
+        h1.channel_frame_seq_num = 1;
+        h1.volume_seq_num = 1;
+        h1.flags = FLAG_END;
+        let (f1, lh1, _) =
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h1, b"read-body", None).unwrap();
+        let digest = chain_archive_digest_step(&[0u8; 32], &lh1);
+        let mut h2 = h1;
+        h2.channel_type = ChannelType::ArchiveEnd;
+        h2.slice_seq_num = 0;
+        h2.global_frame_seq_num = 2;
+        h2.channel_frame_seq_num = 0;
+        h2.flags = FLAG_END | FLAG_SIDEBAND;
+        h2.sideband_data = ArchiveEndSideband {
+            total_slices: 1,
+            total_content_bytes: 9,
+            archive_digest: digest,
+        }
+        .encode();
+        let (f2, _, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h2, &[], None).unwrap();
+
+        let server = thread::spawn(move || {
+            let mut client = listener.accept().unwrap();
+            client.write_message(&Message::next_frame(4)).unwrap();
+            let m1 = client.read_message().unwrap().unwrap();
+            assert_eq!(m1.msg_type, MessageType::FrameRecord);
+            client.write_message(&Message::ack_frame(1)).unwrap();
+            let m2 = client.read_message().unwrap().unwrap();
+            assert_eq!(m2.msg_type, MessageType::FrameRecord);
+            client.write_message(&Message::ack_frame(2)).unwrap();
+        });
+
+        let ejected = Arc::new(AtomicBool::new(false));
+        let mock = MockEjectReadTape {
+            events: VecDeque::from([
+                RecordEvent::Record {
+                    data: f1,
+                    file_num: 0,
+                    source_name: "mock".to_owned(),
+                },
+                RecordEvent::Filemark {
+                    file_num: 0,
+                    source_name: "mock".to_owned(),
+                },
+                RecordEvent::Record {
+                    data: f2,
+                    file_num: 1,
+                    source_name: "mock".to_owned(),
+                },
+                RecordEvent::End,
+            ]),
+            fail_eject,
+            ejected: Arc::clone(&ejected),
+        };
+        let mut reader = RecordReader::from_device(Box::new(mock));
+        let mut stream = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+        let counters = TransferCounters::default();
+        let mut session = ReadSession {
+            credits: 0,
+            pending_acks: VecDeque::new(),
+            state: MediaReadState::Reading {
+                ignore_archive_end_stop: false,
+            },
+            debug: false,
+        };
+        let (recs, fms) =
+            forward_volume_loop(&mut reader, &mut stream, &mut session, &counters).unwrap();
+        assert_eq!(recs, 2);
+        assert_eq!(fms, 1);
+        let code = complete_read_volume("mock-read-tape", recs, fms, true, &mut reader);
+        server.join().unwrap();
+        (code, ejected.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn read_volume_eject_exit_codes_0_and_4() {
+        assert_eq!(run_mock_read(false), (0, true));
+        assert_eq!(run_mock_read(true), (4, true));
+    }
 }

@@ -677,12 +677,22 @@ fn inspect_media_loop(
     session: &mut InspectSession,
     counters: &TransferCounters,
     print_table: bool,
+    is_tape: bool,
 ) -> Result<(), CliError> {
     loop {
-        match reader
-            .next_record()
-            .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?
-        {
+        let event = match reader.next_record() {
+            Ok(ev) => ev,
+            Err(e) => {
+                // Record mid-scan media faults as compliance issues so summary / JSON output
+                // still reports everything inspected before the failure and exits 1.
+                session.issues.push(format!(
+                    "Media read error: {}",
+                    format_media_error_with_hint(&e, is_tape)
+                ));
+                break;
+            }
+        };
+        match event {
             RecordEvent::End => break,
             RecordEvent::Filemark { .. } => {
                 session.stats.filemarks += 1;
@@ -746,8 +756,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     } else {
         spool_total_bytes(std::slice::from_ref(&source))
     };
+    let is_tape = matches!(source, MediaSource::Tape(_));
     let mut reader = RecordReader::open(&source)
-        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e)))?;
+        .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?;
     let mut session = InspectSession::new(sig_policy, cli.debug, output_mode);
 
     let counters = Arc::new(TransferCounters::default());
@@ -764,13 +775,13 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         print_separator();
     }
 
-    inspect_media_loop(&mut reader, &mut session, &counters, print_table)?;
+    inspect_media_loop(&mut reader, &mut session, &counters, print_table, is_tape)?;
 
     if let Some(ref mut p) = progress {
         p.stop();
     }
 
-    if session.stats.total_frames == 0 {
+    if session.stats.total_frames == 0 && session.issues.is_empty() {
         session
             .issues
             .push("no NeoTape frames found on medium".to_owned());
@@ -808,4 +819,111 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     run_cli("neotape-inspect", || run(cli))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io;
+
+    use neotape_core::format::{FLAG_END, PayloadKind, build_record, default_header_template};
+    use neotape_media::ioctl::{GMT_ONLINE, TapeStatus};
+    use neotape_media::tape::{MediaDevice, MediaError};
+
+    #[derive(Debug)]
+    struct MidErrorTape {
+        events: VecDeque<Result<RecordEvent, MediaError>>,
+    }
+
+    impl MediaDevice for MidErrorTape {
+        fn device_label(&self) -> &'static str {
+            "mock-mid-err"
+        }
+        fn read_record(&mut self) -> Result<RecordEvent, MediaError> {
+            self.events.pop_front().unwrap_or(Ok(RecordEvent::End))
+        }
+        fn write_record(&mut self, _data: &[u8]) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn write_filemark(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn rewind(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_to_eod(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn set_variable_block_mode(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn status(&self) -> Result<TapeStatus, MediaError> {
+            Ok(TapeStatus {
+                gstat: GMT_ONLINE,
+                ..TapeStatus::default()
+            })
+        }
+    }
+
+    #[test]
+    fn mid_scan_media_error_records_issue_instead_of_aborting_summary() {
+        let mut h1 = default_header_template(
+            PayloadKind::Raw,
+            4,
+            "mid-err".to_owned(),
+            [0x77u8; 32],
+            [0u8; 32],
+            1_718_400_000,
+        );
+        h1.slice_seq_num = 1;
+        h1.global_frame_seq_num = 1;
+        h1.channel_frame_seq_num = 1;
+        h1.volume_seq_num = 1;
+        h1.flags = FLAG_END;
+        let (f1, _, _) =
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h1, b"ok-frame", None).unwrap();
+
+        let mock = MidErrorTape {
+            events: VecDeque::from([
+                Ok(RecordEvent::Record {
+                    data: f1,
+                    file_num: 0,
+                    source_name: "mock".to_owned(),
+                }),
+                Err(MediaError::io(
+                    "mock-mid-err",
+                    "read",
+                    io::Error::from_raw_os_error(libc::EIO),
+                )),
+            ]),
+        };
+        let mut reader = RecordReader::from_device(Box::new(mock));
+        let mut session = InspectSession::new(
+            SignaturePolicy::IntegrityOnly,
+            false,
+            InspectOutputMode::Summary,
+        );
+        let counters = TransferCounters::default();
+        inspect_media_loop(&mut reader, &mut session, &counters, false, true).unwrap();
+        assert_eq!(session.stats.total_frames, 1);
+        assert_eq!(session.issues.len(), 1);
+        assert!(
+            session.issues[0].contains("Media read error:"),
+            "unexpected issue: {:?}",
+            session.issues
+        );
+    }
 }

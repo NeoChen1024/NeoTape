@@ -13,7 +13,7 @@ use neotape_cli::{
     collect_ordered_media_sources, handle_completions_if_requested, load_signature_policy,
     parse_size_arg, run_cli,
 };
-use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601, json_quote_str};
+use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601};
 use neotape_core::plan::{HardlinkBudgetPolicy, PlanReader};
 use neotape_media::tape::MediaSource;
 use neotape_session::catalog::CatalogReader;
@@ -31,8 +31,6 @@ enum CatalogFormat {
     List,
     /// Print entry and byte totals per slice (human-readable sizes by default).
     Summary,
-    /// Emit a streaming JSON document containing header metadata and entries.
-    Json,
 }
 
 fn parse_metadata_budget(s: &str) -> Result<usize, String> {
@@ -50,7 +48,7 @@ fn parse_metadata_budget(s: &str) -> Result<usize, String> {
     name = "neotape-catalog",
     version,
     about = "Read or format an archive's leading ch_catalog or a local Plan v1 file",
-    after_help = "Examples:\n  neotape-catalog --tape /dev/nst0 --format summary\n  neotape-catalog -p backup.plan --format list\n  neotape-catalog -p backup.plan --format json -o catalog.json"
+    after_help = "Examples:\n  neotape-catalog --tape /dev/nst0 --format summary\n  neotape-catalog -p backup.plan --format list"
 )]
 struct Cli {
     /// Linux tape device path (repeatable in volume order).
@@ -271,98 +269,6 @@ fn format_summary_entries<R: Read>(
     Ok(())
 }
 
-fn format_json_entries<R: Read>(
-    budget: usize,
-    input: R,
-    output: &mut dyn Write,
-) -> Result<(), CliError> {
-    let mut reader = PlanReader::open(
-        BufReader::with_capacity(256 * 1024, input),
-        budget,
-        HardlinkBudgetPolicy::WarnAndSkip,
-    )
-    .map_err(|e| CliError::runtime(e.to_string()))?;
-    let hdr = reader.header().clone();
-    let name_json = hdr
-        .archive_name
-        .as_deref()
-        .map_or_else(|| "null".to_owned(), json_quote_str);
-    let created_json = hdr.created_utc.map_or_else(
-        || "null".to_owned(),
-        |ts| json_quote_str(&format_utc_iso8601(ts)),
-    );
-    let chdir_json = hdr.chdir.as_deref().map_or_else(
-        || "null".to_owned(),
-        |b| json_quote_str(&escape_bytes_for_diagnostic(b)),
-    );
-    writeln!(
-        output,
-        "{{\n  \"header\": {{\"archive_name\": {name_json}, \"created_utc\": {created_json}, \"chdir\": {chdir_json}}},\n  \"entries\": ["
-    )
-    .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-
-    let mut first = true;
-    while let Some(entry) = reader
-        .next_entry()
-        .map_err(|e| CliError::runtime(e.to_string()))?
-    {
-        if !first {
-            writeln!(output, ",")
-                .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-        }
-        first = false;
-        let kind_s = char::from(entry.kind.as_byte()).to_string();
-        let mtime_json = entry.mtime.map_or_else(
-            || "null".to_owned(),
-            |t| json_quote_str(&format_utc_iso8601(t.sec)),
-        );
-        let uid_json = entry.uid.map_or_else(|| "null".to_owned(), |u| u.to_string());
-        let gid_json = entry.gid.map_or_else(|| "null".to_owned(), |g| g.to_string());
-        let user_json = if entry.uname.is_empty() {
-            "null".to_owned()
-        } else {
-            json_quote_str(&escape_bytes_for_diagnostic(&entry.uname))
-        };
-        let group_json = if entry.gname.is_empty() {
-            "null".to_owned()
-        } else {
-            json_quote_str(&escape_bytes_for_diagnostic(&entry.gname))
-        };
-        let blake3_json = if entry.blake3_hex.is_empty() {
-            "null".to_owned()
-        } else {
-            json_quote_str(&entry.blake3_hex)
-        };
-        let link_json = entry.link_target.as_deref().map_or_else(
-            || "null".to_owned(),
-            |b| json_quote_str(&escape_bytes_for_diagnostic(b)),
-        );
-        write!(
-            output,
-            "    {{\"slice\":{},\"kind\":{},\"size\":{},\"mtime\":{},\"uid\":{},\"user\":{},\"gid\":{},\"group\":{},\"path\":{},\"blake3\":{},\"link_target\":{}}}",
-            entry.slice,
-            json_quote_str(&kind_s),
-            entry.size,
-            mtime_json,
-            uid_json,
-            user_json,
-            gid_json,
-            group_json,
-            json_quote_str(&escape_bytes_for_diagnostic(&entry.path)),
-            blake3_json,
-            link_json,
-        )
-        .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-    }
-    if !first {
-        writeln!(output).map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-    }
-    writeln!(output, "  ]\n}}")
-        .map_err(|e| CliError::runtime(format!("write output failed: {e}")))?;
-    emit_plan_warnings(reader.take_warnings());
-    Ok(())
-}
-
 fn process_stream<R: Read>(
     format: CatalogFormat,
     raw_bytes: bool,
@@ -377,7 +283,6 @@ fn process_stream<R: Read>(
         }
         CatalogFormat::List => format_list_entries(budget, raw_bytes, input, output)?,
         CatalogFormat::Summary => format_summary_entries(budget, raw_bytes, input, output)?,
-        CatalogFormat::Json => format_json_entries(budget, input, output)?,
     }
     output
         .flush()

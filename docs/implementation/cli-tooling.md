@@ -16,7 +16,7 @@ across all NeoTape tools:
 | --- | --- | --- | --- |
 | `-h` | `--help` | Print help text and exit 0. | All 11 |
 | `-V` | `--version` | Print version and exit 0. | All 11 |
-| `-v` | `--verbose` | Enable extra stderr detail (`-v` per slice/file, `-vv` per entry/record). | `plan`, `mt-pax`, `archiver`, `scan`, `dump` |
+| `-v` | `--verbose` | Enable extra detail (stderr on `plan`, `mt-pax`, `archiver`, `dump`, and `scan -vv`; stdout listing on `scan -v`). | `plan`, `mt-pax`, `archiver`, `scan`, `dump` |
 | `-l` | `--listen` | Server socket address (`tcp://host:port` or `unix:///path`). | `archiver`, `raw-store`, `extractor` |
 | `-c` | `--connect` | Client socket address (`tcp://host:port` or `unix:///path`). | `write`, `read` |
 | `-i` | `--input` | Input regular file or `-` for stdin. | `raw-store` |
@@ -58,8 +58,9 @@ Socket endpoints use URI syntax:
 - `unix:///path/to/socket`
 
 Tools that read `--tape` (`neotape-read`, `neotape-inspect`, `neotape-scan`,
-`neotape-dump`, `neotape-catalog`) start at the tape's current position and
-never rewind before or after reading. Position the tape first, for example with
+`neotape-dump`, `neotape-catalog`) start at the current tape position. They do
+not rewind before reading, and only `neotape-read --eject` rewinds and ejects
+after reading. Position the tape first, for example with
 `mt -f /dev/nst0 rewind`.
 
 Opening a `--tape` device first requests variable block mode (`MTSETBLK 0`), so
@@ -80,9 +81,19 @@ only when that fixed block size equals every record size used.
   derivation. A value beginning with `hex:` is decoded as hexadecimal raw
   bytes; any other value uses its raw UTF-8 bytes. `--uid-salt` and
   `--archive-uid <HEX64>` are mutually exclusive.
-- Exit codes: `0` success, `1` runtime or validation error, `2` invalid CLI
-  usage, `3` (`neotape-write` only) volume capacity reached and another volume
-  is required.
+- Exit codes:
+  - `0`: success.
+  - `1`: runtime or validation error.
+  - `2`: invalid CLI usage.
+  - `3`: (`neotape-write` only) volume capacity reached; another volume is
+    required.
+  - `4`: (`neotape-write` and `neotape-read` with `--eject`) volume completed,
+    but eject failed.
+  - `7`: (`neotape-write` with `--eject`) volume capacity reached, but eject
+    failed (`3 | 4`).
+  Bit `4` marks an eject failure on a valid volume result. Scripts must compare
+  exact exit codes, not `rc & 3`. For example, `SIGTERM` exits with `143`, whose
+  low two bits also equal `3`.
 
 ## TCP Archive Pipeline
 
@@ -137,7 +148,7 @@ neotape-write --connect tcp://tapehost:9000 --null --max-volume-bytes 1T
 - `--erase` | `--append` | `--resume` (mutually exclusive; default refuses to
   overwrite non-empty media).
 - `--eject`: rewind and eject the tape cartridge (`MTOFFL`) after a completed
-  or full volume (`--tape` only).
+  or full volume (`--tape` only; sets exit bit `4` if eject fails).
 - `--skip-position-check`: bypass the media position check (requires
   `--resume`).
 - `--recovery-bundle <FILE.tar>`: write a BOT tar bundle before the first
@@ -158,8 +169,8 @@ archive's block size. On `--spool`, the writer copies the tar to
 `RECOVERY.TAR` outside the numbered `NT<file-num>.NTS` stream.
 
 When physical EOT, `--max-volume-bytes`, or spool `ENOSPC` stops a volume,
-`neotape-write` does not acknowledge the incomplete record and exits with
-status `3`.
+`neotape-write` does not acknowledge the incomplete record. It exits with status
+`3`, or `7` if `--eject` fails.
 
 ## Resuming an Interrupted Archive
 
@@ -326,10 +337,9 @@ neotape-catalog --tape /dev/nst0 > home.plan
 # Read a multi-volume catalog in order:
 neotape-catalog --spool ./vol1 --spool ./vol2 > home.plan
 
-# Format entries, per-slice totals, or streaming JSON:
+# Format entries or per-slice totals:
 neotape-catalog --spool ./in --format list
 neotape-catalog --plan home.plan --format summary
-neotape-catalog --plan home.plan --format json -o catalog.json
 ```
 
 Reads the leading `ch_catalog` tape file from media (stopping at `END = 1`) or
@@ -340,7 +350,7 @@ carries a non-zero `base_archive_uid`.
 Options:
 - `--tape <DEV>` / `--spool <DIR>` (repeatable in volume order) |
   `-p, --plan <FILE>` (exactly one source mode required).
-- `--format <raw|list|summary|json>` (default `raw`).
+- `--format <raw|list|summary>` (default `raw`).
 - `--bytes`: show exact decimal byte counts instead of human-readable sizes in
   `list` and `summary` formats.
 - `-o, --output <FILE|->` (default `-`).
@@ -384,7 +394,7 @@ keeps listening for the correct volume.
 - `--tape <DEV>` | `--spool <DIR>` (exactly one required).
 - `-c, --connect <tcp://|unix://>` (required).
 - `--eject`: rewind and eject the tape cartridge (`MTOFFL`) after reading the
-  volume (`--tape` only).
+  volume (`--tape` only; exits with status `4` if eject fails).
 - `--debug`.
 
 ## Inspect (`neotape-inspect`)

@@ -870,6 +870,7 @@ fn build_configs(
         buffer_waterline_pct: cli.buffer_waterline,
         metadata_buffer_size: cli.metadata_buffer_size,
         verbose: cli.verbose,
+        log_label: "neotape-archiver".to_owned(),
     };
     (fb_cfg, pax_opts)
 }
