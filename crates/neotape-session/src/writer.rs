@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
 use neotape_core::common::hex_encode;
@@ -667,18 +667,43 @@ impl SessionState {
     }
 }
 
+enum TxCommand {
+    Credit(u32),
+    AckAndCredit { ack_seq: u64, credit_delta: u32 },
+    ShutdownWrite,
+    SendErrorAndShutdownWrite(String),
+}
+
 struct SharedSession {
     state: Mutex<SessionState>,
     cv: Condvar,
-    tx: Mutex<SocketStream>,
+    tx_chan: Mutex<Option<mpsc::Sender<TxCommand>>>,
 }
 
 impl SharedSession {
-    fn replenish_credits(&self) -> Result<(), WriterError> {
-        let mut tx = self
-            .tx
+    fn send_tx(&self, cmd: TxCommand) -> Result<(), WriterError> {
+        let guard = self
+            .tx_chan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ref tx) = *guard else {
+            return Err(WriterError::Protocol("writer tx channel closed".to_owned()));
+        };
+        tx.send(cmd)
+            .map_err(|_| WriterError::Protocol("writer tx thread disconnected".to_owned()))
+    }
+
+    fn close_tx_chan(&self) {
+        let mut guard = self
+            .tx_chan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.take();
+    }
+
+    /// Reserve and enqueue `next_frame` credits without blocking on socket writes (breaks the
+    /// Unix-socket 3-way deadlock between archiver send, writer ACK send, and `receive_loop` — M1).
+    fn replenish_credits(&self) -> Result<(), WriterError> {
         let delta = {
             let mut st = self
                 .state
@@ -687,10 +712,66 @@ impl SharedSession {
             st.reserve_credit_delta()
         };
         if delta > 0 {
-            tx.write_message(&Message::next_frame(delta))
-                .map_err(|e| WriterError::Protocol(e.to_string()))?;
+            self.send_tx(TxCommand::Credit(delta))?;
         }
         Ok(())
+    }
+}
+
+fn tx_thread_main(
+    shared: &Arc<SharedSession>,
+    mut tx_stream: SocketStream,
+    rx: &mpsc::Receiver<TxCommand>,
+) {
+    let mut write_err: Option<String> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            TxCommand::Credit(delta) => {
+                if let Err(e) = tx_stream.write_message(&Message::next_frame(delta)) {
+                    write_err = Some(e.to_string());
+                    break;
+                }
+            }
+            TxCommand::AckAndCredit {
+                ack_seq,
+                credit_delta,
+            } => {
+                if let Err(e) = tx_stream.write_message(&Message::ack_frame(ack_seq)) {
+                    write_err = Some(e.to_string());
+                    break;
+                }
+                if credit_delta > 0
+                    && let Err(e) = tx_stream.write_message(&Message::next_frame(credit_delta))
+                {
+                    write_err = Some(e.to_string());
+                    break;
+                }
+            }
+            TxCommand::ShutdownWrite => {
+                let _ = tx_stream.shutdown_write();
+                return;
+            }
+            TxCommand::SendErrorAndShutdownWrite(msg) => {
+                let _ = tx_stream.send_error(msg);
+                let _ = tx_stream.shutdown_write();
+                return;
+            }
+        }
+    }
+
+    if let Some(msg) = write_err {
+        {
+            let mut st = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.stop_credits = true;
+            if st.status == SessionStatus::Running {
+                st.status = SessionStatus::Failed;
+                st.error = Some(WriterError::Protocol(msg));
+            }
+        }
+        shared.cv.notify_all();
     }
 }
 
@@ -755,37 +836,29 @@ fn commit_frame_item(
     let is_archive_end = header.channel_type == ChannelType::ArchiveEnd;
     let stop_after = at_eot || is_archive_end;
 
-    {
-        let mut tx = shared
-            .tx
+    let delta = {
+        let mut st = shared
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let delta = {
-            let mut st = shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.output_bytes += u64::try_from(bytes.len()).expect("usize fits in u64");
-            st.frames += 1;
-            st.last_volume_seq = header.volume_seq_num;
-            st.last_slice_seq = header.slice_seq_num;
-            st.last_global_seq = header.global_frame_seq_num;
-            st.last_was_archive_end = is_archive_end;
-            st.in_flight_frames = st.in_flight_frames.saturating_sub(1);
-            if stop_after {
-                st.stop_credits = true;
-                0
-            } else {
-                st.reserve_credit_delta()
-            }
-        };
-        tx.write_message(&Message::ack_frame(header.global_frame_seq_num))
-            .map_err(|e| WriterError::Protocol(e.to_string()))?;
-        if delta > 0 {
-            tx.write_message(&Message::next_frame(delta))
-                .map_err(|e| WriterError::Protocol(e.to_string()))?;
+        st.output_bytes += u64::try_from(bytes.len()).expect("usize fits in u64");
+        st.frames += 1;
+        st.last_volume_seq = header.volume_seq_num;
+        st.last_slice_seq = header.slice_seq_num;
+        st.last_global_seq = header.global_frame_seq_num;
+        st.last_was_archive_end = is_archive_end;
+        st.in_flight_frames = st.in_flight_frames.saturating_sub(1);
+        if stop_after {
+            st.stop_credits = true;
+            0
+        } else {
+            st.reserve_credit_delta()
         }
-    }
+    };
+    shared.send_tx(TxCommand::AckAndCredit {
+        ack_seq: header.global_frame_seq_num,
+        credit_delta: delta,
+    })?;
 
     if is_archive_end {
         sink.filemark()?;
@@ -803,6 +876,7 @@ fn output_thread_main(
     mut sink: RecordSink,
     mut before_first_write: Option<BeforeFirstWrite>,
     buffer_capacity: usize,
+    abort_rx: &SocketStream,
 ) -> RecordSink {
     let mut final_status = SessionStatus::Failed;
     let mut final_error: Option<WriterError> = None;
@@ -814,11 +888,14 @@ fn output_thread_main(
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !st.input_closed && st.queue.is_empty() {
+            while st.status == SessionStatus::Running && !st.input_closed && st.queue.is_empty() {
                 st = shared
                     .cv
                     .wait(st)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if st.status != SessionStatus::Running {
+                return Ok(st.status);
             }
             let Some(item) = st.queue.pop_front() else {
                 return Ok(SessionStatus::Failed);
@@ -860,34 +937,35 @@ fn output_thread_main(
         _ => None,
     };
 
-    {
+    let already_failed = {
         let mut st = shared
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.stop_credits = true;
-        st.status = final_status;
-        st.error = final_error;
-    }
+        if st.status == SessionStatus::Running {
+            st.status = final_status;
+            st.error = final_error;
+            false
+        } else {
+            true
+        }
+    };
     shared.cv.notify_all();
 
-    let mut tx = shared
-        .tx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if final_status == SessionStatus::Failed {
         if let Some(msg) = local_err_msg {
-            let _ = tx.send_error(msg);
-            let _ = tx.shutdown_write();
+            let _ = shared.send_tx(TxCommand::SendErrorAndShutdownWrite(msg));
+            // Abort the reader half on local media/resume faults so an archiver blocked sending
+            // a frame unblocks immediately, drains our Error message, and lets tx_thread finish.
+            if !is_protocol_err {
+                let _ = abort_rx.shutdown_read();
+            }
+        } else if !already_failed && !is_protocol_err {
+            let _ = shared.send_tx(TxCommand::ShutdownWrite);
         }
-        // Only abort the reader half on local media/resume faults; on a peer socket write
-        // failure (such as Broken pipe), leave rx open so receive_loop / write_volume can read
-        // a queued MessageType::Error frame from the producer.
-        if !is_protocol_err {
-            let _ = tx.shutdown_read();
-        }
-    } else {
-        let _ = tx.shutdown_write();
+    } else if !already_failed {
+        let _ = shared.send_tx(TxCommand::ShutdownWrite);
     }
     sink
 }
@@ -1198,6 +1276,81 @@ fn receive_loop_inner(
     }
 }
 
+fn finish_write_volume(
+    shared: &SharedSession,
+    rx_stream: &mut SocketStream,
+    returned_sink: RecordSink,
+    receive_error: Option<WriterError>,
+    tx_handle: thread::JoinHandle<()>,
+) -> Result<(RecordSink, WriteResult), WriterError> {
+    let is_source_err = |e: &WriterError| {
+        matches!(e, WriterError::Protocol(msg) if msg.starts_with("source error:"))
+    };
+    let cur_status = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .status;
+    if matches!(cur_status, SessionStatus::Complete | SessionStatus::VolumeFull) {
+        // Drain any remaining inbound bytes BEFORE joining tx_handle so an archiver blocked
+        // mid-frame unblocks, drains our final ACKs + ShutdownWrite, and closes cleanly.
+        discard_until_close(rx_stream);
+    } else if receive_error.as_ref().is_some_and(|e| !is_source_err(e)) {
+        // Local receiver error (not a producer Error frame): unblock a peer stuck writing so
+        // tx_handle cannot stall waiting to flush earlier ACKs.
+        let _ = rx_stream.shutdown_read();
+    }
+    shared.close_tx_chan();
+    let _ = tx_handle.join();
+
+    let (status, out_err, frames, final_global_seq) = {
+        let mut st = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (st.status, st.error.take(), st.frames, st.last_global_seq)
+    };
+    if let Some(err) = receive_error.as_ref()
+        && is_source_err(err)
+        && matches!(out_err, None | Some(WriterError::Protocol(_)))
+    {
+        return Err(receive_error.expect("checked Some"));
+    }
+    if let Some(err) = out_err {
+        if matches!(err, WriterError::Protocol(_))
+            && let Some(msg) = rx_stream.read_pending_error_message()
+        {
+            return Err(WriterError::Protocol(format!("source error: {msg}")));
+        }
+        return Err(err);
+    }
+    if let Some(err) = receive_error {
+        return Err(err);
+    }
+
+    match status {
+        SessionStatus::Complete => Ok((
+            returned_sink,
+            WriteResult {
+                status: WriteStatus::Complete,
+                frames,
+                final_global_seq,
+            },
+        )),
+        SessionStatus::VolumeFull => Ok((
+            returned_sink,
+            WriteResult {
+                status: WriteStatus::VolumeFull,
+                frames,
+                final_global_seq,
+            },
+        )),
+        SessionStatus::Running | SessionStatus::Failed => Err(WriterError::Protocol(
+            "archive ended without archive_end".to_owned(),
+        )),
+    }
+}
+
 /// Execute one pipelined per-volume write session over an already-connected (and optionally
 /// authenticated) socket stream, returning the sink and [`WriteResult`].
 pub fn write_volume(
@@ -1213,21 +1366,28 @@ pub fn write_volume(
     let tx_stream = rx_stream
         .try_clone()
         .map_err(|e| WriterError::Protocol(format!("clone socket failed: {e}")))?;
+    let abort_rx = rx_stream
+        .try_clone()
+        .map_err(|e| WriterError::Protocol(format!("clone socket failed: {e}")))?;
 
+    let (tx_sender, tx_receiver) = mpsc::channel();
     let shared = Arc::new(SharedSession {
         state: Mutex::new(SessionState::new()),
         cv: Condvar::new(),
-        tx: Mutex::new(tx_stream),
+        tx_chan: Mutex::new(Some(tx_sender)),
     });
 
     let render_mode = resolve_progress_mode(opts.progress_mode, false);
     let mut progress =
         start_writer_progress(&shared, opts.buffer_capacity, render_mode, opts.total_bytes);
+    let tx_shared = Arc::clone(&shared);
+    let tx_handle = thread::spawn(move || tx_thread_main(&tx_shared, tx_stream, &tx_receiver));
     let out_shared = Arc::clone(&shared);
     let capacity = opts.buffer_capacity;
     let before_first = opts.before_first_write;
-    let out_handle =
-        thread::spawn(move || output_thread_main(&out_shared, sink, before_first, capacity));
+    let out_handle = thread::spawn(move || {
+        output_thread_main(&out_shared, sink, before_first, capacity, &abort_rx)
+    });
 
     let mut ctx = ReceiverContext {
         sig_policy: opts.sig_policy,
@@ -1256,56 +1416,7 @@ pub fn write_volume(
         p.stop();
     }
 
-    let (status, out_err, frames, final_global_seq) = {
-        let mut st = shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (st.status, st.error.take(), st.frames, st.last_global_seq)
-    };
-    let is_source_err = |e: &WriterError| {
-        matches!(e, WriterError::Protocol(msg) if msg.starts_with("source error:"))
-    };
-    if let Some(err) = receive_error.as_ref()
-        && is_source_err(err)
-        && matches!(out_err, None | Some(WriterError::Protocol(_)))
-    {
-        return Err(receive_error.expect("checked Some"));
-    }
-    if let Some(err) = out_err {
-        if matches!(err, WriterError::Protocol(_))
-            && let Some(msg) = rx_stream.read_pending_error_message()
-        {
-            return Err(WriterError::Protocol(format!("source error: {msg}")));
-        }
-        return Err(err);
-    }
-    if let Some(err) = receive_error {
-        return Err(err);
-    }
-    discard_until_close(&mut rx_stream);
-
-    match status {
-        SessionStatus::Complete => Ok((
-            returned_sink,
-            WriteResult {
-                status: WriteStatus::Complete,
-                frames,
-                final_global_seq,
-            },
-        )),
-        SessionStatus::VolumeFull => Ok((
-            returned_sink,
-            WriteResult {
-                status: WriteStatus::VolumeFull,
-                frames,
-                final_global_seq,
-            },
-        )),
-        SessionStatus::Running | SessionStatus::Failed => Err(WriterError::Protocol(
-            "archive ended without archive_end".to_owned(),
-        )),
-    }
+    finish_write_volume(&shared, &mut rx_stream, returned_sink, receive_error, tx_handle)
 }
 
 #[cfg(test)]
@@ -1872,11 +1983,146 @@ mod tests {
             done.store(true, Ordering::Relaxed);
             server.join().unwrap();
 
-            assert!(
-                elapsed < std::time::Duration::from_secs(3),
-                "trailing_partial={trailing_partial}: writer hung for {elapsed:?}"
-            );
-            assert!(matches!(res, Err(WriterError::Protocol(_))));
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "trailing_partial={trailing_partial}: writer hung for {elapsed:?}"
+        );
+        assert!(matches!(res, Err(WriterError::Protocol(_))));
         }
+    }
+
+    #[derive(Debug)]
+    struct StallingDevice {
+        writes: usize,
+    }
+
+    impl MediaDevice for StallingDevice {
+        fn device_label(&self) -> &'static str {
+            "stalling-dev"
+        }
+        fn read_record(&mut self) -> Result<RecordEvent, MediaError> {
+            Ok(RecordEvent::End)
+        }
+        fn write_record(&mut self, _data: &[u8]) -> Result<(), MediaError> {
+            self.writes += 1;
+            if self.writes.is_multiple_of(32) {
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(())
+        }
+        fn write_filemark(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn rewind(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_to_eod(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn set_variable_block_mode(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn status(&self) -> Result<TapeStatus, MediaError> {
+            Ok(TapeStatus {
+                gstat: GMT_ONLINE | GMT_BOT | GMT_EOD,
+                ..TapeStatus::default()
+            })
+        }
+    }
+
+    #[test]
+    fn unix_socket_stalled_sink_does_not_deadlock_with_volume_server_m1() {
+        use crate::frame_builder::{FrameBuilder, FrameBuilderConfig};
+        use crate::volume_server::{VolumeServerOptions, run_volume_server};
+
+        // Stream 128 x 256 KiB frames (32 MiB > Unix socket send/recv buffer) with periodic
+        // sink stalls so both directions of the Unix socket experience heavy backpressure.
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("m1-deadlock.sock");
+        let uid = [0x91u8; 32];
+        let opts = VolumeServerOptions {
+            listen_address: EndpointAddress::Unix(sock.clone()),
+            listen_display: format!("unix://{}", sock.display()),
+            log_label: "m1-test-srv".to_owned(),
+            archive_uid: uid,
+            volume_block_size_kib: 256,
+            replay_window: 256,
+            queue_capacity: 16,
+            first_global_seq: 1,
+            initial_volume_seq_num: 1,
+            frame_signer: None,
+            on_ack: None,
+            progress_counters: None,
+            debug: false,
+        };
+        let srv = thread::spawn(move || {
+            run_volume_server(opts, move |q| {
+                let mut fb = FrameBuilder::new(FrameBuilderConfig {
+                    payload_kind: PayloadKind::Raw,
+                    volume_block_size_kib: 256,
+                    archive_name: "m1-unix".to_owned(),
+                    archive_uid: uid,
+                    base_archive_uid: [0u8; 32],
+                    created_utc: 1_718_400_000,
+                    signed: false,
+                    first_global_seq: 1,
+                    initial_content_bytes: 0,
+                    initial_archive_digest: [0u8; 32],
+                })
+                .map_err(|e| e.to_string())?;
+                fb.begin_content_slice(1).map_err(|e| e.to_string())?;
+                let payload = vec![0x5Au8; 256 * 1024 - 512];
+                for _ in 0..128 {
+                    for f in fb.feed(&payload).map_err(|e| e.to_string())? {
+                        q.send_frame(f)?;
+                    }
+                }
+                q.send_frame(fb.finish_stream().map_err(|e| e.to_string())?)?;
+                q.send_tape_eof()?;
+                q.send_frame(fb.build_archive_end().map_err(|e| e.to_string())?)?;
+                Ok(())
+            })
+        });
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(std::time::Instant::now() < dl);
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let start = std::time::Instant::now();
+        let stream = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+        let sink = RecordSink::new(Box::new(StallingDevice { writes: 0 }), false, None, 0).unwrap();
+        let (_sink, result) = write_volume(
+            stream,
+            sink,
+            WriteVolumeOptions {
+                sig_policy: SignaturePolicy::IntegrityOnly,
+                pinned_uid: None,
+                buffer_capacity: 16 * 1024 * 1024,
+                resume_mode: false,
+                before_first_write: None,
+                progress_mode: ProgressMode::Never,
+                total_bytes: None,
+                debug: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, WriteStatus::Complete);
+        assert_eq!(result.frames, 129);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let summary = srv.join().unwrap().unwrap();
+        assert_eq!(summary.committed_frames, 129);
     }
 }

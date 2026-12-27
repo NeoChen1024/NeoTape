@@ -406,10 +406,13 @@ Extraction policy flags (`neotape-extractor --extract-dir` and `mt-pax --extract
 By default, the extractor restores `01777` mode bits and strips `setuid` and
 `setgid` bits. It overwrites existing entries without following symlinks. It
 allows symlink targets, skips `c` and `b` device nodes with a warning, and
-restores ownership only when running as root.
+restores ownership only when running as root. Non-fatal per-entry OS errors
+log a message, allow remaining entries to finish, and exit with status `1`.
+With `--salvage --extract-dir`, skipped frames resync forward on 512-byte
+blocks and log interrupted filenames.
 
-- `--reject-unsafe-symlinks`: reject symlinks whose target is absolute or
-  escapes the extraction root.
+- `--reject-unsafe-symlinks`: reject symlinks (and hardlinks to symlinks) whose
+  target is absolute, contains `..` after a name, or escapes the root.
 - `--numeric-owner`: use numeric `uid`/`gid` instead of `uname`/`gname` lookups.
 - `--no-same-owner` / `--same-owner`: disable or force ownership restoration.
 - `--preserve-special-bits`: restore `setuid` and `setgid` mode bits (`07777`).

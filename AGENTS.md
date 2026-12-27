@@ -43,9 +43,10 @@ Release binaries live under `target/release/`. Use `cargo build --release
   `LinuxTapeDevice`, `SpoolReader`/`SpoolWriter`, `NullDevice`, and TCP/UDS
   sockets. Isolate `unsafe` FFI calls here with `#[expect(unsafe_code)]` and a
   `// SAFETY:` comment.
-- `crates/neotape-pax/`: pure-Rust POSIX PAX encoder (`pax_codec`), opaque
-  `OsStr` path rules (`source_spec`), filesystem scanner (`walker`), parallel
-  slice packer (`planner`), and 5-role pipeline (`pipeline`).
+- `crates/neotape-pax/`: pure-Rust POSIX PAX encoder (`pax_codec`), push-based
+  decoder (`pax_decode`), safe `O_NOFOLLOW` extractor (`extract`,
+  `extract_sys`), opaque `OsStr` path rules (`source_spec`), filesystem scanner
+  (`walker`), parallel slice packer (`planner`), and 5-role pipeline (`pipeline`).
 - `crates/neotape-session/`: `FrameBuilder`, `VolumeServer`, `writer`,
   `extractor`, `CatalogReader`, and stderr `progress`.
 - `crates/neotape-cli/`: 11 binaries parsed with `clap` (`OsString` for paths,

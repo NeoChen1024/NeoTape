@@ -134,6 +134,38 @@ pub(crate) fn symlinkat_entry(target: &CStr, parent_fd: RawFd, name: &CStr) -> i
     Ok(())
 }
 
+/// Read the raw byte target of a symbolic link at `(parent_fd, name)` via `readlinkat(2)`.
+#[expect(unsafe_code)]
+pub(crate) fn readlinkat_entry(parent_fd: RawFd, name: &CStr) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `parent_fd` is an open dir fd, `name` is valid CStr, `buf` is valid for `buf.len()`.
+        let n = unsafe {
+            libc::readlinkat(
+                parent_fd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = usize::try_from(n).expect("non-negative ssize_t");
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        if buf.len() >= 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "symlink target exceeds 1 MiB",
+            ));
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
 /// Create a hard link without following symlinks on the target (`flags = 0` per POSIX `linkat`).
 #[expect(unsafe_code)]
 pub(crate) fn linkat_entry(
@@ -211,14 +243,19 @@ pub(crate) fn fchmod_fd(fd: RawFd, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// `fchmodat(2)` on a freshly created non-symlink special file (FIFO or device node).
-///
-/// Linux `fchmodat` does not support `AT_SYMLINK_NOFOLLOW`, so callers MUST first verify via
-/// [`fstatat_nofollow`] that the child is a FIFO or device node before calling this.
+/// `fchmodat(..., AT_SYMLINK_NOFOLLOW)` on a direct child (never follows symlinks — m3/m4).
 #[expect(unsafe_code)]
-pub(crate) fn fchmodat_special(parent_fd: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
-    // SAFETY: caller verified `(parent_fd, name)` is a non-symlink FIFO/device node.
-    let rc = unsafe { libc::fchmodat(parent_fd, name.as_ptr(), (mode & 0o7777) as libc::mode_t, 0) };
+pub(crate) fn fchmodat_nofollow(parent_fd: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
+    // SAFETY: `parent_fd` is an open directory fd, `name` is a valid CStr, and
+    // `AT_SYMLINK_NOFOLLOW` guarantees symlinks are never dereferenced (uses `fchmodat2` on Linux).
+    let rc = unsafe {
+        libc::fchmodat(
+            parent_fd,
+            name.as_ptr(),
+            (mode & 0o7777) as libc::mode_t,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }

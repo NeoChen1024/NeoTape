@@ -54,6 +54,10 @@ pub trait PaxDecodeSink {
 
     /// Called after all `meta.size` payload bytes of the active regular file have been delivered.
     fn end_file(&mut self) -> Result<(), String>;
+
+    /// Called in salvage mode when a corrupt/desynced tar block is skipped while resyncing to
+    /// the next valid 512-byte header.
+    fn on_salvage_warning(&mut self, _msg: &str) {}
 }
 
 /// Parsed keyword overrides from a PAX `'x'` (per-entry) or `'g'` (global) extended header.
@@ -116,10 +120,14 @@ enum DecoderState {
     Padding {
         remaining: usize,
     },
-    SawOneZeroBlock {
+    /// Salvage mode: scanning 512-byte blocks forward until a valid USTAR/PAX header appears.
+    Resyncing {
         buf: [u8; TAR_BLOCK_SIZE],
         filled: usize,
+        skipped_blocks: u64,
     },
+    /// Reached clean end-of-archive (first all-zero 512-byte block); ignore trailing zero
+    /// padding blocks (standard tar blocking factor), reject non-zero trailing garbage.
     EndOfArchive,
 }
 
@@ -152,9 +160,14 @@ impl fmt::Debug for DecoderState {
                 .debug_struct("Padding")
                 .field("remaining", remaining)
                 .finish(),
-            Self::SawOneZeroBlock { filled, .. } => f
-                .debug_struct("SawOneZeroBlock")
+            Self::Resyncing {
+                filled,
+                skipped_blocks,
+                ..
+            } => f
+                .debug_struct("Resyncing")
                 .field("filled", filled)
+                .field("skipped_blocks", skipped_blocks)
                 .finish(),
             Self::EndOfArchive => f.write_str("EndOfArchive"),
         }
@@ -168,6 +181,7 @@ pub struct PaxStreamDecoder {
     global_pax: PaxOverrides,
     next_pax: Option<PaxOverrides>,
     saw_eoa: bool,
+    salvage: bool,
 }
 
 impl Default for PaxStreamDecoder {
@@ -179,6 +193,13 @@ impl Default for PaxStreamDecoder {
 impl PaxStreamDecoder {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_salvage(false)
+    }
+
+    /// Construct a decoder; when `salvage` is `true`, header/PAX decode errors log a warning
+    /// and scan forward in 512-byte steps to the next valid USTAR header instead of aborting.
+    #[must_use]
+    pub fn with_salvage(salvage: bool) -> Self {
         Self {
             state: DecoderState::Header {
                 buf: [0u8; TAR_BLOCK_SIZE],
@@ -187,10 +208,22 @@ impl PaxStreamDecoder {
             global_pax: PaxOverrides::default(),
             next_pax: None,
             saw_eoa: false,
+            salvage,
         }
     }
 
-    /// Returns `true` if the standard two-zero-block end-of-archive marker was decoded.
+    /// Drop any active file/header state after a skipped NeoTape frame in salvage mode and
+    /// scan forward in 512-byte steps for the next valid tar header.
+    pub fn enter_salvage_resync(&mut self) {
+        self.next_pax = None;
+        self.state = DecoderState::Resyncing {
+            buf: [0u8; TAR_BLOCK_SIZE],
+            filled: 0,
+            skipped_blocks: 0,
+        };
+    }
+
+    /// Returns `true` if a zero end-of-archive block was decoded.
     #[must_use]
     pub fn saw_eoa(&self) -> bool {
         self.saw_eoa
@@ -211,23 +244,31 @@ impl PaxStreamDecoder {
                     input = &input[take..];
                     if *filled == TAR_BLOCK_SIZE {
                         let block = *buf;
-                        self.process_header_block(&block, sink)?;
+                        self.handle_header_or_resync(&block, sink)?;
                     }
                 }
-                DecoderState::SawOneZeroBlock { buf, filled } => {
+                DecoderState::Resyncing {
+                    buf,
+                    filled,
+                    skipped_blocks,
+                } => {
                     let take = (TAR_BLOCK_SIZE - *filled).min(input.len());
                     buf[*filled..*filled + take].copy_from_slice(&input[..take]);
                     *filled += take;
                     input = &input[take..];
                     if *filled == TAR_BLOCK_SIZE {
                         let block = *buf;
-                        if is_all_zero(&block) {
-                            self.saw_eoa = true;
-                            self.state = DecoderState::EndOfArchive;
+                        if is_valid_resync_header(&block) {
+                            let skipped = *skipped_blocks;
+                            if skipped > 0 {
+                                sink.on_salvage_warning(&format!(
+                                    "salvage resynced after skipping {skipped} non-header 512-byte blocks"
+                                ));
+                            }
+                            self.handle_header_or_resync(&block, sink)?;
                         } else {
-                            // Tolerate a single zero block followed by another valid header
-                            // (matching GNU tar / bsdtar), while rejecting corrupt headers.
-                            self.process_header_block(&block, sink)?;
+                            *filled = 0;
+                            *skipped_blocks += 1;
                         }
                     }
                 }
@@ -245,7 +286,7 @@ impl PaxStreamDecoder {
                         let global = *is_global;
                         let pad = *pad_remaining;
                         let payload = std::mem::take(buf);
-                        self.finish_pax_payload(global, &payload, pad)?;
+                        self.finish_pax_payload(global, &payload, pad, sink)?;
                     }
                 }
                 DecoderState::FileData {
@@ -260,15 +301,7 @@ impl PaxStreamDecoder {
                     input = &input[take..];
                     if *remaining == 0 {
                         let pad = *pad_remaining;
-                        sink.end_file().map_err(PaxDecodeError::Sink)?;
-                        self.state = if pad > 0 {
-                            DecoderState::Padding { remaining: pad }
-                        } else {
-                            DecoderState::Header {
-                                buf: [0u8; TAR_BLOCK_SIZE],
-                                filled: 0,
-                            }
-                        };
+                        self.finish_file_data(pad, sink)?;
                     }
                 }
                 DecoderState::Padding { remaining } => {
@@ -284,13 +317,57 @@ impl PaxStreamDecoder {
                 }
                 DecoderState::EndOfArchive => {
                     if input.iter().any(|&b| b != 0) {
-                        return Err(PaxDecodeError::TrailingGarbageAfterEoa);
+                        if self.salvage {
+                            sink.on_salvage_warning(
+                                "non-zero data after EOA marker in salvage mode; resyncing",
+                            );
+                            self.enter_salvage_resync();
+                        } else {
+                            return Err(PaxDecodeError::TrailingGarbageAfterEoa);
+                        }
+                    } else {
+                        input = &[];
                     }
-                    input = &[];
                 }
             }
         }
         Ok(())
+    }
+
+    fn finish_file_data(
+        &mut self,
+        pad: usize,
+        sink: &mut dyn PaxDecodeSink,
+    ) -> Result<(), PaxDecodeError> {
+        sink.end_file().map_err(PaxDecodeError::Sink)?;
+        self.state = if pad > 0 {
+            DecoderState::Padding { remaining: pad }
+        } else {
+            DecoderState::Header {
+                buf: [0u8; TAR_BLOCK_SIZE],
+                filled: 0,
+            }
+        };
+        Ok(())
+    }
+
+    fn handle_header_or_resync(
+        &mut self,
+        block: &[u8; TAR_BLOCK_SIZE],
+        sink: &mut dyn PaxDecodeSink,
+    ) -> Result<(), PaxDecodeError> {
+        match self.process_header_block(block, sink) {
+            Ok(()) => Ok(()),
+            Err(PaxDecodeError::Sink(msg)) => Err(PaxDecodeError::Sink(msg)),
+            Err(err) if self.salvage => {
+                sink.on_salvage_warning(&format!(
+                    "salvage skipped corrupt tar header ({err}); scanning for next valid header"
+                ));
+                self.enter_salvage_resync();
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn finish_pax_payload(
@@ -298,8 +375,19 @@ impl PaxStreamDecoder {
         is_global: bool,
         payload: &[u8],
         pad: usize,
+        sink: &mut dyn PaxDecodeSink,
     ) -> Result<(), PaxDecodeError> {
-        let parsed = parse_pax_records(payload)?;
+        let parsed = match parse_pax_records(payload) {
+            Ok(p) => p,
+            Err(err) if self.salvage => {
+                sink.on_salvage_warning(&format!(
+                    "salvage skipped corrupt PAX extended header ({err}); scanning for next valid header"
+                ));
+                self.enter_salvage_resync();
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         if is_global {
             self.global_pax.merge_from(&parsed);
         } else {
@@ -326,14 +414,12 @@ impl PaxStreamDecoder {
             ));
         }
         match self.state {
-            DecoderState::EndOfArchive | DecoderState::Header { filled: 0, .. } => Ok(()),
-            DecoderState::SawOneZeroBlock { filled: 0, .. } => {
-                // Single trailing zero block at EOF is tolerated by POSIX/tar readers.
-                Ok(())
-            }
-            DecoderState::Header { .. } | DecoderState::SawOneZeroBlock { .. } => Err(
-                PaxDecodeError::UnexpectedEof("truncated 512-byte tar header block"),
-            ),
+            DecoderState::EndOfArchive
+            | DecoderState::Header { filled: 0, .. }
+            | DecoderState::Resyncing { .. } => Ok(()),
+            DecoderState::Header { .. } => Err(PaxDecodeError::UnexpectedEof(
+                "truncated 512-byte tar header block",
+            )),
             DecoderState::PaxPayload { .. } => Err(PaxDecodeError::UnexpectedEof(
                 "truncated PAX extended header payload",
             )),
@@ -357,14 +443,13 @@ impl PaxStreamDecoder {
                     "PAX extended header followed by zero EOA block",
                 ));
             }
-            self.state = DecoderState::SawOneZeroBlock {
-                buf: [0u8; TAR_BLOCK_SIZE],
-                filled: 0,
-            };
+            // Stop at the first all-zero 512-byte block (matching GNU tar and bsdtar).
+            self.saw_eoa = true;
+            self.state = DecoderState::EndOfArchive;
             return Ok(());
         }
 
-        verify_ustar_header(blk)?;
+        let is_posix_ustar = verify_ustar_header(blk)?;
 
         let typeflag = blk[156];
         let ustar_size = parse_octal_u64(&blk[124..136], "size")?.unwrap_or(0);
@@ -408,7 +493,7 @@ impl PaxStreamDecoder {
             ov.merge_from(&per_entry);
         }
 
-        let meta = build_entry_meta(blk, kind, ustar_size, ov)?;
+        let meta = build_entry_meta(blk, is_posix_ustar, kind, ustar_size, ov)?;
         let file_size = meta.size;
         sink.begin_entry(meta).map_err(PaxDecodeError::Sink)?;
 
@@ -437,6 +522,7 @@ impl PaxStreamDecoder {
 
 fn build_entry_meta(
     blk: &[u8; TAR_BLOCK_SIZE],
+    is_posix_ustar: bool,
     kind: PlanKind,
     ustar_size: u64,
     ov: PaxOverrides,
@@ -445,7 +531,13 @@ fn build_entry_meta(
         p
     } else {
         let name = c_bytes(&blk[0..100]);
-        let prefix = c_bytes(&blk[345..500]);
+        // Only POSIX `ustar\0` uses bytes 345..500 as a path prefix; GNU `ustar ` stores
+        // atime/ctime and sparse metadata there (n4).
+        let prefix = if is_posix_ustar {
+            c_bytes(&blk[345..500])
+        } else {
+            &[]
+        };
         if prefix.is_empty() {
             name.to_vec()
         } else {
@@ -553,7 +645,8 @@ fn c_bytes(field: &[u8]) -> &[u8] {
     }
 }
 
-fn verify_ustar_header(blk: &[u8; TAR_BLOCK_SIZE]) -> Result<(), PaxDecodeError> {
+/// Returns `Ok(true)` for POSIX `ustar\0` (`00`) and `Ok(false)` for GNU `ustar ` (` \0`).
+fn verify_ustar_header(blk: &[u8; TAR_BLOCK_SIZE]) -> Result<bool, PaxDecodeError> {
     let stored = parse_octal_u32(&blk[148..156], "chksum")?
         .ok_or(PaxDecodeError::InvalidOctalField { field: "chksum" })?;
     let mut sum = 0u32;
@@ -569,12 +662,26 @@ fn verify_ustar_header(blk: &[u8; TAR_BLOCK_SIZE]) -> Result<(), PaxDecodeError>
     }
     let magic = &blk[257..263];
     let version = &blk[263..265];
-    let valid_magic =
-        (magic == b"ustar\0" && version == b"00") || (magic == b"ustar " && version == b" \0");
-    if !valid_magic {
-        return Err(PaxDecodeError::InvalidMagic);
+    if magic == b"ustar\0" && version == b"00" {
+        Ok(true)
+    } else if magic == b"ustar " && version == b" \0" {
+        Ok(false)
+    } else {
+        Err(PaxDecodeError::InvalidMagic)
     }
-    Ok(())
+}
+
+fn is_valid_resync_header(blk: &[u8; TAR_BLOCK_SIZE]) -> bool {
+    if is_all_zero(blk) {
+        return false;
+    }
+    if verify_ustar_header(blk).is_err() {
+        return false;
+    }
+    matches!(
+        blk[156],
+        b'0' | 0 | b'1' | b'2' | b'3' | b'4' | b'5' | b'6' | b'x' | b'g'
+    )
 }
 
 fn parse_octal_u64(field: &[u8], name: &'static str) -> Result<Option<u64>, PaxDecodeError> {
@@ -723,6 +830,13 @@ fn apply_pax_keyword(
                 PaxDecodeError::InvalidPaxHeader("non-UTF-8 PAX mtime".to_owned())
             })?;
             ov.mtime = Some(parse_pax_mtime(s)?);
+        }
+        k if k.starts_with(b"GNU.sparse.") => {
+            // Reject GNU sparse PAX entries instead of silently extracting truncated/renamed
+            // `GNUSparseFile.*` placeholders (m1).
+            return Err(PaxDecodeError::InvalidPaxHeader(
+                "GNU sparse PAX files are not supported".to_owned(),
+            ));
         }
         _ => {
             // Per POSIX.1-2001, `hdrcharset` (paths/names are always opaque bytes) and any
@@ -959,5 +1073,47 @@ mod tests {
             trunc_dec.finish(),
             Err(PaxDecodeError::UnexpectedEof(_))
         ));
+    }
+
+    #[test]
+    fn rejects_gnu_sparse_ignores_gnu_prefix_bytes_and_stops_at_first_zero_block() {
+        use crate::pax_codec::encode_pax_record;
+
+        // m1: GNU.sparse.* PAX keywords must fail explicitly.
+        let mut sparse_payload = Vec::new();
+        sparse_payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.major", b"1"));
+        sparse_payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.minor", b"0"));
+        assert!(matches!(
+            parse_pax_records(&sparse_payload),
+            Err(PaxDecodeError::InvalidPaxHeader(ref m)) if m.contains("sparse")
+        ));
+
+        // n4: GNU magic `ustar  \0` must NOT read bytes 345..500 (atime/ctime) as path prefix.
+        let mut gnu_blk = [0u8; TAR_BLOCK_SIZE];
+        gnu_blk[0..9].copy_from_slice(b"plain.txt");
+        gnu_blk[100..108].copy_from_slice(b"0000644\0");
+        gnu_blk[108..116].copy_from_slice(b"0001000\0");
+        gnu_blk[116..124].copy_from_slice(b"0001000\0");
+        gnu_blk[124..136].copy_from_slice(b"00000000000\0");
+        gnu_blk[136..148].copy_from_slice(b"00000000000\0");
+        gnu_blk[148..156].fill(b' ');
+        gnu_blk[156] = b'0';
+        gnu_blk[257..263].copy_from_slice(b"ustar ");
+        gnu_blk[263..265].copy_from_slice(b" \0");
+        // Put GNU atime digits at offset 345..357 (where POSIX prefix lives).
+        gnu_blk[345..357].copy_from_slice(b"14567012345\0");
+        let sum: u32 = gnu_blk.iter().map(|&b| u32::from(b)).sum();
+        gnu_blk[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+
+        let mut stream = gnu_blk.to_vec();
+        // n5: a single all-zero 512B block ends the archive (matching GNU tar / bsdtar).
+        stream.extend_from_slice(&[0u8; TAR_BLOCK_SIZE]);
+        let mut dec = PaxStreamDecoder::new();
+        let mut sink = CollectSink::default();
+        dec.feed(&stream, &mut sink).unwrap();
+        dec.finish().unwrap();
+        assert!(dec.saw_eoa());
+        assert_eq!(sink.entries.len(), 1);
+        assert_eq!(sink.entries[0].0.path, b"plain.txt");
     }
 }

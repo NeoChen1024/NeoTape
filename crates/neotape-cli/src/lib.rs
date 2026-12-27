@@ -27,7 +27,7 @@ use neotape_core::validate::SignaturePolicy;
 use neotape_media::spool::scan_spool_files;
 use neotape_media::tape::{MediaError, MediaSource};
 use neotape_pax::extract::{
-    DevicePolicy, ExtractOptions, OverwritePolicy, OwnerRestorePolicy, SymlinkPolicy,
+    DevicePolicy, ExtractMode, ExtractOptions, OverwritePolicy, OwnerRestorePolicy, SymlinkPolicy,
 };
 use neotape_pax::pipeline::PaxProgressState;
 use neotape_session::progress::{
@@ -232,6 +232,7 @@ impl ExtractCliArgs {
             OwnerRestorePolicy::Auto
         };
         ExtractOptions {
+            mode: ExtractMode::Normal,
             owner_policy,
             device_policy: if self.allow_devices {
                 DevicePolicy::Allow

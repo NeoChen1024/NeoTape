@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{ArgAction, Parser};
 use neotape_cli::{
-    CliError, CliProgressMode, CliShell, EXIT_OK, ExtractCliArgs, handle_completions_if_requested,
-    parse_size_arg, run_cli, start_pax_progress,
+    CliError, CliProgressMode, CliShell, EXIT_ERROR, EXIT_OK, ExtractCliArgs,
+    handle_completions_if_requested, parse_size_arg, run_cli, start_pax_progress,
 };
 use neotape_core::plan::validate_and_summarize_plan;
 use neotape_pax::extract::PaxExtractor;
@@ -319,21 +319,7 @@ fn validate_extract_cli(cli: &Cli) -> Result<(), CliError> {
 
 fn run_extract(cli: &Cli) -> Result<u8, CliError> {
     validate_extract_cli(cli)?;
-    let target_dir = cli
-        .directory
-        .as_ref()
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let in_bytes = Arc::new(AtomicU64::new(0));
-    let out_bytes = Arc::new(AtomicU64::new(0));
-    let entries = Arc::new(AtomicU64::new(0));
-
-    let mut ext_opts = cli.extract_opts.into_options(cli.verbose, "mt-pax");
-    ext_opts.progress_bytes = Some(Arc::clone(&out_bytes));
-    ext_opts.progress_entries = Some(Arc::clone(&entries));
-
-    let mut extractor =
-        PaxExtractor::open(&target_dir, ext_opts).map_err(|e| CliError::runtime(e.to_string()))?;
-
+    // Open the input archive BEFORE creating target_dir so a typo in `-f` leaves no empty dir (n8).
     let (mut input, total_bytes): (Box<dyn Read>, Option<u64>) = match cli.file.as_ref() {
         None => (Box::new(io::stdin().lock()), None),
         Some(p) if p.as_os_str() == "-" => (Box::new(io::stdin().lock()), None),
@@ -349,6 +335,21 @@ fn run_extract(cli: &Cli) -> Result<u8, CliError> {
             (Box::new(f), total)
         }
     };
+
+    let target_dir = cli
+        .directory
+        .as_ref()
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let in_bytes = Arc::new(AtomicU64::new(0));
+    let out_bytes = Arc::new(AtomicU64::new(0));
+    let entries = Arc::new(AtomicU64::new(0));
+
+    let mut ext_opts = cli.extract_opts.into_options(cli.verbose, "mt-pax");
+    ext_opts.progress_bytes = Some(Arc::clone(&out_bytes));
+    ext_opts.progress_entries = Some(Arc::clone(&entries));
+
+    let mut extractor =
+        PaxExtractor::open(&target_dir, ext_opts).map_err(|e| CliError::runtime(e.to_string()))?;
 
     let render_mode = resolve_progress_mode(cli.progress.into(), false);
     let p_in = Arc::clone(&in_bytes);
@@ -397,19 +398,33 @@ fn run_extract(cli: &Cli) -> Result<u8, CliError> {
         p.stop();
         finish_progress_line();
     }
-    loop_res?;
+    if let Err(err) = loop_res {
+        // Finalize deferred directories even when extraction failed mid-stream (M4(a)).
+        let _ = extractor.finish(true);
+        return Err(err);
+    }
 
     let summary = extractor
         .finish(false)
         .map_err(|e| CliError::runtime(e.to_string()))?;
+    if !summary.saw_eoa && summary.entries_extracted > 0 {
+        write_diagnostic(
+            "mt-pax: note: input ended cleanly at entry boundary without 1024-byte tar EOA marker (normal for isolated non-final slice)",
+        );
+    }
     write_diagnostic(&format!(
-        "mt-pax: extract complete: entries={} bytes={} warnings={} skipped={}",
+        "mt-pax: extract complete: entries={} bytes={} warnings={} skipped={} errors={}",
         summary.entries_extracted,
         humanize_bytes(summary.bytes_written),
         summary.warnings,
-        summary.skipped_entries
+        summary.skipped_entries,
+        summary.errors
     ));
-    Ok(EXIT_OK)
+    Ok(if summary.errors > 0 {
+        EXIT_ERROR
+    } else {
+        EXIT_OK
+    })
 }
 
 fn run(cli: &Cli) -> Result<u8, CliError> {

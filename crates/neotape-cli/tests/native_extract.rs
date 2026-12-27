@@ -392,7 +392,11 @@ fn mt_pax_offline_extract_supports_isolated_slices_stdin_and_security_policies()
         "slice 1 extract failed: {}",
         String::from_utf8_lossy(&ex1.stderr)
     );
-    assert!(String::from_utf8_lossy(&ex1.stderr).contains("mt-pax: extract:"));
+    let ex1_err = String::from_utf8_lossy(&ex1.stderr);
+    assert!(
+        ex1_err.contains("mt-pax: extract:") && ex1_err.contains("without 1024-byte tar EOA marker"),
+        "expected verbose line and no-EOA note (n6):\n{ex1_err}"
+    );
 
     let out2 = tmp.path().join("out2");
     let s2_file = fs::File::open(&s2).unwrap();
@@ -499,15 +503,32 @@ fn extract_cli_usage_validation_returns_exit_2_and_require_empty_fails_fast() {
     fs::create_dir(&non_empty).unwrap();
     fs::write(non_empty.join("existing"), b"x").unwrap();
 
-    // neotape-extractor --require-empty fails BEFORE binding socket (exit 1 immediately).
+    // neotape-extractor --require-empty fails BEFORE binding socket AND BEFORE truncating
+    // --catalog-output (m6).
+    let existing_cat = tmp.path().join("existing.plan");
+    fs::write(&existing_cat, b"do-not-truncate").unwrap();
     let ext_non_empty = Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
         .args(["-l", "unix:///tmp/never-bound.sock", "--extract-dir"])
         .arg(&non_empty)
-        .arg("--require-empty")
+        .args(["--require-empty", "--catalog-output"])
+        .arg(&existing_cat)
         .output()
         .unwrap();
     assert_eq!(ext_non_empty.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&ext_non_empty.stderr).contains("not empty"));
+    assert_eq!(fs::read(&existing_cat).unwrap(), b"do-not-truncate");
+
+    // n8: mt-pax --extract with missing -f file must fail BEFORE creating target directory.
+    let should_not_exist = tmp.path().join("never_created_dir");
+    let bad_in = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+        .args(["--extract", "-f"])
+        .arg(tmp.path().join("no_such_archive.pax"))
+        .args(["-C"])
+        .arg(&should_not_exist)
+        .output()
+        .unwrap();
+    assert_eq!(bad_in.status.code(), Some(1));
+    assert!(!should_not_exist.exists());
 
     // Usage conflicts -> exit 2.
     for args in [
@@ -546,4 +567,137 @@ fn extract_cli_usage_validation_returns_exit_2_and_require_empty_fails_fast() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn salvage_extract_dir_resyncs_past_damaged_frame_and_per_entry_error_exits_1() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("salvage_src");
+    let sub = src.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    // 40 x 4 KiB files -> ~45 x 4K NeoTape content frames.
+    for i in 0..40u32 {
+        let mut body = vec![u8::try_from((i + 1) & 0xff).unwrap(); 4096];
+        body[0] = b'F';
+        fs::write(sub.join(format!("file_{i:02}.bin")), &body).unwrap();
+    }
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spool = tmp.path().join("spool");
+    fs::create_dir(&spool).unwrap();
+    let arch_sock = tmp.path().join("salv-arch.sock");
+    let arch_uri = format!("unix://{}", arch_sock.display());
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["-l", &arch_uri, "-C"])
+            .arg(&src)
+            .args(["-b", "4K", "-B", "64K", "-n", "salv-test", "--progress=never", "sub"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&arch_sock, &mut arch);
+    let w = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["-c", &arch_uri, "--spool"])
+        .arg(&spool)
+        .arg("--progress=never")
+        .output()
+        .unwrap();
+    assert_eq!(w.status.code(), Some(0));
+    assert_eq!(arch.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+
+    // Corrupt frame #20 (byte offset 20 * 4096 + 600 inside NT000000.NTS).
+    let nts0 = spool.join("NT000000.NTS");
+    let mut raw = fs::read(&nts0).unwrap();
+    assert!(raw.len() > 25 * 4096);
+    raw[20 * 4096 + 600] ^= 0xff;
+    fs::write(&nts0, &raw).unwrap();
+
+    let ext_sock = tmp.path().join("salv-ext.sock");
+    let ext_uri = format!("unix://{}", ext_sock.display());
+    let dst = tmp.path().join("salvaged");
+    let mut ext = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &ext_uri, "--salvage", "--extract-dir"])
+            .arg(&dst)
+            .arg("--progress=never")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&ext_sock, &mut ext);
+    let r = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+        .args(["-c", &ext_uri, "--spool"])
+        .arg(&spool)
+        .arg("--progress=never")
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(0), "reader stderr: {}", String::from_utf8_lossy(&r.stderr));
+    let ext_out = ext.wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(
+        ext_out.status.code(),
+        Some(0),
+        "salvage extractor failed:\n{}",
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+    let err_str = String::from_utf8_lossy(&ext_out.stderr);
+    assert!(
+        err_str.contains("salvage gap") && err_str.contains("resync"),
+        "expected salvage gap + resync diagnostic:\n{err_str}"
+    );
+    // At least 37 of 40 files must match source identically, and `sub` dir must be finalized (0755, not 0700).
+    let mut intact = 0u32;
+    for i in 0..40u32 {
+        let p = dst.join("sub").join(format!("file_{i:02}.bin"));
+        if let Ok(got) = fs::read(&p) {
+            let mut want = vec![u8::try_from((i + 1) & 0xff).unwrap(); 4096];
+            want[0] = b'F';
+            if got == want {
+                intact += 1;
+            }
+        }
+    }
+    assert!(
+        intact >= 37,
+        "expected >= 37/40 intact files after 1 damaged frame in salvage mode, got {intact}"
+    );
+    assert_eq!(
+        fs::symlink_metadata(dst.join("sub")).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+}
+
+#[test]
+fn mt_pax_per_entry_nonfatal_error_continues_and_exits_1() {
+    let tmp = TempDir::new().unwrap();
+    let err_pax = tmp.path().join("entry_err.pax");
+    let mut buf = Vec::new();
+    let mut bad_hl = make_raw_meta(b"missing_link", PlanKind::Hardlink, 0o644, 0);
+    bad_hl.link_target = Some(b"no_such_target".to_vec());
+    write_entry_bytes(&bad_hl, &[], &mut buf).unwrap();
+    write_entry_bytes(
+        &make_raw_meta(b"survivor.txt", PlanKind::Regular, 0o644, 8),
+        b"survived",
+        &mut buf,
+    )
+    .unwrap();
+    write_eoa_marker(&mut buf).unwrap();
+    fs::write(&err_pax, &buf).unwrap();
+
+    let cont_dst = tmp.path().join("cont_dst");
+    let cont_out = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+        .args(["--extract", "-f"])
+        .arg(&err_pax)
+        .args(["-C"])
+        .arg(&cont_dst)
+        .arg("--progress=never")
+        .output()
+        .unwrap();
+    assert_eq!(cont_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&cont_out.stderr).contains("errors=1"));
+    assert_eq!(fs::read(cont_dst.join("survivor.txt")).unwrap(), b"survived");
 }

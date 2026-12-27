@@ -79,12 +79,12 @@ any executable with `--help` to view its options.
 | [neotape-raw-store](docs/implementation/cli-tooling.md#raw-byte-stream-store-neotape-raw-store) | Serve an arbitrary byte stream from stdin or a file as a single-slice `payload_raw` archive. |
 | [neotape-write](docs/implementation/cli-tooling.md#tcp-archive-pipeline) | Verify incoming frames and write one volume to `--tape`, `--spool`, or `--null`. |
 | [neotape-read](docs/implementation/cli-tooling.md#extractor-and-reader-neotape-extractor-neotape-read) | Read one volume from `--tape` or `--spool` and forward records to an extractor. |
-| [neotape-extractor](docs/implementation/cli-tooling.md#extractor-and-reader-neotape-extractor-neotape-read) | Validate frames across volumes and rebuild `ch_content`; `--salvage` extracts around damage. |
+| [neotape-extractor](docs/implementation/cli-tooling.md#extractor-and-reader-neotape-extractor-neotape-read) | Validate frames across volumes and write or directly extract `ch_content`; `--salvage` extracts around damage. |
 | [neotape-catalog](docs/implementation/cli-tooling.md#catalog-preview-neotape-catalog) | Extract or format an archive's leading `ch_catalog` stream or a local Plan v1 file. |
 | [neotape-inspect](docs/implementation/cli-tooling.md#inspect-neotape-inspect) | Display frame headers and a format compliance report for one volume. |
 | [neotape-scan](docs/implementation/cli-tooling.md#scan-neotape-scan) | List archives on a medium by reading the first frame of each tape file, or rebuild a `.resume` file. |
 | [neotape-dump](docs/implementation/cli-tooling.md#raw-tape-dump-neotape-dump) | Copy raw tape records and filemarks to a spool directory without parsing frames. |
-| [mt-pax](docs/implementation/cli-tooling.md#standalone-pax-writer-mt-pax) | Standalone multi-threaded POSIX pax writer using NeoTape's PAX encoding profile. |
+| [mt-pax](docs/implementation/cli-tooling.md#standalone-pax-tool-mt-pax) | Standalone multi-threaded POSIX pax writer and safe `O_NOFOLLOW` extractor. |
 
 See [Signing and verification](docs/implementation/cli-tooling.md#signing-and-verification)
 for Ed25519 options and

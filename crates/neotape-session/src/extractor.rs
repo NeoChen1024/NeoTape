@@ -119,6 +119,15 @@ pub enum ExtractorError {
     Io(#[from] io::Error),
 }
 
+/// Sink receiving verified `ch_content` payload bytes from [`run_tcp_extractor`].
+pub trait ExtractorContentSink: Write {
+    /// Called in `--salvage` mode when a damaged frame is skipped after `ch_content` bytes
+    /// have already begun streaming, allowing structured extractors to resync cleanly (M3).
+    fn on_salvage_gap(&mut self) {}
+}
+
+impl<W: Write + ?Sized> ExtractorContentSink for Box<W> {}
+
 /// Configuration for [`run_tcp_extractor`].
 pub struct ExtractorOptions {
     pub listen_address: EndpointAddress,
@@ -280,7 +289,7 @@ impl ExtractorState {
     fn process_record(
         &mut self,
         data: &[u8],
-        output: &mut dyn Write,
+        output: &mut dyn ExtractorContentSink,
         catalog_output: &mut Option<Box<dyn Write>>,
     ) -> RecordOutcome {
         let decision = match self.validator.validate_record(data) {
@@ -291,6 +300,9 @@ impl ExtractorState {
         match decision {
             FrameDecision::SalvageSkipped { warning } => {
                 write_diagnostic(&format!("neotape-extractor: {warning}"));
+                if self.emitted_content_bytes > 0 {
+                    output.on_salvage_gap();
+                }
                 self.counters.input_bytes.fetch_add(
                     u64::try_from(data.len()).expect("usize fits in u64"),
                     Ordering::Relaxed,
@@ -439,7 +451,7 @@ fn handle_reader_frame(
     client: &mut SocketStream,
     payload: &[u8],
     state: &mut ExtractorState,
-    output: &mut dyn Write,
+    output: &mut dyn ExtractorContentSink,
     catalog_output: &mut Option<Box<dyn Write>>,
     outstanding_credits: &mut u64,
     emitted_on_conn: &mut u64,
@@ -510,7 +522,7 @@ fn handle_reader_frame(
 fn serve_reader_client(
     client: &mut SocketStream,
     state: &mut ExtractorState,
-    output: &mut dyn Write,
+    output: &mut dyn ExtractorContentSink,
     catalog_output: &mut Option<Box<dyn Write>>,
     salvage_wake_fd: Option<RawFd>,
 ) -> bool {
@@ -634,7 +646,7 @@ fn start_extractor_progress(
 /// `SIGINT`/`SIGTERM` in salvage mode), returning an [`ExtractorSummary`].
 pub fn run_tcp_extractor(
     opts: ExtractorOptions,
-    output: &mut dyn Write,
+    output: &mut dyn ExtractorContentSink,
     mut catalog_output: Option<Box<dyn Write>>,
 ) -> Result<ExtractorSummary, ExtractorError> {
     let listener = SocketListener::bind(&opts.listen_address)?;
