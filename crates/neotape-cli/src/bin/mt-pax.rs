@@ -1,5 +1,295 @@
+//! `mt-pax`: multi-threaded POSIX PAX writer (standalone single-file or per-slice output).
+
+use std::env;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use clap::{ArgAction, Parser};
+use neotape_cli::{CliError, EXIT_OK, parse_size_arg, run_cli};
+use neotape_core::plan::DEFAULT_METADATA_BUFFER_BYTES;
+use neotape_pax::pipeline::{
+    DEFAULT_PAX_BUFFER_BYTES, PaxProgressState, PaxSink, PaxWriterOptions, write_pax,
+};
+use neotape_session::progress::{
+    PeriodicProgress, RateSampler, buffer_percent, finish_progress_line, humanize_bytes,
+    write_diagnostic, write_progress,
+};
+
+fn parse_output_buffer_size(s: &str) -> Result<usize, String> {
+    let bytes = parse_size_arg(
+        s,
+        "output buffer size",
+        64 * 1024,
+        u64::try_from(usize::MAX).unwrap_or(u64::MAX),
+    )?;
+    usize::try_from(bytes).map_err(|_| "output buffer size out of range".to_owned())
+}
+
+fn parse_metadata_buffer_size(s: &str) -> Result<usize, String> {
+    let bytes = parse_size_arg(
+        s,
+        "metadata buffer size",
+        1,
+        u64::try_from(usize::MAX).unwrap_or(u64::MAX),
+    )?;
+    usize::try_from(bytes).map_err(|_| "metadata buffer size out of range".to_owned())
+}
+
+fn parse_io_threads(s: &str) -> Result<usize, String> {
+    let n = neotape_core::common::parse_u64_range(s, "I/O threads", 0, 1024)
+        .map_err(|e| e.to_string())?;
+    Ok(usize::try_from(n).expect("<= 1024 fits").max(1))
+}
+
+fn parse_waterline(s: &str) -> Result<u8, String> {
+    let n = neotape_core::common::parse_u64_range(s, "buffer waterline", 0, 100)
+        .map_err(|e| e.to_string())?;
+    Ok(u8::try_from(n).expect("<= 100 fits"))
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mt-pax",
+    version,
+    about = "Multi-threaded POSIX PAX archive writer supporting planned and unplanned sources"
+)]
+struct Cli {
+    /// Output PAX file path or `-` for stdout (default `-`).
+    #[arg(short = 'f', long, value_name = "FILE|-", conflicts_with = "slice_output_prefix")]
+    file: Option<PathBuf>,
+
+    /// Plan v1 file path (disables positional sources).
+    #[arg(short = 'p', long, value_name = "FILE")]
+    plan: Option<PathBuf>,
+
+    /// Per-slice output prefix (`<PREFIX>.<slice>.pax`, 1-based; requires --plan).
+    #[arg(long, value_name = "PREFIX", conflicts_with = "file")]
+    slice_output_prefix: Option<String>,
+
+    /// Abort on any source open, read, size, or BLAKE3 mismatch (requires --plan).
+    #[arg(long)]
+    strict: bool,
+
+    /// Change working directory before reading sources.
+    #[arg(short = 'C', long, value_name = "DIR")]
+    directory: Option<OsString>,
+
+    /// Stay on the source filesystem during unplanned traversal.
+    #[arg(short = 'x', long)]
+    one_file_system: bool,
+
+    /// Number of parallel I/O worker threads (default `1`).
+    #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = parse_io_threads)]
+    io_threads: usize,
+
+    /// Bounded output buffer capacity (default `256M`).
+    #[arg(
+        short = 'B',
+        long,
+        value_name = "SIZE",
+        default_value_t = DEFAULT_PAX_BUFFER_BYTES,
+        value_parser = parse_output_buffer_size
+    )]
+    output_buffer_size: usize,
+
+    /// Output buffer fill waterline percentage (`0..=100`, default `0`).
+    #[arg(long, value_name = "PCT", default_value_t = 0, value_parser = parse_waterline)]
+    buffer_waterline: u8,
+
+    /// Per-slice hardlink-target metadata buffer size (default `256M`).
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value_t = DEFAULT_METADATA_BUFFER_BYTES,
+        value_parser = parse_metadata_buffer_size
+    )]
+    metadata_buffer_size: usize,
+
+    /// Enable live progress output on stderr (`-v`, `-vv`).
+    #[arg(short = 'v', long, action = ArgAction::Count)]
+    verbose: u8,
+
+    /// Source file or directory paths (required when `--plan` is omitted).
+    #[arg(value_name = "PATH")]
+    sources: Vec<OsString>,
+}
+
+enum LocalOutputMode {
+    SingleFile(PathBuf),
+    Stdout,
+    SlicePrefix(String),
+}
+
+struct LocalPaxSink {
+    mode: LocalOutputMode,
+    writer: Option<Box<dyn Write + Send>>,
+}
+
+impl LocalPaxSink {
+    fn open(mode: LocalOutputMode) -> Result<Self, CliError> {
+        let writer: Option<Box<dyn Write + Send>> = match &mode {
+            LocalOutputMode::SingleFile(path) => {
+                let f = File::create(path)
+                    .map_err(|e| CliError::runtime(format!("create {}: {e}", path.display())))?;
+                Some(Box::new(BufWriter::with_capacity(256 * 1024, f)))
+            }
+            LocalOutputMode::Stdout => Some(Box::new(BufWriter::with_capacity(
+                256 * 1024,
+                io::stdout(),
+            ))),
+            LocalOutputMode::SlicePrefix(_) => None,
+        };
+        Ok(Self { mode, writer })
+    }
+}
+
+impl PaxSink for LocalPaxSink {
+    fn begin_slice(&mut self, slice: u64) -> Result<(), String> {
+        if let LocalOutputMode::SlicePrefix(ref prefix) = self.mode {
+            let path = format!("{prefix}.{slice}.pax");
+            let file = File::create(&path).map_err(|e| format!("create {path}: {e}"))?;
+            self.writer = Some(Box::new(BufWriter::with_capacity(256 * 1024, file)));
+        }
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let Some(ref mut w) = self.writer else {
+            return Err("output writer is not open".to_owned());
+        };
+        w.write_all(bytes)
+            .map_err(|e| format!("write pax output: {e}"))
+    }
+
+    fn end_slice(&mut self, _slice: u64) -> Result<(), String> {
+        match self.mode {
+            LocalOutputMode::SlicePrefix(_) => {
+                if let Some(mut w) = self.writer.take() {
+                    w.flush()
+                        .map_err(|e| format!("flush slice output: {e}"))?;
+                }
+            }
+            LocalOutputMode::SingleFile(_) | LocalOutputMode::Stdout => {
+                if let Some(ref mut w) = self.writer {
+                    w.flush().map_err(|e| format!("flush output: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn warn(&mut self, msg: &str) {
+        write_diagnostic(&format!("mt-pax: warning: {msg}"));
+    }
+}
+
+fn start_pax_progress(stats: Arc<PaxProgressState>) -> PeriodicProgress {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start(move || {
+        let input = stats.input_bytes.load(Ordering::Relaxed);
+        let output = stats.output_bytes.load(Ordering::Relaxed);
+        let entries = stats.walked_entries.load(Ordering::Relaxed);
+        let slice = stats.current_slice.load(Ordering::Relaxed);
+        let used = stats.buffer_used.load(Ordering::Relaxed);
+        let cap = stats.buffer_capacity.load(Ordering::Relaxed);
+        let rates = sampler.sample(input, output, entries);
+        write_progress(&format!(
+            "in @ {:>6}/s, out @ {:>6}/s, files @ {:>6}/s, slice {:>6}, {:>6} total, buffer {:3}% full  ",
+            humanize_bytes(rates.input_bps),
+            humanize_bytes(rates.output_bps),
+            rates.items_per_sec,
+            slice,
+            humanize_bytes(output),
+            buffer_percent(used, cap),
+        ));
+    })
+}
+
+fn validate_cli(cli: &Cli) -> Result<LocalOutputMode, CliError> {
+    let has_plan = cli.plan.is_some();
+    let has_sources = !cli.sources.is_empty();
+    if has_plan && has_sources {
+        return Err(CliError::usage(
+            "positional sources cannot be used with --plan",
+        ));
+    }
+    if !has_plan && !has_sources {
+        return Err(CliError::usage(
+            "at least one source path or --plan is required",
+        ));
+    }
+    if !has_plan && cli.strict {
+        return Err(CliError::usage("--strict requires --plan"));
+    }
+    if !has_plan && cli.slice_output_prefix.is_some() {
+        return Err(CliError::usage("--slice-output-prefix requires --plan"));
+    }
+
+    if let Some(ref prefix) = cli.slice_output_prefix {
+        return Ok(LocalOutputMode::SlicePrefix(prefix.clone()));
+    }
+    match cli.file.as_ref() {
+        None => Ok(LocalOutputMode::Stdout),
+        Some(p) if p.as_os_str() == "-" => Ok(LocalOutputMode::Stdout),
+        Some(p) => Ok(LocalOutputMode::SingleFile(p.clone())),
+    }
+}
+
+fn run(cli: &Cli) -> Result<u8, CliError> {
+    let mode = validate_cli(cli)?;
+    let sink = LocalPaxSink::open(mode)?;
+
+    let opts = PaxWriterOptions {
+        chdir: cli
+            .directory
+            .as_ref()
+            .map(|d| d.as_os_str().as_bytes().to_vec()),
+        plan_path: cli.plan.clone(),
+        sources: cli.sources.clone(),
+        first_slice: 1,
+        strict: cli.strict,
+        one_file_system: cli.one_file_system,
+        io_threads: cli.io_threads,
+        output_buffer_size: cli.output_buffer_size,
+        buffer_waterline_pct: cli.buffer_waterline,
+        metadata_buffer_size: cli.metadata_buffer_size,
+    };
+
+    let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;
+    let stats = Arc::new(PaxProgressState::default());
+    let progress = if cli.verbose > 0 {
+        Some(start_pax_progress(Arc::clone(&stats)))
+    } else {
+        None
+    };
+
+    let result = write_pax(&opts, &cwd, Box::new(sink), stats)
+        .map_err(|e| CliError::runtime(e.to_string()));
+
+    if let Some(mut p) = progress {
+        p.stop();
+        finish_progress_line();
+    }
+
+    let result = result?;
+    write_diagnostic(&format!(
+        "mt-pax: complete: slices={} entries={} input={} output={} blake3={}",
+        result.slices_emitted,
+        result.walked_entries,
+        humanize_bytes(result.input_bytes),
+        humanize_bytes(result.output_bytes),
+        result.blake3_hex
+    ));
+    Ok(EXIT_OK)
+}
 
 fn main() -> ExitCode {
-    neotape_cli::unimplemented_bin("mt-pax")
+    let cli = Cli::parse();
+    run_cli("mt-pax", || run(&cli))
 }

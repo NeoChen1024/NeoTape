@@ -59,12 +59,6 @@ pub fn run_cli(program: &str, body: impl FnOnce() -> Result<u8, CliError>) -> Ex
     }
 }
 
-/// Temporary placeholder entrypoint for binaries not yet migrated to Rust.
-pub fn unimplemented_bin(name: &str) -> ExitCode {
-    eprintln!("{name}: Rust implementation pending");
-    ExitCode::from(EXIT_ERROR)
-}
-
 /// Extract repeatable `--tape` and `--spool` arguments in exact command-line order.
 #[must_use]
 pub fn collect_ordered_media_sources(matches: &ArgMatches) -> Vec<MediaSource> {
