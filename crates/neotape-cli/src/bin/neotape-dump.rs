@@ -76,11 +76,10 @@ fn start_dump_progress(
         write_progress_rendered(
             render_mode,
             &format!(
-                "in @ {:>6}/s, out @ {:>6}/s, records @ {:>6}/s, file {:>4}, {timing}",
+                "in {:>5}/s out {:>5}/s | {timing} | file {file_num} {}/s",
                 humanize_bytes(rates.input_bps),
                 humanize_bytes(rates.output_bps),
                 count_rate(rates.items_per_sec),
-                file_num,
             ),
         );
     })

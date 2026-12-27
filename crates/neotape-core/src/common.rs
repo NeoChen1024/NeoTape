@@ -1,6 +1,74 @@
 //! Domain-independent parsing, formatting, hex encoding, and safe diagnostic escaping.
 
+use std::io::{self, Write};
+use std::sync::{Mutex, OnceLock};
+
 use thiserror::Error;
+
+struct ConsoleState {
+    progress_visible: bool,
+}
+
+fn console_lock() -> &'static Mutex<ConsoleState> {
+    static LOCK: OnceLock<Mutex<ConsoleState>> = OnceLock::new();
+    LOCK.get_or_init(|| {
+        Mutex::new(ConsoleState {
+            progress_visible: false,
+        })
+    })
+}
+
+/// Write a diagnostic line to stderr, ending any active in-place progress line first.
+pub fn write_diagnostic(line: &str) {
+    let mut state = console_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut err = io::stderr().lock();
+    if state.progress_visible {
+        let _ = writeln!(err);
+        state.progress_visible = false;
+    }
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+}
+
+/// Write an in-place `\r...\x1b[K` progress line to stderr and mark progress visible.
+pub fn write_inline_progress_line(line: &str) {
+    let mut state = console_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut err = io::stderr().lock();
+    let _ = write!(err, "\r{line}\x1b[K");
+    let _ = err.flush();
+    state.progress_visible = true;
+}
+
+/// Write a newline-terminated progress line to stderr, finishing any prior inline line first.
+pub fn write_newline_progress_line(line: &str) {
+    let mut state = console_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut err = io::stderr().lock();
+    if state.progress_visible {
+        let _ = writeln!(err);
+        state.progress_visible = false;
+    }
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+}
+
+/// Clear any active trailing in-place progress line on stderr.
+pub fn finish_progress_line() {
+    let mut state = console_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.progress_visible {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err);
+        let _ = err.flush();
+        state.progress_visible = false;
+    }
+}
 
 /// Sentinel timestamp value denoting an unspecified `created_utc` (`-2^63`).
 pub const CREATED_UTC_UNSPECIFIED: i64 = i64::MIN;

@@ -195,6 +195,26 @@ pub fn clear_nonblock(fd: RawFd) -> io::Result<()> {
     }
 }
 
+/// Query the current column width of `stderr` via `TIOCGWINSZ`, returning `None` if unavailable.
+#[expect(unsafe_code)]
+#[must_use]
+pub fn stderr_terminal_columns() -> Option<usize> {
+    let mut ws = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `STDERR_FILENO` is a valid standard stream descriptor and `&raw mut ws` points to
+    // a properly aligned `libc::winsize` buffer for `TIOCGWINSZ`.
+    let rc = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &raw mut ws) };
+    if rc == 0 && ws.ws_col > 0 {
+        Some(usize::from(ws.ws_col))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

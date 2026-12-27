@@ -16,7 +16,9 @@ use neotape_core::protocol::{
 };
 use neotape_media::socket::{SocketStream, parse_endpoint};
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
-use neotape_session::progress::{TransferCounters, resolve_progress_mode, write_diagnostic};
+use neotape_session::progress::{
+    ProgressRenderMode, TransferCounters, resolve_progress_mode, write_diagnostic,
+};
 
 #[derive(Debug, Args)]
 #[group(required = true, multiple = false)]
@@ -347,13 +349,17 @@ fn forward_volume_loop(
 fn run(cli: Cli) -> Result<u8, CliError> {
     let connect_addr = parse_endpoint(&cli.connect).map_err(|e| CliError::usage(e.to_string()))?;
     let source = cli.media.into_source();
-    let total_bytes = spool_total_bytes(std::slice::from_ref(&source));
+    let render_mode = resolve_progress_mode(cli.progress.into(), false);
+    let total_bytes = if render_mode == ProgressRenderMode::Disabled {
+        None
+    } else {
+        spool_total_bytes(std::slice::from_ref(&source))
+    };
     let mut reader = RecordReader::open(&source).map_err(|e| CliError::runtime(e.to_string()))?;
     let mut stream =
         SocketStream::connect(&connect_addr).map_err(|e| CliError::runtime(e.to_string()))?;
 
     let counters = Arc::new(TransferCounters::default());
-    let render_mode = resolve_progress_mode(cli.progress.into(), false);
     let mut progress =
         start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, true);
 

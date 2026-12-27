@@ -194,7 +194,7 @@ impl SpoolReader {
     pub fn open(root: &Path) -> Result<Self, MediaError> {
         let (reader, warnings) = Self::open_with_warnings(root)?;
         for w in warnings {
-            eprintln!("neotape: warning: {w}");
+            neotape_core::common::write_diagnostic(&format!("neotape: warning: {w}"));
         }
         Ok(reader)
     }
@@ -294,7 +294,9 @@ impl MediaDevice for SpoolReader {
 
         let size = self.block_size;
         if got < FIXED_HEADER_SIZE {
-            eprintln!("neotape: warning: ignoring partial record at the end of {source_name}");
+            neotape_core::common::write_diagnostic(&format!(
+                "neotape: warning: ignoring partial record at the end of {source_name}"
+            ));
             return self.end_of_file();
         }
         buf.resize(size, 0);
@@ -303,7 +305,9 @@ impl MediaDevice for SpoolReader {
             read_full_or_eof(file, &mut buf[FIXED_HEADER_SIZE..], &path)?
         };
         if FIXED_HEADER_SIZE + tail_got < size {
-            eprintln!("neotape: warning: ignoring partial record at the end of {source_name}");
+            neotape_core::common::write_diagnostic(&format!(
+                "neotape: warning: ignoring partial record at the end of {source_name}"
+            ));
             return self.end_of_file();
         }
 
@@ -478,7 +482,9 @@ impl Drop for SpoolWriter {
     fn drop(&mut self) {
         if self.current_records > 0 {
             if let Err(err) = self.sync_current_file() {
-                eprintln!("neotape: warning: failed to fsync trailing spool file: {err}");
+                neotape_core::common::write_diagnostic(&format!(
+                    "neotape: warning: failed to fsync trailing spool file: {err}"
+                ));
             }
             return;
         }

@@ -7,13 +7,15 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use clap::{ArgAction, Parser, ValueEnum};
 use neotape_cli::{
-    CliError, CliProgressMode, EXIT_OK, UidSalt, current_utc_seconds, load_optional_signer,
-    parse_block_size_kib_arg, parse_created_utc_cli, parse_size_arg, parse_uid_hex_arg,
-    parse_uid_salt_arg, resolve_archive_uid, run_cli, start_pax_progress,
+    CliError, CliProgressMode, EXIT_OK, UidSalt, current_utc_seconds,
+    effective_flushed_apparent_bytes, load_optional_signer, parse_block_size_kib_arg,
+    parse_created_utc_cli, parse_size_arg, parse_uid_hex_arg, parse_uid_salt_arg,
+    resolve_archive_uid, run_cli,
 };
 use neotape_core::common::{
     CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode,
@@ -36,7 +38,9 @@ use neotape_pax::pipeline::{
 };
 use neotape_session::frame_builder::{FrameBuilder, FrameBuilderConfig};
 use neotape_session::progress::{
-    ProgressRenderMode, finish_progress_line, resolve_progress_mode, write_diagnostic,
+    PeriodicProgress, ProgressRenderMode, RateSampler, TransferCounters, buffer_percent,
+    count_rate, fmt_seq_or_dash, format_total_and_timing, humanize_bytes, resolve_progress_mode,
+    write_diagnostic, write_progress_rendered,
 };
 use neotape_session::volume_server::{
     AckCallback, VolumeQueueSender, VolumeServerOptions, run_volume_server,
@@ -181,7 +185,7 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     sign_passphrase_file: Option<PathBuf>,
 
-    /// Enable verbose diagnostics on stderr (`-v`, `-vv`).
+    /// Enable verbose per-slice and lifecycle diagnostics on stderr (`-v`, `-vv`).
     #[arg(short = 'v', long, action = ArgAction::Count)]
     verbose: u8,
 
@@ -566,10 +570,13 @@ fn resume_from_existing_file(
 struct ArchiverPaxSink {
     builder: Arc<Mutex<FrameBuilder>>,
     queue: Arc<VolumeQueueSender>,
+    verbose: u8,
+    slice_bytes: u64,
 }
 
 impl PaxSink for ArchiverPaxSink {
     fn begin_slice(&mut self, slice: u64) -> Result<(), String> {
+        self.slice_bytes = 0;
         self.builder
             .lock()
             .expect("builder lock")
@@ -587,10 +594,13 @@ impl PaxSink for ArchiverPaxSink {
         for frame in frames {
             self.queue.send_frame(frame)?;
         }
+        self.slice_bytes = self
+            .slice_bytes
+            .saturating_add(u64::try_from(bytes.len()).expect("usize fits in u64"));
         Ok(())
     }
 
-    fn end_slice(&mut self, _slice: u64) -> Result<(), String> {
+    fn end_slice(&mut self, slice: u64) -> Result<(), String> {
         let last = self
             .builder
             .lock()
@@ -599,6 +609,12 @@ impl PaxSink for ArchiverPaxSink {
             .map_err(|e| e.to_string())?;
         self.queue.send_frame(last)?;
         self.queue.send_tape_eof()?;
+        if self.verbose > 0 {
+            write_diagnostic(&format!(
+                "neotape-archiver: slice {slice} queued: pax_bytes={}",
+                self.slice_bytes
+            ));
+        }
         Ok(())
     }
 
@@ -611,11 +627,13 @@ fn stream_leading_catalog(
     plan_path: &Path,
     builder: &mut FrameBuilder,
     queue: &VolumeQueueSender,
+    verbose: u8,
 ) -> Result<(), String> {
     let mut file = File::open(plan_path)
         .map_err(|e| format!("open plan {} for catalog: {e}", plan_path.display()))?;
     builder.begin_catalog().map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 256 * 1024];
+    let mut frames_emitted = 0u64;
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
@@ -623,6 +641,7 @@ fn stream_leading_catalog(
                 let frames = builder.feed(&buf[..n]).map_err(|e| e.to_string())?;
                 for frame in frames {
                     queue.send_frame(frame)?;
+                    frames_emitted += 1;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -631,8 +650,75 @@ fn stream_leading_catalog(
     }
     let last = builder.finish_stream().map_err(|e| e.to_string())?;
     queue.send_frame(last)?;
+    frames_emitted += 1;
     queue.send_tape_eof()?;
+    if verbose > 0 {
+        write_diagnostic(&format!(
+            "neotape-archiver: catalog queued: frames={frames_emitted}"
+        ));
+    }
     Ok(())
+}
+
+fn start_archiver_progress(
+    pax_stats: Arc<PaxProgressState>,
+    server_counters: Arc<TransferCounters>,
+    render_mode: ProgressRenderMode,
+    plan_totals: Option<(u64, u64)>,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let input = pax_stats.input_bytes.load(Ordering::Relaxed);
+        let pax_out = pax_stats.output_bytes.load(Ordering::Relaxed);
+        let used = pax_stats.buffer_used.load(Ordering::Relaxed);
+        let cap = pax_stats.buffer_capacity.load(Ordering::Relaxed);
+        let used_u64 = u64::try_from(used).unwrap_or(u64::MAX);
+
+        let wire_out = server_counters.output_bytes.load(Ordering::Relaxed);
+        let sent_payload = server_counters.payload_bytes.load(Ordering::Relaxed);
+        let frames = server_counters.items.load(Ordering::Relaxed);
+        let vol = server_counters.volume.load(Ordering::Relaxed);
+        let srv_slice = server_counters.slice.load(Ordering::Relaxed);
+        let gseq = server_counters.frame.load(Ordering::Relaxed);
+        let cur_slice = if srv_slice > 0 {
+            srv_slice
+        } else {
+            pax_stats.current_slice.load(Ordering::Relaxed)
+        };
+
+        let rates = sampler.sample(input, wire_out, frames);
+        let (slice_label, timing) = match plan_totals {
+            Some((total_bytes, total_slices)) if total_bytes > 0 => {
+                let sl = if total_slices > 0 && cur_slice > 0 {
+                    format!("{cur_slice}/{total_slices}")
+                } else {
+                    fmt_seq_or_dash(cur_slice)
+                };
+                let done =
+                    effective_flushed_apparent_bytes(input, sent_payload, pax_out, used_u64);
+                (
+                    sl,
+                    format_total_and_timing(done, Some(total_bytes), sampler.elapsed()),
+                )
+            }
+            _ => (
+                fmt_seq_or_dash(cur_slice),
+                format_total_and_timing(wire_out, None, sampler.elapsed()),
+            ),
+        };
+        write_progress_rendered(
+            render_mode,
+            &format!(
+                "in {:>5}/s out {:>5}/s | {timing} | buf {:>3}% | v{} s{slice_label} f{} {}/s",
+                humanize_bytes(rates.input_bps),
+                humanize_bytes(rates.output_bps),
+                buffer_percent(used, cap),
+                fmt_seq_or_dash(vol),
+                fmt_seq_or_dash(gseq),
+                count_rate(rates.items_per_sec),
+            ),
+        );
+    })
 }
 
 #[derive(Default)]
@@ -647,8 +733,8 @@ struct ArchiveProducerTask {
     pax_opts: PaxWriterOptions,
     cwd: PathBuf,
     write_leading_catalog: bool,
-    progress_render_mode: ProgressRenderMode,
-    plan_totals: Option<(u64, u64)>,
+    verbose: u8,
+    pax_stats: Arc<PaxProgressState>,
     pax_summary_out: Arc<Mutex<PaxRunSummary>>,
 }
 
@@ -665,27 +751,17 @@ fn produce_pax_archive(
         && let Some(ref plan_path) = task.pax_opts.plan_path
     {
         let mut b = builder.lock().expect("builder lock");
-        stream_leading_catalog(plan_path, &mut b, &queue)?;
+        stream_leading_catalog(plan_path, &mut b, &queue, task.verbose)?;
     }
-
-    let stats = Arc::new(PaxProgressState::default());
-    let progress = start_pax_progress(
-        Arc::clone(&stats),
-        task.progress_render_mode,
-        task.plan_totals,
-    );
 
     let sink = ArchiverPaxSink {
         builder: Arc::clone(&builder),
         queue: Arc::clone(&queue),
+        verbose: task.verbose,
+        slice_bytes: 0,
     };
-    let pax_res = write_pax(&task.pax_opts, &task.cwd, Box::new(sink), stats);
-
-    if let Some(mut p) = progress {
-        p.stop();
-        finish_progress_line();
-    }
-    let pax_res = pax_res.map_err(|e| e.to_string())?;
+    let pax_res = write_pax(&task.pax_opts, &task.cwd, Box::new(sink), task.pax_stats)
+        .map_err(|e| e.to_string())?;
     *task.pax_summary_out.lock().expect("summary lock") = PaxRunSummary {
         blake3_hex: pax_res.blake3_hex,
         warnings: pax_res.warning_count,
@@ -699,6 +775,41 @@ fn produce_pax_archive(
         .map_err(|e| e.to_string())?;
     queue.send_frame(end_frame)?;
     Ok(())
+}
+
+fn build_configs(
+    cli: &Cli,
+    resolved: &ResolvedArchiverPlan,
+    is_signed: bool,
+) -> (FrameBuilderConfig, PaxWriterOptions) {
+    let fb_cfg = FrameBuilderConfig {
+        payload_kind: PayloadKind::Pax,
+        volume_block_size_kib: resolved.block_size_kib,
+        archive_name: resolved.archive_name.clone(),
+        archive_uid: resolved.archive_uid,
+        base_archive_uid: [0u8; ARCHIVE_UID_SIZE],
+        created_utc: resolved.created_utc,
+        signed: is_signed,
+        first_global_seq: resolved.first_global_seq,
+        initial_content_bytes: resolved.initial_content_bytes,
+        initial_archive_digest: resolved.initial_archive_digest,
+    };
+    let pax_opts = PaxWriterOptions {
+        chdir: cli
+            .directory
+            .as_ref()
+            .map(|d| d.as_os_str().as_bytes().to_vec()),
+        plan_path: cli.plan.clone(),
+        sources: cli.sources.clone(),
+        first_slice: resolved.first_slice,
+        strict: cli.strict,
+        one_file_system: cli.one_file_system,
+        io_threads: cli.io_threads,
+        output_buffer_size: cli.output_buffer_size,
+        buffer_waterline_pct: cli.buffer_waterline,
+        metadata_buffer_size: cli.metadata_buffer_size,
+    };
+    (fb_cfg, pax_opts)
 }
 
 fn run(cli: &Cli) -> Result<u8, CliError> {
@@ -724,36 +835,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         .map(|s| (s.total_apparent_bytes, s.total_slices));
 
     let resolved = resolve_execution_state(cli, plan_info.as_ref(), signer.as_ref())?;
-    let is_signed = signer.is_some();
-
-    let fb_cfg = FrameBuilderConfig {
-        payload_kind: PayloadKind::Pax,
-        volume_block_size_kib: resolved.block_size_kib,
-        archive_name: resolved.archive_name,
-        archive_uid: resolved.archive_uid,
-        base_archive_uid: [0u8; ARCHIVE_UID_SIZE],
-        created_utc: resolved.created_utc,
-        signed: is_signed,
-        first_global_seq: resolved.first_global_seq,
-        initial_content_bytes: resolved.initial_content_bytes,
-        initial_archive_digest: resolved.initial_archive_digest,
-    };
-
-    let pax_opts = PaxWriterOptions {
-        chdir: cli
-            .directory
-            .as_ref()
-            .map(|d| d.as_os_str().as_bytes().to_vec()),
-        plan_path: cli.plan.clone(),
-        sources: cli.sources.clone(),
-        first_slice: resolved.first_slice,
-        strict: cli.strict,
-        one_file_system: cli.one_file_system,
-        io_threads: cli.io_threads,
-        output_buffer_size: cli.output_buffer_size,
-        buffer_waterline_pct: cli.buffer_waterline,
-        metadata_buffer_size: cli.metadata_buffer_size,
-    };
+    let (fb_cfg, pax_opts) = build_configs(cli, &resolved, signer.is_some());
 
     let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;
     write_diagnostic(&format!(
@@ -761,6 +843,8 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         hex_encode(&resolved.archive_uid)
     ));
 
+    let pax_stats = Arc::new(PaxProgressState::default());
+    let server_counters = Arc::new(TransferCounters::default());
     let server_opts = VolumeServerOptions {
         listen_address: listen_addr,
         listen_display: cli.listen.clone(),
@@ -773,28 +857,39 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         initial_volume_seq_num: resolved.initial_volume,
         frame_signer: signer,
         on_ack: resolved.ack_callback,
-        progress_counters: None,
+        progress_counters: Some(Arc::clone(&server_counters)),
         debug: cli.debug,
     };
 
     let pax_summary_out = Arc::new(Mutex::new(PaxRunSummary::default()));
-    let _ = cli.verbose;
+    let render_mode = resolve_progress_mode(cli.progress.into(), false);
+    let effective_plan_totals = if resolved.first_slice == 1 {
+        plan_totals
+    } else {
+        None
+    };
+    let mut progress = start_archiver_progress(
+        Arc::clone(&pax_stats),
+        Arc::clone(&server_counters),
+        render_mode,
+        effective_plan_totals,
+    );
+
     let task = ArchiveProducerTask {
         fb_cfg,
         pax_opts,
         cwd,
         write_leading_catalog: resolved.write_leading_catalog,
-        progress_render_mode: resolve_progress_mode(cli.progress.into(), false),
-        plan_totals: if resolved.first_slice == 1 {
-            plan_totals
-        } else {
-            None
-        },
+        verbose: cli.verbose,
+        pax_stats,
         pax_summary_out: Arc::clone(&pax_summary_out),
     };
 
     let summary = run_volume_server(server_opts, move |queue| produce_pax_archive(task, queue))
         .map_err(|e| CliError::runtime(e.to_string()))?;
+    if let Some(ref mut p) = progress {
+        p.stop();
+    }
 
     let pax = pax_summary_out.lock().expect("summary lock");
     write_diagnostic(&format!(

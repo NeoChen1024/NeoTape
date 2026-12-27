@@ -20,7 +20,9 @@ use neotape_core::validate::{
     ValidationMode,
 };
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
-use neotape_session::progress::{TransferCounters, resolve_progress_mode, write_diagnostic};
+use neotape_session::progress::{
+    ProgressRenderMode, TransferCounters, resolve_progress_mode, write_diagnostic,
+};
 
 #[derive(Debug, Args)]
 #[group(required = true, multiple = false)]
@@ -369,12 +371,16 @@ impl InspectSession {
 fn run(cli: Cli) -> Result<u8, CliError> {
     let sig_policy = load_signature_policy(&cli.verify_keys, cli.require_signed)?;
     let source = cli.media.into_source();
-    let total_bytes = spool_total_bytes(std::slice::from_ref(&source));
+    let render_mode = resolve_progress_mode(cli.progress.into(), true);
+    let total_bytes = if render_mode == ProgressRenderMode::Disabled {
+        None
+    } else {
+        spool_total_bytes(std::slice::from_ref(&source))
+    };
     let mut reader = RecordReader::open(&source).map_err(|e| CliError::runtime(e.to_string()))?;
     let mut session = InspectSession::new(sig_policy, cli.debug);
 
     let counters = Arc::new(TransferCounters::default());
-    let render_mode = resolve_progress_mode(cli.progress.into(), true);
     let mut progress =
         start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, false);
 

@@ -1039,7 +1039,7 @@ fn salvage_interrupts_idle_reader_and_rejects_zero_recovered_frames() {
 }
 
 #[test]
-fn cli_and_c99_rescue_progress_flags_emit_status_on_always_and_reject_invalid() {
+fn rust_clis_expose_progress_flag_and_raw_store_tracks_sent_progress() {
     // 1. Every one of the 11 Rust CLI binaries must expose --progress in --help.
     let bins = [
         env!("CARGO_BIN_EXE_mt-pax"),
@@ -1063,10 +1063,16 @@ fn cli_and_c99_rescue_progress_flags_emit_status_on_always_and_reject_invalid() 
         );
     }
 
+    let bad = Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+        .args(["--progress=bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
     let tmp = TempDir::new().unwrap();
 
     // 2. Rust `neotape-raw-store --progress=always` with a known-size input file paused >1.1s
-    //    must emit a 1-second mbuffer status line with `%` and `eta` on non-TTY stderr.
+    //    before any writer connects must emit 0.0% / eta --:-- (not 100% from queued reads: K7).
     let src = tmp.path().join("raw.bin");
     fs::write(&src, vec![0x55u8; 64 * 1024]).unwrap();
     let sock = tmp.path().join("prog.sock");
@@ -1092,13 +1098,41 @@ fn cli_and_c99_rescue_progress_flags_emit_status_on_always_and_reject_invalid() 
     assert_eq!(store_out.status.code(), Some(0));
     let store_err = String::from_utf8_lossy(&store_out.stderr);
     assert!(
-        store_err.contains("in @") && store_err.contains("eta "),
-        "expected 1-second progress with ETA on neotape-raw-store stderr:\n{store_err}"
+        store_err.contains("in ") && store_err.contains("0B/64.0K ( 0.0%)") && store_err.contains("eta --:--"),
+        "expected 0B/64.0K ( 0.0%) eta --:-- while writer has not connected:\n{store_err}"
+    );
+
+    // 3. `--progress=never` on non-TTY stays silent during the same >1.1s wait.
+    let sock_never = tmp.path().join("prog-never.sock");
+    let uri_never = format!("unix://{}", sock_never.display());
+    let mut store_never = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+            .args(["--listen", &uri_never, "-i"])
+            .arg(&src)
+            .args(["-b", "8K", "-n", "prog-never", "--progress=never"])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock_never, &mut store_never);
+    thread::sleep(Duration::from_millis(1200));
+    let w2 = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["--connect", &uri_never, "--null", "--progress=never"])
+        .output()
+        .unwrap();
+    assert_eq!(w2.status.code(), Some(0));
+    let never_out = store_never.wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(never_out.status.code(), Some(0));
+    let never_err = String::from_utf8_lossy(&never_out.stderr);
+    assert!(
+        !never_err.contains("eta "),
+        "unexpected progress line under --progress=never:\n{never_err}"
     );
 }
 
 #[test]
-fn c99_rescue_progress_always_emits_status_and_rejects_invalid() {
+fn c99_rescue_progress_modes_sync_fallback_and_invalid_flag() {
     let tmp = TempDir::new().unwrap();
     let (_, rescue_bin) = build_rescue_from_bundle(tmp.path());
     let mut fb = FrameBuilder::new(FrameBuilderConfig {
@@ -1133,6 +1167,7 @@ fn c99_rescue_progress_always_emits_status_and_rejects_invalid() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 
+    // Threaded (-B 2M) with --progress=always emits rates, ETA, and buf %.
     let mut child = Command::new(&rescue_bin)
         .args(["-B", "2M", "--progress=always", "--spool"])
         .arg(&spool)
@@ -1140,7 +1175,6 @@ fn c99_rescue_progress_always_emits_status_and_rejects_invalid() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Hold stdout unread >1.15s so the 1-second progress thread ticks while writer blocks on pipe.
     thread::sleep(Duration::from_millis(1250));
     let mut got = Vec::new();
     child.stdout.take().unwrap().read_to_end(&mut got).unwrap();
@@ -1149,7 +1183,335 @@ fn c99_rescue_progress_always_emits_status_and_rejects_invalid() {
     assert_eq!(got, payload);
     let c99_err = String::from_utf8_lossy(&c99_out.stderr);
     assert!(
-        c99_err.contains("in @") && c99_err.contains("eta ") && c99_err.contains("buf "),
+        c99_err.contains("in ") && c99_err.contains("eta ") && c99_err.contains("buf "),
         "expected C99 1-second progress with ETA and buf on stderr:\n{c99_err}"
     );
+
+    // Single-threaded (-B 0) synchronous tick fallback emits progress without `buf`.
+    let mut sync_child = Command::new(&rescue_bin)
+        .args(["-B", "0", "--progress=always", "--spool"])
+        .arg(&spool)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(1250));
+    let mut sync_got = Vec::new();
+    sync_child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut sync_got)
+        .unwrap();
+    let sync_out = ChildGuard::new(sync_child).wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(sync_out.status.code(), Some(0));
+    assert_eq!(sync_got, payload);
+    let sync_err = String::from_utf8_lossy(&sync_out.stderr);
+    assert!(
+        sync_err.contains("in ") && sync_err.contains("eta ") && !sync_err.contains("buf "),
+        "expected -B 0 sync progress with ETA and without buf:\n{sync_err}"
+    );
+
+    // --progress=never stays silent even when output stalls >1.1s.
+    let mut never_child = Command::new(&rescue_bin)
+        .args(["-B", "2M", "--progress=never", "--spool"])
+        .arg(&spool)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    let mut never_got = Vec::new();
+    never_child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut never_got)
+        .unwrap();
+    let never_out = ChildGuard::new(never_child).wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(never_out.status.code(), Some(0));
+    assert_eq!(never_got, payload);
+    let never_err = String::from_utf8_lossy(&never_out.stderr);
+    assert!(
+        !never_err.contains("eta "),
+        "unexpected progress output under C99 --progress=never:\n{never_err}"
+    );
+}
+
+#[test]
+fn mt_pax_plan_fifo_and_verbose_slice_diagnostics_k1_k6() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    fs::create_dir(&src_dir).unwrap();
+    fs::write(src_dir.join("hello.txt"), b"fifo-plan-k1-payload").unwrap();
+
+    let plan_path = tmp.path().join("plan.txt");
+    let plan_out = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src_dir)
+        .args(["-o"])
+        .arg(&plan_path)
+        .args(["--progress=never", "hello.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(plan_out.status.code(), Some(0));
+    let plan_bytes = fs::read(&plan_path).unwrap();
+
+    // K1 regression: `mt-pax -p <FIFO> --progress=always` must not consume the FIFO during pre-scan.
+    let fifo_path = tmp.path().join("plan.fifo");
+    let mkfifo = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(mkfifo.success());
+
+    let fifo_writer_path = fifo_path.clone();
+    let feeder = thread::spawn(move || {
+        fs::write(&fifo_writer_path, &plan_bytes).unwrap();
+    });
+
+    let pax_out_file = tmp.path().join("out.pax");
+    let pax_res = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+        .args(["-p"])
+        .arg(&fifo_path)
+        .args(["-f"])
+        .arg(&pax_out_file)
+        .args(["-v", "--progress=always"])
+        .output()
+        .unwrap();
+    feeder.join().unwrap();
+    assert_eq!(
+        pax_res.status.code(),
+        Some(0),
+        "mt-pax failed reading plan from FIFO:\n{}",
+        String::from_utf8_lossy(&pax_res.stderr)
+    );
+    assert!(fs::metadata(&pax_out_file).unwrap().len() >= 1024);
+    let pax_err = String::from_utf8_lossy(&pax_res.stderr);
+    assert!(
+        pax_err.contains("mt-pax: slice 1 complete: pax_bytes="),
+        "expected K6 verbose per-slice diagnostic from mt-pax -v:\n{pax_err}"
+    );
+
+    // K6 regression: `neotape-archiver -v` emits catalog and per-slice diagnostics.
+    let sock = tmp.path().join("arch-v.sock");
+    let uri = format!("unix://{}", sock.display());
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["--listen", &uri, "-p"])
+            .arg(&plan_path)
+            .args(["-b", "8K", "-n", "verb-test", "-v", "--progress=never"])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock, &mut arch);
+    let w = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["--connect", &uri, "--null", "--progress=never"])
+        .output()
+        .unwrap();
+    assert_eq!(w.status.code(), Some(0));
+    let arch_out = arch.wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(arch_out.status.code(), Some(0));
+    let arch_err = String::from_utf8_lossy(&arch_out.stderr);
+    assert!(
+        arch_err.contains("neotape-archiver: catalog queued: frames=")
+            && arch_err.contains("neotape-archiver: slice 1 queued: pax_bytes="),
+        "expected K6 verbose catalog & slice diagnostics from neotape-archiver -v:\n{arch_err}"
+    );
+}
+
+const PTY_PROGRESS_SCRIPT: &str = r#"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+raw_store_bin, write_bin, rescue_bin, raw_src, damaged_spool, tmp_dir = sys.argv[1:7]
+
+def make_pty(cols=60, rows=24):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    attrs = termios.tcgetattr(slave)
+    attrs[1] &= ~termios.ONLCR  # raw \n so we verify exact bytes emitted by the tool
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    return master, slave
+
+def drain_pty(master, proc, timeout=10.0):
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except OSError:
+                break
+        elif proc.poll() is not None:
+            while True:
+                r2, _, _ = select.select([master], [], [], 0.02)
+                if not r2:
+                    break
+                try:
+                    chunk = os.read(master, 4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                except OSError:
+                    break
+            break
+    os.close(master)
+    return bytes(buf)
+
+def check_inline_frames(raw_bytes, max_len, label):
+    frames = re.findall(rb"\r([^\r\n\x1b]*)\x1b\[K", raw_bytes)
+    assert frames, f"{label}: expected at least one inline \\r...\\x1b[K frame, got {raw_bytes!r}"
+    for f in frames:
+        assert len(f) <= max_len, f"{label}: inline frame len {len(f)} > {max_len}: {f!r}"
+    return frames
+
+# Case A: Rust neotape-raw-store default `auto` on 60-col PTY truncates to <=59 and separates final diag.
+sock_a = os.path.join(tmp_dir, "pty-a.sock")
+uri_a = f"unix://{sock_a}"
+m, s = make_pty(60)
+p = subprocess.Popen(
+    [raw_store_bin, "--listen", uri_a, "-i", raw_src, "-b", "8K", "-n", "pty-a"],
+    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=s, close_fds=True
+)
+os.close(s)
+for _ in range(100):
+    if os.path.exists(sock_a):
+        break
+    time.sleep(0.02)
+time.sleep(1.3)
+w = subprocess.run([write_bin, "--connect", uri_a, "--null", "--progress=never"], check=False)
+assert w.returncode == 0, f"writer A failed: {w.returncode}"
+raw_a = drain_pty(m, p)
+assert p.wait(timeout=5) == 0
+check_inline_frames(raw_a, 59, "rust-auto-60col")
+assert b"\x1b[K\nneotape-raw-store: archive complete:" in raw_a, f"K4 newline missing in Rust PTY: {raw_a!r}"
+
+# Case B: Rust --progress=never on 60-col PTY emits zero inline progress frames.
+sock_b = os.path.join(tmp_dir, "pty-b.sock")
+uri_b = f"unix://{sock_b}"
+m, s = make_pty(60)
+p = subprocess.Popen(
+    [raw_store_bin, "--listen", uri_b, "-i", raw_src, "-b", "8K", "-n", "pty-b", "--progress=never"],
+    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=s, close_fds=True
+)
+os.close(s)
+for _ in range(100):
+    if os.path.exists(sock_b):
+        break
+    time.sleep(0.02)
+time.sleep(1.25)
+w = subprocess.run([write_bin, "--connect", uri_b, "--null", "--progress=never"], check=False)
+assert w.returncode == 0
+raw_b = drain_pty(m, p)
+assert p.wait(timeout=5) == 0
+assert b"\x1b[K" not in raw_b, f"unexpected inline progress under --progress=never: {raw_b!r}"
+
+# Case C: C99 neotape_rescue default `auto` on 60-col PTY truncates to <=59 and puts \n before error diag.
+m, s = make_pty(60)
+p = subprocess.Popen(
+    [rescue_bin, "-B", "2M", "--spool", damaged_spool],
+    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=s, close_fds=True
+)
+os.close(s)
+time.sleep(1.3)
+p.stdout.read()
+raw_c = drain_pty(m, p)
+assert p.wait(timeout=5) == 1, f"expected damaged spool exit 1, got {p.returncode}"
+check_inline_frames(raw_c, 59, "c99-auto-60col")
+assert b"\x1b[K\nneotape_rescue:" in raw_c, f"K4 newline missing before C99 diagnostic: {raw_c!r}"
+
+# Case D: C99 --prompt-next on 60-col controlling PTY suppresses progress ticks while waiting on prompt.
+m, s = make_pty(60)
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(
+    [rescue_bin, "-B", "2M", "--tape", "/dev/null", "--prompt-next"],
+    stdin=s, stdout=subprocess.PIPE, stderr=s, preexec_fn=attach_ctty, close_fds=True
+)
+os.close(s)
+prompt_buf = bytearray()
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline and b"press Enter" not in prompt_buf:
+    r, _, _ = select.select([m], [], [], 0.05)
+    if r:
+        prompt_buf.extend(os.read(m, 4096))
+assert b"press Enter" in prompt_buf, f"missing prompt text: {prompt_buf!r}"
+during_prompt = bytearray()
+hold_end = time.monotonic() + 1.3
+while time.monotonic() < hold_end:
+    r, _, _ = select.select([m], [], [], 0.05)
+    if r:
+        during_prompt.extend(os.read(m, 4096))
+assert b"\x1b[K" not in during_prompt, f"progress overwrote --prompt-next prompt: {during_prompt!r}"
+os.write(m, b"q\n")
+tail = drain_pty(m, p)
+assert p.wait(timeout=5) == 1
+assert b"aborted before archive_end" in (bytes(prompt_buf) + bytes(during_prompt) + tail)
+print("PTY_ALL_PASS")
+"#;
+
+#[test]
+fn pty_inline_progress_truncates_width_separates_diagnostics_and_pauses_prompt_k3_k4_k9() {
+    let tmp = TempDir::new().unwrap();
+    let (_, rescue_bin) = build_rescue_from_bundle(tmp.path());
+
+    let raw_src = tmp.path().join("pty-raw.bin");
+    fs::write(&raw_src, vec![0x33u8; 64 * 1024]).unwrap();
+
+    // >2 MiB spool with a corrupted byte in the final content frame so with `-B 2M` the
+    // verifier stalls behind `out_q` until after the 1s inline progress tick, then emits a
+    // verification diagnostic while progress is visible (proving K4 newline separation).
+    let mut fb = FrameBuilder::new(FrameBuilderConfig {
+        payload_kind: PayloadKind::Raw,
+        volume_block_size_kib: 64,
+        archive_name: "pty-err".to_owned(),
+        archive_uid: [0x99u8; 32],
+        base_archive_uid: [0u8; 32],
+        created_utc: 1_718_400_000,
+        signed: false,
+        first_global_seq: 1,
+        initial_content_bytes: 0,
+        initial_archive_digest: [0u8; 32],
+    })
+    .unwrap();
+    fb.begin_content_slice(1).unwrap();
+    let mut records = Vec::new();
+    let big_payload = vec![0x42u8; 3 * 1024 * 1024];
+    for f in fb.feed(&big_payload).unwrap() {
+        records.push(f.record);
+    }
+    records.push(fb.finish_stream().unwrap().record);
+    records.push(fb.build_archive_end().unwrap().record);
+    let last_content_idx = records.len() - 2;
+    records[last_content_idx][520] ^= 0x01;
+    let damaged_spool = tmp.path().join("pty-damaged");
+    fs::create_dir(&damaged_spool).unwrap();
+    let mut blob = Vec::new();
+    for rec in records {
+        blob.extend_from_slice(&rec);
+    }
+    fs::write(damaged_spool.join("NT000000.NTS"), &blob).unwrap();
+
+    let out = Command::new("python3")
+        .args(["-c", PTY_PROGRESS_SCRIPT])
+        .arg(env!("CARGO_BIN_EXE_neotape-raw-store"))
+        .arg(env!("CARGO_BIN_EXE_neotape-write"))
+        .arg(&rescue_bin)
+        .arg(&raw_src)
+        .arg(&damaged_spool)
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "PTY test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("PTY_ALL_PASS"));
 }

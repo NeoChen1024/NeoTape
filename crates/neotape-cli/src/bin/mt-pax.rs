@@ -112,7 +112,7 @@ struct Cli {
     )]
     metadata_buffer_size: usize,
 
-    /// Enable verbose diagnostics on stderr (`-v`, `-vv`).
+    /// Enable verbose per-slice and lifecycle diagnostics on stderr (`-v`, `-vv`).
     #[arg(short = 'v', long, action = ArgAction::Count)]
     verbose: u8,
 
@@ -134,10 +134,12 @@ enum LocalOutputMode {
 struct LocalPaxSink {
     mode: LocalOutputMode,
     writer: Option<Box<dyn Write + Send>>,
+    verbose: u8,
+    slice_bytes: u64,
 }
 
 impl LocalPaxSink {
-    fn open(mode: LocalOutputMode) -> Result<Self, CliError> {
+    fn open(mode: LocalOutputMode, verbose: u8) -> Result<Self, CliError> {
         let writer: Option<Box<dyn Write + Send>> = match &mode {
             LocalOutputMode::SingleFile(path) => {
                 let f = File::create(path)
@@ -150,12 +152,18 @@ impl LocalPaxSink {
             ))),
             LocalOutputMode::SlicePrefix(_) => None,
         };
-        Ok(Self { mode, writer })
+        Ok(Self {
+            mode,
+            writer,
+            verbose,
+            slice_bytes: 0,
+        })
     }
 }
 
 impl PaxSink for LocalPaxSink {
     fn begin_slice(&mut self, slice: u64) -> Result<(), String> {
+        self.slice_bytes = 0;
         if let LocalOutputMode::SlicePrefix(ref prefix) = self.mode {
             let path = format!("{prefix}.{slice}.pax");
             let file = File::create(&path).map_err(|e| format!("create {path}: {e}"))?;
@@ -169,10 +177,14 @@ impl PaxSink for LocalPaxSink {
             return Err("output writer is not open".to_owned());
         };
         w.write_all(bytes)
-            .map_err(|e| format!("write pax output: {e}"))
+            .map_err(|e| format!("write pax output: {e}"))?;
+        self.slice_bytes = self
+            .slice_bytes
+            .saturating_add(u64::try_from(bytes.len()).expect("usize fits in u64"));
+        Ok(())
     }
 
-    fn end_slice(&mut self, _slice: u64) -> Result<(), String> {
+    fn end_slice(&mut self, slice: u64) -> Result<(), String> {
         match self.mode {
             LocalOutputMode::SlicePrefix(_) => {
                 if let Some(mut w) = self.writer.take() {
@@ -185,6 +197,12 @@ impl PaxSink for LocalPaxSink {
                     w.flush().map_err(|e| format!("flush output: {e}"))?;
                 }
             }
+        }
+        if self.verbose > 0 {
+            write_diagnostic(&format!(
+                "mt-pax: slice {slice} complete: pax_bytes={}",
+                self.slice_bytes
+            ));
         }
         Ok(())
     }
@@ -225,12 +243,13 @@ fn validate_cli(cli: &Cli) -> Result<LocalOutputMode, CliError> {
 }
 
 fn run(cli: &Cli) -> Result<u8, CliError> {
-    let _ = cli.verbose;
     let mode = validate_cli(cli)?;
     let stdout_output = matches!(mode, LocalOutputMode::Stdout);
     let render_mode = resolve_progress_mode(cli.progress.into(), stdout_output);
+    // Only pre-scan regular plan files for % / ETA; never consume a pipe or FIFO before write_pax.
     let plan_totals = if render_mode != ProgressRenderMode::Disabled
         && let Some(ref plan_path) = cli.plan
+        && std::fs::metadata(plan_path).is_ok_and(|m| m.is_file())
     {
         validate_and_summarize_plan(plan_path, cli.metadata_buffer_size)
             .ok()
@@ -238,7 +257,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
     } else {
         None
     };
-    let sink = LocalPaxSink::open(mode)?;
+    let sink = LocalPaxSink::open(mode, cli.verbose)?;
 
     let opts = PaxWriterOptions {
         chdir: cli

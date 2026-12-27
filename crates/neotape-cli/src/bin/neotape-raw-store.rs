@@ -112,20 +112,26 @@ fn start_raw_store_progress(
     PeriodicProgress::start_if_enabled(render_mode, move || {
         let input = counters.input_bytes.load(Ordering::Relaxed);
         let output = counters.output_bytes.load(Ordering::Relaxed);
+        let sent_payload = counters.payload_bytes.load(Ordering::Relaxed);
         let frames = counters.items.load(Ordering::Relaxed);
         let vol = counters.volume.load(Ordering::Relaxed);
         let gseq = counters.frame.load(Ordering::Relaxed);
         let rates = sampler.sample(input, output, frames);
-        let timing = format_total_and_timing(input, total_bytes, sampler.elapsed());
+        let done = if total_bytes.is_some() {
+            sent_payload
+        } else {
+            output
+        };
+        let timing = format_total_and_timing(done, total_bytes, sampler.elapsed());
         write_progress_rendered(
             render_mode,
             &format!(
-                "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, frame {:>9}, {timing}",
+                "in {:>5}/s out {:>5}/s | {timing} | v{} f{} {}/s",
                 humanize_bytes(rates.input_bps),
                 humanize_bytes(rates.output_bps),
-                count_rate(rates.items_per_sec),
                 fmt_seq_or_dash(vol),
                 fmt_seq_or_dash(gseq),
+                count_rate(rates.items_per_sec),
             ),
         );
     })
@@ -183,18 +189,22 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         created_utc,
     )?;
 
+    let render_mode = resolve_progress_mode(cli.progress.into(), false);
     let (input, total_bytes): (Box<dyn Read + Send>, Option<u64>) = if cli.input.as_os_str() == "-"
     {
         (Box::new(io::stdin()), None)
     } else {
         let f = File::open(&cli.input)
             .map_err(|e| CliError::runtime(format!("open {}: {e}", cli.input.display())))?;
-        let total = f
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .map(|m| m.len())
-            .filter(|&len| len > 0);
+        let total = if render_mode == ProgressRenderMode::Disabled {
+            None
+        } else {
+            f.metadata()
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|m| m.len())
+                .filter(|&len| len > 0)
+        };
         (Box::new(f), total)
     };
 
@@ -234,7 +244,6 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         debug: cli.debug,
     };
 
-    let render_mode = resolve_progress_mode(cli.progress.into(), false);
     let mut progress = start_raw_store_progress(Arc::clone(&counters), render_mode, total_bytes);
     let prod_counters = Arc::clone(&counters);
     let summary = run_volume_server(server_opts, move |queue| {

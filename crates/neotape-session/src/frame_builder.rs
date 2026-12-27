@@ -16,6 +16,7 @@ pub struct BuiltFrame {
     pub channel_type: ChannelType,
     pub channel_frame_seq_num: u64,
     pub content_bytes_before: u64,
+    pub content_bytes_after: u64,
     pub archive_digest_before: Hash,
 }
 
@@ -230,6 +231,7 @@ impl FrameBuilder {
             channel_type: ChannelType::ArchiveEnd,
             channel_frame_seq_num: 0,
             content_bytes_before,
+            content_bytes_after: content_bytes_before,
             archive_digest_before,
         })
     }
@@ -290,6 +292,7 @@ impl FrameBuilder {
             channel_type,
             channel_frame_seq_num: ch_seq,
             content_bytes_before,
+            content_bytes_after: self.total_content_bytes,
             archive_digest_before,
         })
     }

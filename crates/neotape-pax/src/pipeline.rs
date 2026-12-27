@@ -106,7 +106,7 @@ pub trait PaxSink: Send {
         Ok(())
     }
     fn warn(&mut self, msg: &str) {
-        eprintln!("neotape-pax: warning: {msg}");
+        neotape_core::common::write_diagnostic(&format!("neotape-pax: warning: {msg}"));
     }
 }
 
@@ -1236,7 +1236,7 @@ impl<'a> SliceDriver<'a> {
         if let Some((ref mut sink, _)) = self.idle {
             sink.warn(msg);
         } else {
-            eprintln!("neotape-pax: warning: {msg}");
+            neotape_core::common::write_diagnostic(&format!("neotape-pax: warning: {msg}"));
         }
     }
 

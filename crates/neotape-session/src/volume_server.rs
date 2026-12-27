@@ -62,6 +62,7 @@ pub struct RetainedFrameMeta {
     pub channel_type: ChannelType,
     pub channel_frame_seq_num: u64,
     pub content_bytes_before: u64,
+    pub content_bytes_after: u64,
     pub archive_digest_before: Hash,
 }
 
@@ -263,6 +264,7 @@ impl RetentionBuffer {
                 channel_type: frame.channel_type,
                 channel_frame_seq_num: frame.channel_frame_seq_num,
                 content_bytes_before: frame.content_bytes_before,
+                content_bytes_after: frame.content_bytes_after,
                 archive_digest_before: frame.archive_digest_before,
             },
             record: frame.record,
@@ -483,8 +485,9 @@ impl ClientSession<'_> {
         &mut self,
         mut record: Vec<u8>,
         logical_hash: Hash,
-        gseq: u64,
+        meta: RetainedFrameMeta,
     ) -> Result<(), String> {
+        let gseq = meta.global_frame_seq_num;
         let vol = self.state.next_volume_seq_num;
         let res = if let Some(ref signer) = self.opts.frame_signer {
             rebind_record_volume(
@@ -511,7 +514,13 @@ impl ClientSession<'_> {
             counters.output_bytes.fetch_add(rec_len, Ordering::Relaxed);
             counters.items.fetch_add(1, Ordering::Relaxed);
             counters.volume.store(vol, Ordering::Relaxed);
+            counters.slice.store(meta.slice_seq_num, Ordering::Relaxed);
             counters.frame.store(gseq, Ordering::Relaxed);
+            if meta.channel_type == ChannelType::Content {
+                counters
+                    .payload_bytes
+                    .store(meta.content_bytes_after, Ordering::Relaxed);
+            }
         }
         self.frames_served += 1;
         self.next_send_seq += 1;
@@ -553,11 +562,11 @@ impl ClientSession<'_> {
         if let Some(retained) = self.retention.find(self.next_send_seq) {
             let record = retained.record.clone();
             let logical_hash = retained.logical_frame_hash;
-            let gseq = retained.meta.global_frame_seq_num;
-            let is_end = retained.meta.channel_type == ChannelType::ArchiveEnd;
+            let meta = retained.meta;
+            let is_end = meta.channel_type == ChannelType::ArchiveEnd;
             let trailing_eof = retained.trailing_tape_eof;
             if is_end {
-                self.archive_end_seq = Some(gseq);
+                self.archive_end_seq = Some(meta.global_frame_seq_num);
                 self.peer_credits = 0;
             } else {
                 self.peer_credits -= 1;
@@ -565,7 +574,7 @@ impl ClientSession<'_> {
                     self.pending_replay_tape_eof = true;
                 }
             }
-            if let Err(e) = self.send_rebound_frame(record, logical_hash, gseq) {
+            if let Err(e) = self.send_rebound_frame(record, logical_hash, meta) {
                 let done = self.drain_received_acks();
                 return Err(self.finish(done, e));
             }
@@ -626,8 +635,17 @@ impl ClientSession<'_> {
                 }
                 let record = frame.record.clone();
                 let logical_hash = frame.logical_frame_hash;
+                let meta = RetainedFrameMeta {
+                    global_frame_seq_num: frame.global_frame_seq_num,
+                    slice_seq_num: frame.slice_seq_num,
+                    channel_type: frame.channel_type,
+                    channel_frame_seq_num: frame.channel_frame_seq_num,
+                    content_bytes_before: frame.content_bytes_before,
+                    content_bytes_after: frame.content_bytes_after,
+                    archive_digest_before: frame.archive_digest_before,
+                };
                 self.retention.add(frame);
-                if let Err(e) = self.send_rebound_frame(record, logical_hash, gseq) {
+                if let Err(e) = self.send_rebound_frame(record, logical_hash, meta) {
                     let done = self.drain_received_acks();
                     return Err(self.finish(done, e));
                 }

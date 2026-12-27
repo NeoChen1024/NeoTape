@@ -155,20 +155,20 @@ fn start_plan_progress(
         let elapsed = format_duration(sampler.elapsed().as_secs());
         let line = if hash_files {
             format!(
-                "entries {:>6} ({:>6}/s), hash @ {:>6}/s, slice {:>4}, {:>6} total, {elapsed}",
+                "entries {:>5} ({:>5}/s) | hash {:>5}/s | {} {elapsed} | s{}",
                 count_rate(entries),
                 count_rate(rates.items_per_sec),
                 humanize_bytes(rates.input_bps),
-                fmt_seq_or_dash(slice),
                 humanize_bytes(apparent),
+                fmt_seq_or_dash(slice),
             )
         } else {
             format!(
-                "entries {:>6} ({:>6}/s), slice {:>4}, {:>6} total, {elapsed}",
+                "entries {:>5} ({:>5}/s) | {} {elapsed} | s{}",
                 count_rate(entries),
                 count_rate(rates.items_per_sec),
-                fmt_seq_or_dash(slice),
                 humanize_bytes(apparent),
+                fmt_seq_or_dash(slice),
             )
         };
         write_progress_rendered(render_mode, &line);

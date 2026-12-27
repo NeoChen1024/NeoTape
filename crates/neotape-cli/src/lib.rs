@@ -27,7 +27,7 @@ use neotape_pax::pipeline::PaxProgressState;
 use neotape_session::progress::{
     PeriodicProgress, ProgressMode, ProgressRenderMode, RateSampler, TransferCounters,
     buffer_percent, count_rate, fmt_seq_or_dash, format_total_and_timing, humanize_bytes,
-    write_progress_rendered,
+    write_diagnostic, write_progress_rendered,
 };
 
 /// Shared exit status codes matching the NeoTape CLI contract.
@@ -82,10 +82,32 @@ pub fn spool_total_bytes(sources: &[MediaSource]) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-/// Start a 1-second mbuffer-style progress reporter for PAX producers (`mt-pax`, `neotape-archiver`).
+/// Scale apparent source input bytes by the fraction of produced PAX bytes already flushed
+/// downstream so `%` and ETA do not jump ahead while buffers or queues are still waiting.
+#[must_use]
+pub fn effective_flushed_apparent_bytes(
+    input_bytes: u64,
+    flushed_pax_bytes: u64,
+    produced_pax_bytes: u64,
+    buffered_pax_bytes: u64,
+) -> u64 {
+    if flushed_pax_bytes == 0 {
+        return 0;
+    }
+    let denom = produced_pax_bytes
+        .max(flushed_pax_bytes)
+        .saturating_add(buffered_pax_bytes);
+    if denom == 0 {
+        return 0;
+    }
+    let scaled = (u128::from(input_bytes) * u128::from(flushed_pax_bytes)) / u128::from(denom);
+    u64::try_from(scaled).unwrap_or(input_bytes).min(input_bytes)
+}
+
+/// Start a 1-second mbuffer-style progress reporter for `mt-pax`.
 ///
-/// When `plan_totals` is `Some((total_apparent_bytes, total_slices))`, reports `slice N/M`,
-/// percentage, and ETA against `input_bytes` (matching apparent source file size).
+/// When `plan_totals` is `Some((total_apparent_bytes, total_slices))`, reports `sN/M`,
+/// percentage, and ETA scaled by bytes actually flushed to the output sink.
 #[must_use]
 pub fn start_pax_progress(
     stats: Arc<PaxProgressState>,
@@ -100,6 +122,7 @@ pub fn start_pax_progress(
         let slice = stats.current_slice.load(Ordering::Relaxed);
         let used = stats.buffer_used.load(Ordering::Relaxed);
         let cap = stats.buffer_capacity.load(Ordering::Relaxed);
+        let used_u64 = u64::try_from(used).unwrap_or(u64::MAX);
         let rates = sampler.sample(input, output, entries);
         let (slice_label, timing) = match plan_totals {
             Some((total_bytes, total_slices)) if total_bytes > 0 => {
@@ -108,9 +131,10 @@ pub fn start_pax_progress(
                 } else {
                     slice.to_string()
                 };
+                let done = effective_flushed_apparent_bytes(input, output, output, used_u64);
                 (
                     sl,
-                    format_total_and_timing(input, Some(total_bytes), sampler.elapsed()),
+                    format_total_and_timing(done, Some(total_bytes), sampler.elapsed()),
                 )
             }
             _ => (
@@ -121,12 +145,11 @@ pub fn start_pax_progress(
         write_progress_rendered(
             render_mode,
             &format!(
-                "in @ {:>6}/s, out @ {:>6}/s, files @ {:>6}/s, slice {:>6}, {timing}, buf {:3}%",
+                "in {:>5}/s out {:>5}/s | {timing} | buf {:>3}% | s{slice_label} {}/s",
                 humanize_bytes(rates.input_bps),
                 humanize_bytes(rates.output_bps),
-                count_rate(rates.items_per_sec),
-                slice_label,
                 buffer_percent(used, cap),
+                count_rate(rates.items_per_sec),
             ),
         );
     })
@@ -153,22 +176,22 @@ pub fn start_frame_read_progress(
         let timing = format_total_and_timing(input, total_bytes, sampler.elapsed());
         let line = if show_output_rate {
             format!(
-                "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, slice {:>4}, frame {:>9}, {timing}",
+                "in {:>5}/s out {:>5}/s | {timing} | v{} s{} f{} {}/s",
                 humanize_bytes(rates.input_bps),
                 humanize_bytes(rates.output_bps),
-                count_rate(rates.items_per_sec),
                 fmt_seq_or_dash(vol),
                 fmt_seq_or_dash(slice),
                 fmt_seq_or_dash(gseq),
+                count_rate(rates.items_per_sec),
             )
         } else {
             format!(
-                "read @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, slice {:>4}, frame {:>9}, {timing}",
+                "read {:>5}/s | {timing} | v{} s{} f{} {}/s",
                 humanize_bytes(rates.input_bps),
-                count_rate(rates.items_per_sec),
                 fmt_seq_or_dash(vol),
                 fmt_seq_or_dash(slice),
                 fmt_seq_or_dash(gseq),
+                count_rate(rates.items_per_sec),
             )
         };
         write_progress_rendered(render_mode, &line);
@@ -197,11 +220,11 @@ pub fn run_cli(program: &str, body: impl FnOnce() -> Result<u8, CliError>) -> Ex
     match body() {
         Ok(code) => ExitCode::from(code),
         Err(CliError::Usage(msg)) => {
-            eprintln!("{program}: {msg}");
+            write_diagnostic(&format!("{program}: {msg}"));
             ExitCode::from(EXIT_USAGE)
         }
         Err(CliError::Runtime(msg)) => {
-            eprintln!("{program}: error: {msg}");
+            write_diagnostic(&format!("{program}: error: {msg}"));
             ExitCode::from(EXIT_ERROR)
         }
     }

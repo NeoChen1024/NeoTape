@@ -29,8 +29,8 @@ use thiserror::Error;
 
 use crate::progress::{
     PeriodicProgress, ProgressMode, ProgressRenderMode, RateSampler, buffer_percent, count_rate,
-    format_total_and_timing, humanize_bytes, resolve_progress_mode, write_diagnostic,
-    write_progress_rendered,
+    fmt_seq_or_dash, format_total_and_timing, humanize_bytes, resolve_progress_mode,
+    write_diagnostic, write_progress_rendered,
 };
 
 /// Errors returned by authentication, resume checks, or volume writing.
@@ -909,25 +909,24 @@ fn start_writer_progress(
             )
         };
         let rates = sampler.sample(input, output, frames);
-        let fmt_or_dash = |n: u64| {
-            if frames > 0 {
-                n.to_string()
-            } else {
-                "-".to_owned()
-            }
-        };
         let timing = format_total_and_timing(output, total_bytes, sampler.elapsed());
+        let (v, s, f) = if frames > 0 {
+            (
+                fmt_seq_or_dash(vol),
+                fmt_seq_or_dash(slice),
+                fmt_seq_or_dash(gseq),
+            )
+        } else {
+            ("-".to_owned(), "-".to_owned(), "-".to_owned())
+        };
         write_progress_rendered(
             render_mode,
             &format!(
-                "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, slice {:>4}, frame {:>9}, {timing}, buf {:3}%",
+                "in {:>5}/s out {:>5}/s | {timing} | buf {:>3}% | v{v} s{s} f{f} {}/s",
                 humanize_bytes(rates.input_bps),
                 humanize_bytes(rates.output_bps),
+                buffer_percent(queued, capacity),
                 count_rate(rates.items_per_sec),
-                fmt_or_dash(vol),
-                fmt_or_dash(slice),
-                fmt_or_dash(gseq),
-                buffer_percent(queued, capacity)
             ),
         );
     })

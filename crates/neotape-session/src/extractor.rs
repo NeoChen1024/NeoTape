@@ -593,20 +593,20 @@ fn start_extractor_progress(
         let rates = sampler.sample(input, output, frames);
         let timing = format_total_and_timing(output, None, sampler.elapsed());
         let skip_suffix = if skipped > 0 {
-            format!(", skipped {skipped}")
+            format!(" skip {skipped}")
         } else {
             String::new()
         };
         write_progress_rendered(
             render_mode,
             &format!(
-                "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, slice {:>4}, frame {:>9}, {timing}{skip_suffix}",
+                "in {:>5}/s out {:>5}/s | {timing}{skip_suffix} | v{} s{} f{} {}/s",
                 humanize_bytes(rates.input_bps),
                 humanize_bytes(rates.output_bps),
-                count_rate(rates.items_per_sec),
                 fmt_seq_or_dash(vol),
                 fmt_seq_or_dash(slice),
                 fmt_seq_or_dash(gseq),
+                count_rate(rates.items_per_sec),
             ),
         );
     })

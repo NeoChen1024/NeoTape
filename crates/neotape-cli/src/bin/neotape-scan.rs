@@ -122,7 +122,7 @@ fn start_fast_scan_progress(
         write_progress_rendered(
             render_mode,
             &format!(
-                "tapefiles {:>6} ({:>6}/s), archives {:>4}, {elapsed}",
+                "tapefiles {:>5} ({:>5}/s) | archives {} | {elapsed}",
                 count_rate(tapefiles),
                 count_rate(rates.items_per_sec),
                 archives,
@@ -468,7 +468,11 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
     let render_mode = resolve_progress_mode(cli.progress.into(), true);
     let mut acc = ScanAccumulator::new(cli.verbose);
     let issues = if let Some(ref resume_path) = cli.resume_output {
-        let total_bytes = spool_total_bytes(sources);
+        let total_bytes = if render_mode == ProgressRenderMode::Disabled {
+            None
+        } else {
+            spool_total_bytes(sources)
+        };
         let mut progress =
             start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, false);
         let state = scan_for_resume(sources, &mut acc, cli.verbose, &counters)?;
@@ -499,13 +503,13 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
     if issues.is_empty() {
         Ok(EXIT_OK)
     } else {
-        eprintln!(
+        write_diagnostic(&format!(
             "neotape-scan: {} issue{}",
             issues.len(),
             if issues.len() == 1 { "" } else { "s" }
-        );
+        ));
         for issue in &issues {
-            eprintln!("  - {issue}");
+            write_diagnostic(&format!("  - {issue}"));
         }
         Ok(EXIT_ERROR)
     }

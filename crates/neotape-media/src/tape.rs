@@ -299,10 +299,10 @@ impl<B: TapeBackend> MediaDevice for TapeCore<B> {
                             io::Error::from_raw_os_error(libc::EIO),
                         ));
                     }
-                    eprintln!(
+                    neotape_core::common::write_diagnostic(&format!(
                         "neotape: unreadable tape record at file {} block {}; resumed at block {}",
                         before.fileno, before.blkno, after.blkno
-                    );
+                    ));
                 }
             }
         }
@@ -506,7 +506,7 @@ impl RecordReader {
     pub fn open(source: &MediaSource) -> Result<Self, MediaError> {
         let (reader, warnings) = Self::open_with_warnings(source)?;
         for warning in warnings {
-            eprintln!("neotape: warning: {warning}");
+            neotape_core::common::write_diagnostic(&format!("neotape: warning: {warning}"));
         }
         Ok(reader)
     }

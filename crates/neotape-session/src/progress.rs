@@ -1,11 +1,16 @@
 //! Thread-safe stderr diagnostics and periodic mbuffer-style progress display.
 
+use std::env;
 use std::fmt;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+pub use neotape_core::common::{finish_progress_line, write_diagnostic};
+use neotape_core::common::{write_inline_progress_line, write_newline_progress_line};
+use neotape_media::ioctl::stderr_terminal_columns;
 
 /// Operator-requested progress display policy (`--progress <auto|always|never>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,27 +59,29 @@ pub fn resolve_progress_mode(mode: ProgressMode, stdout_streams_text: bool) -> P
     }
 }
 
-struct ConsoleState {
-    progress_visible: bool,
-}
-
-fn console_lock() -> &'static Mutex<ConsoleState> {
-    static LOCK: OnceLock<Mutex<ConsoleState>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(ConsoleState { progress_visible: false }))
-}
-
-/// Write a diagnostic line to stderr, clearing any active in-place progress line first.
-pub fn write_diagnostic(line: &str) {
-    let mut state = console_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut err = io::stderr().lock();
-    if state.progress_visible {
-        let _ = writeln!(err);
-        state.progress_visible = false;
+/// Truncate a single-line ASCII/UTF-8 status string to at most `max_cols` characters so
+/// in-place `\r` progress lines never wrap on narrow terminals.
+#[must_use]
+pub fn truncate_for_terminal(line: &str, max_cols: usize) -> &str {
+    if max_cols == 0 {
+        return "";
     }
-    let _ = writeln!(err, "{line}");
-    let _ = err.flush();
+    match line.char_indices().nth(max_cols) {
+        Some((byte_idx, _)) => &line[..byte_idx],
+        None => line,
+    }
+}
+
+fn stderr_max_inline_cols() -> usize {
+    let cols = stderr_terminal_columns()
+        .or_else(|| {
+            env::var("COLUMNS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&c| c > 0)
+        })
+        .unwrap_or(80);
+    cols.saturating_sub(1)
 }
 
 /// Render a progress line according to `render_mode`.
@@ -82,49 +89,12 @@ pub fn write_progress_rendered(render_mode: ProgressRenderMode, line: &str) {
     match render_mode {
         ProgressRenderMode::Disabled => {}
         ProgressRenderMode::InlineTty => {
-            let mut state = console_lock()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut err = io::stderr().lock();
-            let _ = write!(err, "\r{line}\x1b[K");
-            let _ = err.flush();
-            state.progress_visible = true;
+            let max_cols = stderr_max_inline_cols();
+            write_inline_progress_line(truncate_for_terminal(line, max_cols));
         }
         ProgressRenderMode::LinePerTick => {
-            let mut state = console_lock()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut err = io::stderr().lock();
-            if state.progress_visible {
-                let _ = writeln!(err);
-                state.progress_visible = false;
-            }
-            let _ = writeln!(err, "{line}");
-            let _ = err.flush();
+            write_newline_progress_line(line);
         }
-    }
-}
-
-/// Render an in-place carriage-return progress status line when stderr is a terminal.
-pub fn write_progress(line: &str) {
-    let mode = if io::stderr().is_terminal() {
-        ProgressRenderMode::InlineTty
-    } else {
-        ProgressRenderMode::Disabled
-    };
-    write_progress_rendered(mode, line);
-}
-
-/// Clear any trailing in-place progress line.
-pub fn finish_progress_line() {
-    let mut state = console_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.progress_visible {
-        let mut err = io::stderr().lock();
-        let _ = writeln!(err);
-        let _ = err.flush();
-        state.progress_visible = false;
     }
 }
 
@@ -187,7 +157,7 @@ pub fn format_total_and_timing(
 ) -> String {
     let elapsed_str = format_duration(elapsed.as_secs());
     let Some(total) = total_bytes.filter(|&t| t > 0) else {
-        return format!("{:>6} total, {elapsed_str}", humanize_bytes(done_bytes));
+        return format!("{} {elapsed_str}", humanize_bytes(done_bytes));
     };
 
     let clamped = done_bytes.min(total);
@@ -214,7 +184,7 @@ pub fn format_total_and_timing(
         }
     };
     format!(
-        "{}/{} ({pct:4.1}%), {elapsed_str} eta {eta}",
+        "{}/{} ({pct:4.1}%) {elapsed_str} eta {eta}",
         humanize_bytes(done_bytes),
         humanize_bytes(total)
     )
@@ -245,6 +215,7 @@ pub fn buffer_percent(used: usize, capacity: usize) -> u8 {
 pub struct TransferCounters {
     pub input_bytes: AtomicU64,
     pub output_bytes: AtomicU64,
+    pub payload_bytes: AtomicU64,
     pub items: AtomicU64,
     pub volume: AtomicU64,
     pub slice: AtomicU64,
@@ -425,20 +396,24 @@ mod tests {
     #[test]
     fn total_and_timing_formats_unknown_and_known_totals() {
         let unknown = format_total_and_timing(10 * 1024 * 1024, None, Duration::from_secs(62));
-        assert_eq!(unknown, " 10.0M total, 01:02");
+        assert_eq!(unknown, "10.0M 01:02");
 
         let half = format_total_and_timing(
             50 * 1024 * 1024,
             Some(100 * 1024 * 1024),
             Duration::from_secs(10),
         );
-        assert_eq!(half, "50.0M/100M (50.0%), 00:10 eta 00:10");
+        assert_eq!(half, "50.0M/100M (50.0%) 00:10 eta 00:10");
 
         let complete = format_total_and_timing(
             120 * 1024 * 1024,
             Some(100 * 1024 * 1024),
             Duration::from_secs(20),
         );
-        assert_eq!(complete, "120M/100M (100.0%), 00:20 eta 00:00");
+        assert_eq!(complete, "120M/100M (100.0%) 00:20 eta 00:00");
+
+        assert_eq!(truncate_for_terminal("abcdef", 4), "abcd");
+        assert_eq!(truncate_for_terminal("abcdef", 10), "abcdef");
+        assert_eq!(truncate_for_terminal("abcdef", 0), "");
     }
 }

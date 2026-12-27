@@ -16,7 +16,7 @@ across all NeoTape tools:
 | --- | --- | --- | --- |
 | `-h` | `--help` | Print help text and exit 0. | All 11 |
 | `-V` | `--version` | Print version and exit 0. | All 11 |
-| `-v` | `--verbose` | Enable operator-facing progress or detail output (`-v`, `-vv`). | `plan`, `mt-pax`, `archiver`, `scan`, `dump` |
+| `-v` | `--verbose` | Enable extra per-item or per-slice detail diagnostics on stderr. | `plan`, `mt-pax`, `archiver`, `scan`, `dump` |
 | `-l` | `--listen` | Server socket address (`tcp://host:port` or `unix:///path`). | `archiver`, `raw-store`, `extractor` |
 | `-c` | `--connect` | Client socket address (`tcp://host:port` or `unix:///path`). | `write`, `read` |
 | `-i` | `--input` | Input regular file or `-` for stdin. | `raw-store` |
@@ -464,23 +464,25 @@ Frame counters use explicit names:
 - `processed_frames`: records handled by the extractor, excluding suppressed
   replays.
 
-All 11 tools accept `--progress <auto|always|never>` (default `auto`). In
-`auto` mode, each tool updates an mbuffer-style status line on stderr once per
-second when stderr is a terminal and stdout does not stream conflicting output
-to a terminal; non-terminal stderr stays silent. `--progress=always` emits
-in-place updates on a terminal or one newline-terminated line per second
-otherwise; `--progress=never` disables periodic status lines.
+All 11 tools accept `--progress <auto|always|never>` (default `auto`). In `auto`
+mode, a tool updates one status line on stderr every second when stderr is a
+terminal. If stdout writes conflicting output to the same terminal, `auto` mode
+stays silent. If stderr is not a terminal, `auto` mode stays silent. With
+`--progress=always`, a tool updates in place on a terminal or writes one line
+per second otherwise. With `--progress=never`, a tool disables periodic status
+lines.
 
-Status lines include elapsed time (`MM:SS` or `H:MM:SS`). When the total input
-or volume size is known (for example `--plan` runs on `neotape-archiver` and
-`mt-pax`, regular-file `-i` on `neotape-raw-store`, `--spool` reads on
-`neotape-read` / `neotape-inspect` / `neotape-scan --resume-output`, or
-`--max-volume-bytes` on `neotape-write`), the line also shows completion
-percentage and ETA:
+In a multi-process pipeline on one terminal, pass `--progress=never` to tools
+whose status line you want to hide. Every status line shows elapsed time
+(`MM:SS` or `H:MM:SS`) and truncates to the terminal width on TTY stderr. When
+the total size is known, the line also shows completion percentage and ETA.
+Known totals apply to `--plan` runs, regular-file `-i`, `--spool` reads, and
+`--max-volume-bytes`. For `--spool` reads, the percentage assumes one archive
+per spool set:
 
 ```text
-in @   136M/s, out @   133M/s, frames @    133/s, vol    4, slice   21, frame   1107012,   1.4T total, 04:12, buf  82%
-in @   140M/s, out @   138M/s, files @   1.2k/s, slice   4/12, 33.4G/75.0G (44.5%), 04:12 eta 05:18, buf  94%
+in  136M/s out  133M/s | 32.7G 04:12 | buf  82% | v4 s21 f33520 133/s
+in  140M/s out  138M/s | 33.4G/75.0G (44.5%) 04:12 eta 05:14 | buf  94% | v1 s4/12 f34202 136/s
 ```
 
 Paths in diagnostics and listings keep printable ASCII and valid UTF-8 as-is,

@@ -259,12 +259,12 @@ fn start_catalog_progress(
         let timing = format_total_and_timing(input, total_bytes, sampler.elapsed());
         let line = if media_mode {
             format!(
-                "read @ {:>6}/s, frames @ {:>6}/s, {timing}",
+                "read {:>5}/s | {timing} | {}/s",
                 humanize_bytes(rates.input_bps),
                 count_rate(rates.items_per_sec),
             )
         } else {
-            format!("read @ {:>6}/s, {timing}", humanize_bytes(rates.input_bps))
+            format!("read {:>5}/s | {timing}", humanize_bytes(rates.input_bps))
         };
         write_progress_rendered(render_mode, &line);
     })
@@ -297,12 +297,15 @@ fn run(cli: Cli, sources: Vec<MediaSource>) -> Result<u8, CliError> {
     if let Some(plan_path) = cli.plan {
         let file = File::open(&plan_path)
             .map_err(|e| CliError::runtime(format!("open {}: {e}", plan_path.display())))?;
-        let total_bytes = file
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .map(|m| m.len())
-            .filter(|&n| n > 0);
+        let total_bytes = if render_mode == ProgressRenderMode::Disabled {
+            None
+        } else {
+            file.metadata()
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|m| m.len())
+                .filter(|&n| n > 0)
+        };
         let mut progress =
             start_catalog_progress(Arc::clone(&counters), render_mode, total_bytes, false);
         let counting = CountingReader {
