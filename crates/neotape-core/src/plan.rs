@@ -400,15 +400,20 @@ impl<R: BufRead> PlanReader<R> {
     }
 
     fn advance_entry_order(&mut self, slice: u64, file_num: u64) -> Result<(), PlanError> {
+        if slice == 0 || file_num == 0 {
+            return Err(PlanError::Ordering(format!(
+                "plan slice and file_num are 1-based, got slice={slice}, file_num={file_num}"
+            )));
+        }
         if !self.started_entries {
-            if slice != 0 || file_num != 0 {
+            if slice != 1 || file_num != 1 {
                 return Err(PlanError::Ordering(format!(
-                    "first entry must be slice=0, file_num=0, got slice={slice}, file_num={file_num}"
+                    "first entry must be slice=1, file_num=1, got slice={slice}, file_num={file_num}"
                 )));
             }
             self.started_entries = true;
-            self.current_slice = 0;
-            self.next_file_num = 1;
+            self.current_slice = 1;
+            self.next_file_num = 2;
             return Ok(());
         }
         if slice == self.current_slice {
@@ -421,9 +426,9 @@ impl<R: BufRead> PlanReader<R> {
             self.next_file_num += 1;
             return Ok(());
         }
-        if slice == self.current_slice + 1 && file_num == 0 {
+        if slice == self.current_slice + 1 && file_num == 1 {
             self.current_slice = slice;
-            self.next_file_num = 1;
+            self.next_file_num = 2;
             self.hardlink_targets.clear();
             self.hardlink_bytes = 0;
             self.hardlink_check_disabled_for_slice = false;
@@ -670,6 +675,11 @@ pub fn write_plan_header<W: Write>(writer: &mut W, header: &PlanHeader) -> Resul
 
 /// Write one Plan v1 main entry record and its `l` / `k` sub-entries.
 pub fn write_plan_entry<W: Write>(writer: &mut W, entry: &PlanEntry) -> Result<(), PlanError> {
+    if entry.slice == 0 || entry.file_num == 0 {
+        return Err(PlanError::InvalidField(
+            "plan slice and file_num must be >= 1".to_owned(),
+        ));
+    }
     if entry.path.is_empty() || entry.path[0] == b'/' || entry.path.contains(&0) {
         return Err(PlanError::InvalidField("invalid entry filepath".to_owned()));
     }
@@ -785,8 +795,8 @@ mod tests {
         write_plan_header(&mut buf, &header).unwrap();
 
         let e0 = PlanEntry {
-            slice: 0,
-            file_num: 0,
+            slice: 1,
+            file_num: 1,
             kind: PlanKind::Regular,
             mode: 0o644,
             size: 1234,
@@ -806,8 +816,8 @@ mod tests {
             nlink: Some(2),
         };
         let e1 = PlanEntry {
-            slice: 0,
-            file_num: 1,
+            slice: 1,
+            file_num: 2,
             kind: PlanKind::Hardlink,
             mode: 0o644,
             size: 0,
@@ -841,8 +851,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cross_slice_hardlink_socket_and_oversized_rdev() {
-        let missing_ver = b"/0/0/f//0644/0/0/0//0////a\0\n";
+    fn rejects_zero_ordinals_cross_slice_hardlink_socket_and_oversized_rdev() {
+        let missing_ver = b"/1/1/f//0644/0/0/0//0////a\0\n";
         assert!(matches!(
             PlanReader::open(
                 Cursor::new(&missing_ver[..]),
@@ -852,7 +862,25 @@ mod tests {
             Err(PlanError::InvalidVersionHeader)
         ));
 
-        let socket_plan = b"/neotape-plan/1\0\n/0/0/s//0755/0/0/0//0////sock\0\n";
+        let zero_slice = b"/neotape-plan/1\0\n/0/1/f//0644/0/0/0//0////a\0\n";
+        let mut r = PlanReader::open(
+            Cursor::new(&zero_slice[..]),
+            DEFAULT_METADATA_BUFFER_BYTES,
+            HardlinkBudgetPolicy::Reject,
+        )
+        .unwrap();
+        assert!(matches!(r.next_entry(), Err(PlanError::Ordering(_))));
+
+        let zero_file_num = b"/neotape-plan/1\0\n/1/0/f//0644/0/0/0//0////a\0\n";
+        let mut r = PlanReader::open(
+            Cursor::new(&zero_file_num[..]),
+            DEFAULT_METADATA_BUFFER_BYTES,
+            HardlinkBudgetPolicy::Reject,
+        )
+        .unwrap();
+        assert!(matches!(r.next_entry(), Err(PlanError::Ordering(_))));
+
+        let socket_plan = b"/neotape-plan/1\0\n/1/1/s//0755/0/0/0//0////sock\0\n";
         let mut r = PlanReader::open(
             Cursor::new(&socket_plan[..]),
             DEFAULT_METADATA_BUFFER_BYTES,
@@ -861,7 +889,7 @@ mod tests {
         .unwrap();
         assert!(matches!(r.next_entry(), Err(PlanError::InvalidKind(b's'))));
 
-        let big_rdev = b"/neotape-plan/1\0\n/0/0/c//0666/0/0/0//0//2097152:0//devnull\0\n";
+        let big_rdev = b"/neotape-plan/1\0\n/1/1/c//0666/0/0/0//0//2097152:0//devnull\0\n";
         let mut r = PlanReader::open(
             Cursor::new(&big_rdev[..]),
             DEFAULT_METADATA_BUFFER_BYTES,
@@ -872,8 +900,8 @@ mod tests {
 
         let cross_slice = concat!(
             "/neotape-plan/1\0\n",
-            "/0/0/f/k/0644/10/0/0//0////a\0\n/nlink/2\0\n",
-            "/1/0/h/l/0644/0/0/0//0////b\0\n/link/a\0\n",
+            "/1/1/f/k/0644/10/0/0//0////a\0\n/nlink/2\0\n",
+            "/2/1/h/l/0644/0/0/0//0////b\0\n/link/a\0\n",
         );
         let mut r = PlanReader::open(
             Cursor::new(cross_slice.as_bytes()),

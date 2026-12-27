@@ -4,7 +4,7 @@ Status: normative.
 
 ## Metadata Trust Model
 
-Readers MUST treat optional recovery bundles and `ch_metadata` payloads as
+Readers MUST treat optional recovery bundles and `ch_catalog` payloads as
 untrusted data.
 
 ### Recovery Bundle
@@ -18,10 +18,10 @@ options.
 
 In a plan-driven archive, `neotape-archiver` builds `ch_content` pax headers
 from the plan ([09-plan-metadata.md](09-plan-metadata.md)) and stores that plan
-as the slice 0 catalog. On restore, the catalog remains an advisory, untrusted
-index: its records never modify host files, and source-read warnings during
-backup may cause `ch_content` to skip an unopenable file or zero-pad a
-truncated file. Readers MUST:
+as the leading `ch_catalog` tape file. On restore, the catalog remains an
+advisory, untrusted index: its records never modify host files, and source-read
+warnings during backup may cause `ch_content` to skip an unopenable file or
+zero-pad a truncated file. Readers MUST:
 
 - Ignore `/chdir/` records when listing, and do not trust catalog metadata
   records over the validated frame headers.
@@ -35,7 +35,7 @@ truncated file. Readers MUST:
 ## Compression and Confidentiality Boundary
 
 NeoTape omits built-in software compression and encryption. Frame headers,
-`ch_metadata` catalogs, `ch_content` payloads, and socket messages remain
+`ch_catalog` streams, `ch_content` payloads, and socket messages remain
 plaintext so emergency recovery decades later requires no custom stream cipher
 or compression layer.
 

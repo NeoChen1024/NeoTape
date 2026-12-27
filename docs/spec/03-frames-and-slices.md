@@ -13,32 +13,54 @@ Each Frame occupies one NeoTape record (`volume_block_size_kib * 1024` bytes):
 ```
 
 `frame_payload_size` MUST be less than or equal to
-`(volume_block_size_kib * 1024) - 512`. For `ch_content` and `ch_metadata`,
+`(volume_block_size_kib * 1024) - 512`. For `ch_content` and `ch_catalog`,
 every frame with `END = 0` MUST fill the entire payload area of its record.
-Only the final frame of a channel within a slice (`END = 1`) may be short. A
-Frame MUST NOT span multiple NeoTape records or multiple archive volumes. A
-partially written Frame is not part of the archive.
+Only the final frame of a stream (`END = 1`) may be short. A Frame MUST NOT
+span multiple NeoTape records or multiple archive volumes. A partially written
+Frame is not part of the archive.
 
-## Slices and Channels
+## Archive Stream Structure
 
-A slice is a writer-declared content grouping identified by `slice_seq_num`. A
-slice consists of one or more frames:
+An archive is a strictly sequential series of non-interleaved streams:
 
 ```text
-slice = any interleaving of
-    [ one ch_metadata stream ]
-    [ one ch_content stream ]
+archive =
+    [ optional ch_catalog stream (slice_seq_num = 0, own tape file) ]
+    zero or more ch_content slices (slice_seq_num = 1, 2, ..., K; each its own tape file)
+    mandatory archive_end frame (slice_seq_num = 0, own tape file)
 ```
 
-At least one frame must be present across all channels. Each channel forms at
-most one stream per slice: its frames carry `channel_frame_seq_num` values `0`,
-`1`, `2`, and so on, and its last frame sets `END = 1`. Frames from different
-channels may interleave in any order. A slice MAY carry only `ch_metadata` or
-only `ch_content`.
+Channels NEVER interleave. Every `ch_catalog` stream, every `ch_content` slice,
+and the final `archive_end` frame occupies its own filemark-delimited tape file
+(or continues in a new tape file when interrupted by EOT).
 
-A slice MAY span multiple backend volumes. Sequence continuity does not reset
-at a volume boundary: `global_frame_seq_num`, `slice_seq_num`, and
-`channel_frame_seq_num` continue across volumes.
+### Leading Archive Catalog (`ch_catalog`)
+
+An archive MAY contain at most one `ch_catalog` stream. If present,
+`ch_catalog` MUST appear before the first `ch_content` slice (or before
+`archive_end` in a catalog-only archive). Writers MUST NOT emit `ch_catalog`
+after `ch_content` has started.
+
+- `slice_seq_num` MUST be `0`.
+- `channel_frame_seq_num` starts at `1` and increments by `1` per frame.
+- The final `ch_catalog` frame sets `END = 1` and ends with a tape filemark.
+
+### Content Slices (`ch_content`)
+
+A slice is a writer-declared content grouping identified by 1-based
+`slice_seq_num` (`1`, `2`, ..., `K`). Each slice carries one `ch_content`
+stream of one or more frames:
+
+- `slice_seq_num` starts at `1` for the first content slice and increments by
+  `1` for each new slice.
+- `channel_frame_seq_num` starts at `1` on the first frame of each slice and
+  increments by `1` within that slice.
+- The final frame of the slice sets `END = 1` and ends with a tape filemark.
+
+Both the leading `ch_catalog` stream and any `ch_content` slice MAY span
+multiple backend volumes. Sequence continuity does not reset at a volume
+boundary: `global_frame_seq_num`, `slice_seq_num`, and `channel_frame_seq_num`
+continue across volumes.
 
 For `payload_pax` archives produced from a plan
 ([09-plan-metadata.md](09-plan-metadata.md)), each slice's `ch_content` begins
@@ -51,26 +73,28 @@ and an isolated non-final slice can be extracted by appending 1024 zero bytes.
 
 Channel values are assigned in
 [02-frame-header.md](02-frame-header.md#channel-types): `ch_content`,
-`ch_metadata`, and `archive_end`.
+`ch_catalog`, and `archive_end`.
 
 A normal payload reader such as `neotape-extractor` MUST emit only `ch_content`
-payload bytes. It MUST NOT emit `ch_metadata` bytes to stdout.
+payload bytes to its payload output. It MUST NOT mix `ch_catalog` bytes into
+payload stdout.
 
-`ch_metadata` frames are advisory in normal restore mode. The restore-mode
-exception for damaged `ch_metadata` frames is defined in
-[04-validation.md](04-validation.md#advisory-metadata-exception).
+`ch_catalog` frames are advisory in normal restore mode. The restore-mode
+exception for damaged `ch_catalog` frames is defined in
+[04-validation.md](04-validation.md#advisory-catalog-exception).
 
-## Channel Group Boundaries
+## Stream Boundaries
 
-- `channel_frame_seq_num = 0`: first frame of that channel in the slice.
-- `END = 1`: final frame of that channel in the slice.
+- `channel_frame_seq_num = 1`: first frame of `ch_catalog` or of a `ch_content`
+  slice.
+- `END = 1`: final frame of `ch_catalog` or of a `ch_content` slice.
 
 | `channel_frame_seq_num` | `END` | Meaning |
 | ----------------------- | ----- | ------- |
-| `0` | `0` | First frame of a multi-frame channel stream. |
-| `0` | `1` | Single-frame channel stream. |
-| `>0` | `0` | Continuation frame. |
-| `>0` | `1` | Final frame of a multi-frame channel stream. |
+| `1` | `0` | First frame of a multi-frame stream. |
+| `1` | `1` | Single-frame stream. |
+| `>1` | `0` | Continuation frame. |
+| `>1` | `1` | Final frame of a multi-frame stream. |
 
 The `archive_end` frame sets `END = 1`, `SIDEBAND = 1`, `slice_seq_num = 0`,
 and `channel_frame_seq_num = 0`.
@@ -84,33 +108,31 @@ slice-level hash exists.
 
 ## Frame Sequence Numbering
 
-Channel ordering, completion, and sequence rules apply to the logical frame
+Stream ordering, completion, and sequence rules apply to the logical frame
 stream after verified replay suppression
-([04-validation.md](04-validation.md#replayed-records)):
+([04-validation.md](04-validation.md#replayed-records)). All active sequence
+numbers are 1-based `uint64` values; `0` means "not applicable" or
+"unspecified":
 
-- `global_frame_seq_num`: starts at `0` and increments by `1` for every unique
+- `volume_seq_num`: advisory 1-based backend volume ordinal (`1`, `2`, ...);
+  `0` when unspecified.
+- `global_frame_seq_num`: starts at `1` and increments by `1` for every unique
   logical frame, including `archive_end`. It does not reset across volumes.
-- `slice_seq_num`: starts at `0` for the first slice and increments by `1` for
-  each new slice. All frames in one slice carry the same `slice_seq_num`, even
-  across volumes. `archive_end` uses `0`.
-- `channel_frame_seq_num`: scoped to `(slice_seq_num, channel_type)`. It starts
-  at `0` on the first frame of that channel in the slice and increments only
-  within that channel. Interleaving another channel does not reset it.
+- `slice_seq_num`: starts at `1` for the first `ch_content` slice and
+  increments by `1` for each new slice. All frames in one slice carry the same
+  `slice_seq_num`, even across volumes. `ch_catalog` and `archive_end` use `0`.
+- `channel_frame_seq_num`: starts at `1` on the first frame of `ch_catalog` or
+  of each `ch_content` slice and increments by `1` within that stream.
   `archive_end` uses `0`.
 
-All three sequence numbers are `uint64`.
+## Stream Completion
 
-## Slice Completion
+When the writer closes the leading `ch_catalog` stream or a `ch_content` slice:
 
-When the writer closes a slice:
-
-1. The final frame of every channel present in the slice sets `END = 1`. With
-   interleaved channels, one channel may finish before the slice's final
-   physical frame.
-2. The writer MUST NOT emit another frame for a channel after that channel
-   reaches `END = 1`.
-3. After committing all frames of the slice, the writer writes a filemark (or
-   closes the spool file) to close the slice tape file.
+1. The final frame of that stream sets `END = 1`.
+2. The writer MUST NOT emit another frame for that stream after `END = 1`.
+3. After committing all frames of the stream, the writer writes a filemark (or
+   closes the spool file) to close its tape file.
 
 ## Archive End Frame
 
@@ -121,9 +143,5 @@ The Archive End control frame marks clean archive completion:
 - `frame_payload_size = 0`.
 - `slice_seq_num = 0` and `channel_frame_seq_num = 0`.
 - `sideband_data` stores `total_slices`, `total_content_bytes`, and
-  `archive_digest` as defined in
-  [02-frame-header.md](02-frame-header.md#sideband_data).
-
-Because `archive_end` is a control frame identified by `channel_type`, its zero
-`slice_seq_num` and `channel_frame_seq_num` are fixed control values, not
-membership in slice 0.
+  `archive_digest` over all `N = global_frame_seq_num - 1` preceding logical
+  frames as defined in [02-frame-header.md](02-frame-header.md#sideband_data).

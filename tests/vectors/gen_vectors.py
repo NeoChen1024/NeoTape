@@ -28,7 +28,7 @@ HEADER_VERSION = 1
 PAYLOAD_RAW = 1
 PAYLOAD_PAX = 2
 CH_CONTENT = 1
-CH_METADATA = 2
+CH_CATALOG = 2
 CH_ARCHIVE_END = 255
 FLAG_END = 1 << 0
 FLAG_SIGNED = 1 << 1
@@ -429,31 +429,16 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
         PAYLOAD_RAW, 4, "golden-signed", zero32, 1718400123, b"salt-signed-03"
     )
 
-    # 2. Unsigned 3-frame archive + replayed frame 1
+    # 2. Unsigned 3-frame archive (1-based) + replayed frame 2
     plan_sample = (
         b"/neotape-plan/1\x00\n"
         b"/archive_name/golden-full\x00\n"
         b"/created_utc/1718400000\x00\n"
-        b"/0/0/f//0644/40/1718400000/1000/alice/1000/staff///hello.txt\x00\n"
+        b"/1/1/f//0644/40/1718400000/1000/alice/1000/staff///hello.txt\x00\n"
     )
     content_payload = b"NeoTape golden archive payload 01234567\n"
     assert len(content_payload) == 40
 
-    f0, lh0, fh0 = build_frame(
-        payload_kind=PAYLOAD_PAX,
-        block_size_kib=4,
-        archive_name="golden-full",
-        archive_uid=uid_full,
-        base_archive_uid=zero32,
-        created_utc=1718400000,
-        volume_seq_num=1,
-        slice_seq_num=0,
-        channel_type=CH_METADATA,
-        flags=FLAG_END,
-        global_frame_seq_num=0,
-        channel_frame_seq_num=0,
-        payload=plan_sample,
-    )
     f1, lh1, fh1 = build_frame(
         payload_kind=PAYLOAD_PAX,
         block_size_kib=4,
@@ -463,13 +448,28 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
         created_utc=1718400000,
         volume_seq_num=1,
         slice_seq_num=0,
-        channel_type=CH_CONTENT,
+        channel_type=CH_CATALOG,
         flags=FLAG_END,
         global_frame_seq_num=1,
-        channel_frame_seq_num=0,
+        channel_frame_seq_num=1,
+        payload=plan_sample,
+    )
+    f2, lh2, fh2 = build_frame(
+        payload_kind=PAYLOAD_PAX,
+        block_size_kib=4,
+        archive_name="golden-full",
+        archive_uid=uid_full,
+        base_archive_uid=zero32,
+        created_utc=1718400000,
+        volume_seq_num=1,
+        slice_seq_num=1,
+        channel_type=CH_CONTENT,
+        flags=FLAG_END,
+        global_frame_seq_num=2,
+        channel_frame_seq_num=1,
         payload=content_payload,
     )
-    f1_replay, lh1_rep, fh1_rep = build_frame(
+    f2_replay, lh2_rep, fh2_rep = build_frame(
         payload_kind=PAYLOAD_PAX,
         block_size_kib=4,
         archive_name="golden-full",
@@ -477,18 +477,18 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
         base_archive_uid=zero32,
         created_utc=1718400000,
         volume_seq_num=2,
-        slice_seq_num=0,
+        slice_seq_num=1,
         channel_type=CH_CONTENT,
         flags=FLAG_END,
-        global_frame_seq_num=1,
-        channel_frame_seq_num=0,
+        global_frame_seq_num=2,
+        channel_frame_seq_num=1,
         payload=content_payload,
     )
-    assert lh1 == lh1_rep and fh1 != fh1_rep
+    assert lh2 == lh2_rep and fh2 != fh2_rep
 
-    digest_unsigned = chain_archive_digest([lh0, lh1])
+    digest_unsigned = chain_archive_digest([lh1, lh2])
     sb_unsigned = struct.pack("<QQ32s", 1, len(content_payload), digest_unsigned) + b"\x00" * 80
-    f2, lh2, fh2 = build_frame(
+    f3, lh3, fh3 = build_frame(
         payload_kind=PAYLOAD_PAX,
         block_size_kib=4,
         archive_name="golden-full",
@@ -499,36 +499,19 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
         slice_seq_num=0,
         channel_type=CH_ARCHIVE_END,
         flags=FLAG_END | FLAG_SIDEBAND,
-        global_frame_seq_num=2,
+        global_frame_seq_num=3,
         channel_frame_seq_num=0,
         payload=b"",
         sideband=sb_unsigned,
     )
 
-    outputs["unsigned_f0_meta.bin"] = f0
-    outputs["unsigned_f1_content.bin"] = f1
-    outputs["unsigned_f1_replay_vol2.bin"] = f1_replay
-    outputs["unsigned_f2_end.bin"] = f2
+    outputs["unsigned_f1_catalog.bin"] = f1
+    outputs["unsigned_f2_content.bin"] = f2
+    outputs["unsigned_f2_replay_vol2.bin"] = f2_replay
+    outputs["unsigned_f3_end.bin"] = f3
 
     # 3. Dependent raw archive with volume_seq_num = 0 (unspecified)
     dep_payload = b"raw-incremental-stream-bytes"
-    d0, dlh0, dfh0 = build_frame(
-        payload_kind=PAYLOAD_RAW,
-        block_size_kib=4,
-        archive_name="golden-inc-raw",
-        archive_uid=uid_dep,
-        base_archive_uid=uid_full,
-        created_utc=CREATED_UTC_UNSPECIFIED,
-        volume_seq_num=0,
-        slice_seq_num=0,
-        channel_type=CH_CONTENT,
-        flags=FLAG_END,
-        global_frame_seq_num=0,
-        channel_frame_seq_num=0,
-        payload=dep_payload,
-    )
-    dep_digest = chain_archive_digest([dlh0])
-    sb_dep = struct.pack("<QQ32s", 1, len(dep_payload), dep_digest) + b"\x00" * 80
     d1, dlh1, dfh1 = build_frame(
         payload_kind=PAYLOAD_RAW,
         block_size_kib=4,
@@ -537,21 +520,38 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
         base_archive_uid=uid_full,
         created_utc=CREATED_UTC_UNSPECIFIED,
         volume_seq_num=0,
+        slice_seq_num=1,
+        channel_type=CH_CONTENT,
+        flags=FLAG_END,
+        global_frame_seq_num=1,
+        channel_frame_seq_num=1,
+        payload=dep_payload,
+    )
+    dep_digest = chain_archive_digest([dlh1])
+    sb_dep = struct.pack("<QQ32s", 1, len(dep_payload), dep_digest) + b"\x00" * 80
+    d2, dlh2, dfh2 = build_frame(
+        payload_kind=PAYLOAD_RAW,
+        block_size_kib=4,
+        archive_name="golden-inc-raw",
+        archive_uid=uid_dep,
+        base_archive_uid=uid_full,
+        created_utc=CREATED_UTC_UNSPECIFIED,
+        volume_seq_num=0,
         slice_seq_num=0,
         channel_type=CH_ARCHIVE_END,
         flags=FLAG_END | FLAG_SIDEBAND,
-        global_frame_seq_num=1,
+        global_frame_seq_num=2,
         channel_frame_seq_num=0,
         payload=b"",
         sideband=sb_dep,
     )
-    outputs["dep_raw_f0_content.bin"] = d0
-    outputs["dep_raw_f1_end.bin"] = d1
+    outputs["dep_raw_f1_content.bin"] = d1
+    outputs["dep_raw_f2_end.bin"] = d2
 
     # 4. Signed archive + 104B auth_response (produced by 3rdparty/signify)
     auth_nonce = bytes(range(32))
     if signify_bin is not None:
-        s0, slh0, sfh0 = build_frame(
+        s1, slh1, sfh1 = build_frame(
             payload_kind=PAYLOAD_RAW,
             block_size_kib=4,
             archive_name="golden-signed",
@@ -559,18 +559,18 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
             base_archive_uid=zero32,
             created_utc=1718400123,
             volume_seq_num=1,
-            slice_seq_num=0,
+            slice_seq_num=1,
             channel_type=CH_CONTENT,
             flags=FLAG_END | FLAG_SIGNED,
-            global_frame_seq_num=0,
-            channel_frame_seq_num=0,
+            global_frame_seq_num=1,
+            channel_frame_seq_num=1,
             payload=b"signed-frame-payload",
             signify_bin=signify_bin,
             sec_key=KEYS_DIR / "test_nopass.sec",
         )
-        signed_digest = chain_archive_digest([slh0])
+        signed_digest = chain_archive_digest([slh1])
         sb_signed = struct.pack("<QQ32s", 1, 20, signed_digest) + b"\x00" * 80
-        s1, slh1, sfh1 = build_frame(
+        s2, slh2, sfh2 = build_frame(
             payload_kind=PAYLOAD_RAW,
             block_size_kib=4,
             archive_name="golden-signed",
@@ -581,7 +581,7 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
             slice_seq_num=0,
             channel_type=CH_ARCHIVE_END,
             flags=FLAG_END | FLAG_SIGNED | FLAG_SIDEBAND,
-            global_frame_seq_num=1,
+            global_frame_seq_num=2,
             channel_frame_seq_num=0,
             payload=b"",
             sideband=sb_signed,
@@ -594,18 +594,18 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
             b"NeoTape-auth\x00" + auth_nonce + uid_signed,
         )
         auth_response_104 = uid_signed + auth_sig72
-        outputs["signed_f0_content.bin"] = s0
-        outputs["signed_f1_end.bin"] = s1
+        outputs["signed_f1_content.bin"] = s1
+        outputs["signed_f2_end.bin"] = s2
     else:
-        s0 = (GOLDEN_DIR / "signed_f0_content.bin").read_bytes()
-        s1 = (GOLDEN_DIR / "signed_f1_end.bin").read_bytes()
-        slh0, sfh0 = compute_logical_and_frame_hash(s0)
+        s1 = (GOLDEN_DIR / "signed_f1_content.bin").read_bytes()
+        s2 = (GOLDEN_DIR / "signed_f2_end.bin").read_bytes()
         slh1, sfh1 = compute_logical_and_frame_hash(s1)
-        signed_digest = chain_archive_digest([slh0])
+        slh2, sfh2 = compute_logical_and_frame_hash(s2)
+        signed_digest = chain_archive_digest([slh1])
         existing = json.loads((GOLDEN_DIR / "manifest.json").read_text(encoding="utf-8"))
         auth_response_104 = bytes.fromhex(existing["signify"]["auth_response_104_hex"])
-        outputs["signed_f0_content.bin"] = s0
-        outputs["signed_f1_end.bin"] = s1
+        outputs["signed_f1_content.bin"] = s1
+        outputs["signed_f2_end.bin"] = s2
 
     # 5. Single-violation negative frames (each recomputes frame_hash except bad_frame_hash!)
     neg_cases: dict[str, bytes] = {}
@@ -615,44 +615,48 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
         fn(buf)
         return rehash_record(buf)
 
-    neg_cases["bad_magic"] = mutate(f1, lambda b: b.__setitem__(0, ord("X")))
-    neg_cases["bad_header_version"] = mutate(f1, lambda b: b.__setitem__(8, 2))
-    neg_cases["bad_payload_kind"] = mutate(f1, lambda b: b.__setitem__(9, 3))
-    neg_cases["bad_block_size_low"] = mutate(f1, lambda b: struct.pack_into("<H", b, 10, 3))
-    neg_cases["bad_archive_reserved0"] = mutate(f1, lambda b: b.__setitem__(12, 1))
+    neg_cases["bad_magic"] = mutate(f2, lambda b: b.__setitem__(0, ord("X")))
+    neg_cases["bad_header_version"] = mutate(f2, lambda b: b.__setitem__(8, 2))
+    neg_cases["bad_payload_kind"] = mutate(f2, lambda b: b.__setitem__(9, 3))
+    neg_cases["bad_block_size_low"] = mutate(f2, lambda b: struct.pack_into("<H", b, 10, 3))
+    neg_cases["bad_archive_reserved0"] = mutate(f2, lambda b: b.__setitem__(12, 1))
     neg_cases["bad_archive_name_no_nul"] = mutate(
-        f1, lambda b: b.__setitem__(slice(16, 80), b"a" * 64)
+        f2, lambda b: b.__setitem__(slice(16, 80), b"a" * 64)
     )
-    neg_cases["bad_archive_name_nonzero_after_nul"] = mutate(f1, lambda b: b.__setitem__(78, 1))
-    neg_cases["bad_archive_name_invalid_utf8"] = mutate(f1, lambda b: b.__setitem__(16, 0xFF))
+    neg_cases["bad_archive_name_nonzero_after_nul"] = mutate(f2, lambda b: b.__setitem__(78, 1))
+    neg_cases["bad_archive_name_invalid_utf8"] = mutate(f2, lambda b: b.__setitem__(16, 0xFF))
     neg_cases["bad_archive_uid_zero"] = mutate(
-        f1, lambda b: b.__setitem__(slice(80, 112), b"\x00" * 32)
+        f2, lambda b: b.__setitem__(slice(80, 112), b"\x00" * 32)
     )
     neg_cases["bad_base_equals_uid"] = mutate(
-        f1, lambda b: b.__setitem__(slice(112, 144), bytes(b[80:112]))
+        f2, lambda b: b.__setitem__(slice(112, 144), bytes(b[80:112]))
     )
-    neg_cases["bad_archive_reserved1"] = mutate(f1, lambda b: b.__setitem__(152, 1))
-    neg_cases["bad_channel_type"] = mutate(f1, lambda b: b.__setitem__(176, 3))
-    neg_cases["bad_frame_reserved0"] = mutate(f1, lambda b: b.__setitem__(177, 1))
+    neg_cases["bad_archive_reserved1"] = mutate(f2, lambda b: b.__setitem__(152, 1))
+    neg_cases["bad_channel_type"] = mutate(f2, lambda b: b.__setitem__(176, 3))
+    neg_cases["bad_frame_reserved0"] = mutate(f2, lambda b: b.__setitem__(177, 1))
     neg_cases["bad_payload_size_overflow"] = mutate(
-        f1, lambda b: struct.pack_into("<I", b, 180, 4096 - 512 + 1)
+        f2, lambda b: struct.pack_into("<I", b, 180, 4096 - 512 + 1)
     )
-    neg_cases["bad_short_non_end"] = mutate(f1, lambda b: struct.pack_into("<Q", b, 184, 0))
+    neg_cases["bad_short_non_end"] = mutate(f2, lambda b: struct.pack_into("<Q", b, 184, 0))
     neg_cases["bad_flags_reserved_bit63"] = mutate(
-        f1, lambda b: struct.pack_into("<Q", b, 184, FLAG_END | (1 << 63))
+        f2, lambda b: struct.pack_into("<Q", b, 184, FLAG_END | (1 << 63))
     )
-    neg_cases["bad_reserved_208"] = mutate(f1, lambda b: b.__setitem__(208, 1))
+    neg_cases["bad_global_seq_zero"] = mutate(f2, lambda b: struct.pack_into("<Q", b, 192, 0))
+    neg_cases["bad_content_slice_zero"] = mutate(f2, lambda b: struct.pack_into("<Q", b, 168, 0))
+    neg_cases["bad_content_ch_seq_zero"] = mutate(f2, lambda b: struct.pack_into("<Q", b, 200, 0))
+    neg_cases["bad_catalog_slice_nonzero"] = mutate(f1, lambda b: struct.pack_into("<Q", b, 168, 1))
+    neg_cases["bad_reserved_208"] = mutate(f2, lambda b: b.__setitem__(208, 1))
     neg_cases["bad_sideband_flag_on_content"] = mutate(
-        f1, lambda b: struct.pack_into("<Q", b, 184, FLAG_END | FLAG_SIDEBAND)
+        f2, lambda b: struct.pack_into("<Q", b, 184, FLAG_END | FLAG_SIDEBAND)
     )
-    neg_cases["bad_sideband_nonzero_no_flag"] = mutate(f1, lambda b: b.__setitem__(280, 1))
-    neg_cases["bad_archive_end_sideband_reserved"] = mutate(f2, lambda b: b.__setitem__(328, 1))
-    neg_cases["bad_unsigned_nonzero_sig"] = mutate(f1, lambda b: b.__setitem__(408, 1))
+    neg_cases["bad_sideband_nonzero_no_flag"] = mutate(f2, lambda b: b.__setitem__(280, 1))
+    neg_cases["bad_archive_end_sideband_reserved"] = mutate(f3, lambda b: b.__setitem__(328, 1))
+    neg_cases["bad_unsigned_nonzero_sig"] = mutate(f2, lambda b: b.__setitem__(408, 1))
     neg_cases["bad_signed_zero_sig"] = mutate(
-        f1, lambda b: struct.pack_into("<Q", b, 184, FLAG_END | FLAG_SIGNED)
+        f2, lambda b: struct.pack_into("<Q", b, 184, FLAG_END | FLAG_SIGNED)
     )
-    neg_cases["bad_payload_padding_nonzero"] = mutate(f1, lambda b: b.__setitem__(512 + 40, 0xAA))
-    bad_hash = bytearray(f1)
+    neg_cases["bad_payload_padding_nonzero"] = mutate(f2, lambda b: b.__setitem__(512 + 40, 0xAA))
+    bad_hash = bytearray(f2)
     bad_hash[480] ^= 0x01
     neg_cases["bad_frame_hash"] = bytes(bad_hash)
 
@@ -882,13 +886,13 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
         },
         "unsigned_archive": {
             "archive_uid_hex": uid_full.hex(),
-            "f0_logical_hash_hex": lh0.hex(),
-            "f0_frame_hash_hex": fh0.hex(),
             "f1_logical_hash_hex": lh1.hex(),
             "f1_frame_hash_hex": fh1.hex(),
-            "f1_replay_frame_hash_hex": fh1_rep.hex(),
             "f2_logical_hash_hex": lh2.hex(),
             "f2_frame_hash_hex": fh2.hex(),
+            "f2_replay_frame_hash_hex": fh2_rep.hex(),
+            "f3_logical_hash_hex": lh3.hex(),
+            "f3_frame_hash_hex": fh3.hex(),
             "archive_digest_hex": digest_unsigned.hex(),
             "total_slices": 1,
             "total_content_bytes": len(content_payload),
@@ -896,18 +900,18 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
         "dependent_raw_archive": {
             "archive_uid_hex": uid_dep.hex(),
             "base_archive_uid_hex": uid_full.hex(),
-            "d0_logical_hash_hex": dlh0.hex(),
-            "d0_frame_hash_hex": dfh0.hex(),
             "d1_logical_hash_hex": dlh1.hex(),
             "d1_frame_hash_hex": dfh1.hex(),
+            "d2_logical_hash_hex": dlh2.hex(),
+            "d2_frame_hash_hex": dfh2.hex(),
             "archive_digest_hex": dep_digest.hex(),
         },
         "signed_archive": {
             "archive_uid_hex": uid_signed.hex(),
-            "s0_logical_hash_hex": slh0.hex(),
-            "s0_frame_hash_hex": sfh0.hex(),
             "s1_logical_hash_hex": slh1.hex(),
             "s1_frame_hash_hex": sfh1.hex(),
+            "s2_logical_hash_hex": slh2.hex(),
+            "s2_frame_hash_hex": sfh2.hex(),
             "archive_digest_hex": signed_digest.hex(),
         },
         "negative_cases": sorted(neg_cases.keys()),
@@ -934,6 +938,12 @@ def main() -> int:
 
     outputs = generate_all(signify_bin)
     if args.check:
+        expected_names = set(outputs.keys())
+        actual_names = {p.name for p in GOLDEN_DIR.iterdir() if p.is_file()}
+        extra = sorted(actual_names - expected_names)
+        if extra:
+            print(f"unexpected stale golden files: {extra}", file=sys.stderr)
+            return 1
         for rel, expected in sorted(outputs.items()):
             actual_path = GOLDEN_DIR / rel
             if not actual_path.exists():
@@ -946,6 +956,9 @@ def main() -> int:
         return 0
 
     GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
+    for existing in list(GOLDEN_DIR.iterdir()):
+        if existing.is_file() and existing.name not in outputs:
+            existing.unlink()
     for rel, data in sorted(outputs.items()):
         (GOLDEN_DIR / rel).write_bytes(data)
     print(f"Generated {len(outputs)} golden vector files in {GOLDEN_DIR}.", file=sys.stderr)

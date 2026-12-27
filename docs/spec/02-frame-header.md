@@ -25,13 +25,13 @@ alignment boundaries.
 | `144..152` | 8 | Archive | `created_utc` | `int64` | SHOULD | Archive creation time in UTC seconds, or `-2^63` when unspecified. |
 | `152..160` | 8 | Archive | `_archive_reserved1` | `byte[8]` | MUST | Zero-filled padding. |
 | `160..168` | 8 | Volume | `volume_seq_num` | `uint64` | SHOULD | Advisory 1-based volume sequence number (`1`, `2`, ...); `0` when unspecified. |
-| `168..176` | 8 | Slice | `slice_seq_num` | `uint64` | MUST | Slice ordinal; `0` for `archive_end`. |
-| `176..177` | 1 | Channel | `channel_type` | `uint8_enum` | MUST | Frame role (`1`, `2`, or `255`). |
+| `168..176` | 8 | Slice | `slice_seq_num` | `uint64` | MUST | 1-based slice ordinal (`1`, `2`, ...) for `ch_content`; `0` for `ch_catalog` and `archive_end`. |
+| `176..177` | 1 | Channel | `channel_type` | `uint8_enum` | MUST | Frame role (`1 = ch_content`, `2 = ch_catalog`, `255 = archive_end`). |
 | `177..180` | 3 | Frame | `_frame_reserved0` | `byte[3]` | MUST | Zero-filled padding. |
 | `180..184` | 4 | Frame | `frame_payload_size` | `uint32` | MUST | Meaningful payload bytes after the 512-byte header. |
 | `184..192` | 8 | Frame | `flags` | `uint64` | MUST | Bitmask of frame flags. |
-| `192..200` | 8 | Frame | `global_frame_seq_num` | `uint64` | MUST | Monotonic across all logical frames, including `archive_end`. |
-| `200..208` | 8 | Frame | `channel_frame_seq_num` | `uint64` | MUST | Monotonic per `(slice_seq_num, channel_type)`; `0` for `archive_end`. |
+| `192..200` | 8 | Frame | `global_frame_seq_num` | `uint64` | MUST | 1-based monotonic sequence across all logical frames (`1`, `2`, ...), including `archive_end`. |
+| `200..208` | 8 | Frame | `channel_frame_seq_num` | `uint64` | MUST | 1-based monotonic sequence within `ch_catalog` or within a `ch_content` slice (`1`, `2`, ...); `0` for `archive_end`. |
 | `208..280` | 72 | Reserved | `_reserved` | `byte[72]` | MUST | Zero-filled padding. |
 | `280..408` | 128 | Sideband | `sideband_data` | `byte[128]` | MAY | Channel-defined sideband area; all zero when `SIDEBAND = 0`. |
 | `408..480` | 72 | Signature | `signature` | `byte[72]` | MAY | 8-byte key ID plus 64-byte Ed25519 signature over `NeoTape-frame\0 \|\| frame_hash`. |
@@ -58,11 +58,10 @@ values outside that range.
 
 `frame_payload_size` cannot exceed `(volume_block_size_kib * 1024) - 512`.
 
-For normal slice channels (`ch_content` and `ch_metadata`), every frame with
-`END = 0` MUST fill the full payload area:
-`frame_payload_size = (volume_block_size_kib * 1024) - 512`. Only a channel's
-final frame (`END = 1`) may carry fewer bytes. `archive_end` carries zero
-payload bytes.
+For `ch_content` and `ch_catalog`, every frame with `END = 0` MUST fill the
+full payload area: `frame_payload_size = (volume_block_size_kib * 1024) - 512`.
+Only the final frame of a stream (`END = 1`) may carry fewer bytes.
+`archive_end` carries zero payload bytes.
 
 ### `archive_name`
 
@@ -103,12 +102,21 @@ to its parent archive:
 - Human-readable tools SHOULD render `0x00^32` as `none` (or omit the base
   field) and render non-zero values as 64 lowercase hexadecimal characters.
 
-### `volume_seq_num`
+### Sequence Numbering Convention
 
-`volume_seq_num` (`160..168`) is an advisory 1-based backend volume ordinal
-(`1`, `2`, and so on). Per the empty-field rules in
-[00-format-common.md](00-format-common.md#requirement-keywords), value `0`
-means unspecified; readers MUST accept `volume_seq_num = 0`.
+Every sequence number in the Frame Header is **1-based** (`1`, `2`, and so on).
+Value `0` uniformly indicates "unspecified" or "not applicable":
+
+- `volume_seq_num`: `1`, `2`, and so on; `0` means unspecified and readers MUST
+  accept it.
+- `slice_seq_num`: `1`, `2`, and so on for `ch_content`; MUST be `0` for
+  archive-level `ch_catalog` and `archive_end`. Readers MUST reject `0` on
+  `ch_content` and non-zero values on `ch_catalog` or `archive_end`.
+- `global_frame_seq_num`: `1`, `2`, and so on for every logical frame including
+  `archive_end`. Readers MUST reject `0`.
+- `channel_frame_seq_num`: `1`, `2`, and so on within `ch_catalog` or within
+  each `ch_content` slice; MUST be `0` for `archive_end`. Readers MUST reject
+  `0` on `ch_catalog` or `ch_content`, and non-zero values on `archive_end`.
 
 ### `created_utc`
 
@@ -136,7 +144,7 @@ ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) and render `-2^63` as `unspecified`.
 Values `0` and `3`–`255` are reserved and MUST be rejected by readers.
 
 `payload_kind` stays constant across every frame of an archive, including
-`ch_metadata` frames, metadata-only archives, and `archive_end`. Framing and
+`ch_catalog` frames, catalog-only archives, and `archive_end`. Framing and
 normal extraction treat `ch_content` bytes as opaque. Inspection and partial
 restore tools use `payload_kind` to report format metadata or append a 1024-byte
 zero end-of-archive marker when extracting an isolated non-final `payload_pax`
@@ -154,16 +162,16 @@ and `signature` under [Signing Sequence](00-format-common.md#signing-sequence).
 whether this area carries channel-defined data. When `SIDEBAND = 0`, writers
 MUST write 128 zero bytes and readers MUST reject non-zero bytes.
 
-- For `ch_content` and `ch_metadata`, `SIDEBAND` MUST be `0` and all 128 bytes
+- For `ch_content` and `ch_catalog`, `SIDEBAND` MUST be `0` and all 128 bytes
   of `sideband_data` MUST be zero.
 - For `archive_end`, `SIDEBAND` MUST be `1` and `sideband_data` holds the
   archive summary commitment:
 
 | Sideband Offset | Frame Offset | Field | Datatype | Size (bytes) | Meaning |
 | --------------: | -----------: | ----- | -------- | -----------: | ------- |
-| `0..8` | `280..288` | `total_slices` | `uint64` | 8 | Total logical slices (`0` if no slice precedes `archive_end`; otherwise `last_slice_seq_num + 1`). |
+| `0..8` | `280..288` | `total_slices` | `uint64` | 8 | Total logical `ch_content` slices (`0` if no content slice precedes `archive_end`; otherwise `last_slice_seq_num`). |
 | `8..16` | `288..296` | `total_content_bytes` | `uint64` | 8 | Sum of `frame_payload_size` across all unique logical `ch_content` frames. |
-| `16..48` | `296..328` | `archive_digest` | `nt_hash` | 32 | Linear BLAKE3 chain over `logical_frame_hash` of all `N = global_frame_seq_num` unique logical frames preceding `archive_end`: `chain[0] = 0x00^32`, `chain[i+1] = BLAKE3("NeoTape-chain\0" \|\| chain[i] \|\| logical_frame_hash[i])`. |
+| `16..48` | `296..328` | `archive_digest` | `nt_hash` | 32 | Linear BLAKE3 chain over `logical_frame_hash` of all `N = global_frame_seq_num - 1` unique logical frames (`global_frame_seq_num = 1..=N`) preceding `archive_end`: `chain[0] = 0x00^32`, `chain[i+1] = BLAKE3("NeoTape-chain\0" \|\| chain[i] \|\| logical_frame_hash[i])`. |
 | `48..128` | `328..408` | `_sideband_reserved` | `byte[80]` | 80 | Zero-filled padding; writers MUST write zero and readers MUST reject non-zero bytes. |
 
 Because `archive_digest` hashes each frame's `logical_frame_hash`, cross-volume
@@ -176,9 +184,9 @@ enters `logical_frame_hash` and therefore `frame_hash` and `signature`.
 
 | Value | Name          | Meaning |
 | ----- | ------------- | ------- |
-| 1     | `ch_content`  | Payload bytes of the slice content stream. |
-| 2     | `ch_metadata` | Advisory metadata bytes carried in the slice. |
-| 255   | `archive_end` | Clean end-of-archive control frame. |
+| 1     | `ch_content`  | Payload bytes of a content slice (`slice_seq_num >= 1`). |
+| 2     | `ch_catalog`  | Optional leading archive-level catalog stream (`slice_seq_num = 0`). |
+| 255   | `archive_end` | Clean end-of-archive control frame (`slice_seq_num = 0`). |
 
 Values `0` and `3`–`254` are reserved and MUST be rejected in normal mode.
 Salvage mode MAY skip independently framed records of unknown channels without
@@ -190,9 +198,9 @@ emitting their payloads or claiming complete sequence validation.
 
 | Bit   | Name        | Meaning |
 | ----- | ----------- | ------- |
-| 0     | `END`       | Final frame of the current channel within the slice, or set on `archive_end`. |
+| 0     | `END`       | Final frame of `ch_catalog`, final frame of a `ch_content` slice, or set on `archive_end`. |
 | 1     | `SIGNED`    | `signature` contains an 8-byte key ID plus 64-byte Ed25519 signature over `NeoTape-frame\0 \|\| frame_hash`. |
-| 2     | `SIDEBAND`  | `sideband_data` carries channel-defined data (`0` for `ch_content` and `ch_metadata`; `1` for `archive_end`). |
+| 2     | `SIDEBAND`  | `sideband_data` carries channel-defined data (`0` for `ch_content` and `ch_catalog`; `1` for `archive_end`). |
 | 3–63  | `_reserved` | Must be zero. |
 
 An `archive_end` control frame sets `END = 1` and `SIDEBAND = 1` (and `SIGNED = 1`
@@ -213,4 +221,4 @@ when signed).
 2. Decode `volume_block_size_kib` and check the record length against it.
 3. Apply the applicable validation rules in [04-validation.md](04-validation.md).
 4. Dispatch on `channel_type`: emit `ch_content` payload bytes, skip or parse
-   advisory `ch_metadata`, or verify `archive_end` and finish.
+   advisory `ch_catalog`, or verify `archive_end` and finish.

@@ -14,6 +14,9 @@ use crate::format::{
     MIN_BLOCK_SIZE_KIB, PayloadKind, encode_archive_name, validate_archive_uid,
 };
 
+/// Mandatory first record of every Resume v1 file.
+pub const RESUME_VERSION_HEADER: &[u8] = b"/neotape-resume/1";
+
 /// Archive identity fields a resumed run must match verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeHeader {
@@ -70,6 +73,8 @@ pub fn encode_resume_header(header: &ResumeHeader) -> Result<Vec<u8>, ResumeErro
         )));
     }
     let mut out = Vec::new();
+    out.extend_from_slice(RESUME_VERSION_HEADER);
+    out.extend_from_slice(b"\0\n");
     let mut push_kv = |k: &str, v: &str| {
         out.extend_from_slice(b"/header/");
         out.extend_from_slice(k.as_bytes());
@@ -244,9 +249,9 @@ fn parse_slice_point(rest: &str) -> Result<ResumePoint, ResumeError> {
             "/slice/ record must have 5 fields".to_owned(),
         ));
     }
-    let slice = parse_u64_range(parts[0], "slice", 0, u64::MAX)
+    let slice = parse_u64_range(parts[0], "slice", 1, u64::MAX)
         .map_err(|e| ResumeError::Invalid(e.to_string()))?;
-    let global_seq = parse_u64_range(parts[1], "global_seq", 0, u64::MAX)
+    let global_seq = parse_u64_range(parts[1], "global_seq", 1, u64::MAX)
         .map_err(|e| ResumeError::Invalid(e.to_string()))?;
     let volume = parse_u64_range(parts[2], "volume", 0, u64::MAX)
         .map_err(|e| ResumeError::Invalid(e.to_string()))?;
@@ -272,6 +277,7 @@ fn parse_slice_point(rest: &str) -> Result<ResumePoint, ResumeError> {
 /// reporting the complete prefix length in `ResumeState::valid_size`).
 pub fn parse_resume_bytes(data: &[u8]) -> Result<ResumeState, ResumeError> {
     let mut offset = 0usize;
+    let mut saw_version = false;
     let mut header_builder = ResumeHeaderBuilder::new();
     let mut in_body = false;
     let mut points: Vec<ResumePoint> = Vec::new();
@@ -287,6 +293,17 @@ pub fn parse_resume_bytes(data: &[u8]) -> Result<ResumeState, ResumeError> {
         }
         let rec = &data[offset..nul_pos];
         offset = nul_pos + 2;
+
+        if !saw_version {
+            if rec != RESUME_VERSION_HEADER {
+                return Err(ResumeError::Invalid(
+                    "missing or invalid resume version header (expected /neotape-resume/1)"
+                        .to_owned(),
+                ));
+            }
+            saw_version = true;
+            continue;
+        }
 
         let rec_str = std::str::from_utf8(rec)
             .map_err(|_| ResumeError::Invalid("non-UTF-8 resume record".to_owned()))?;
@@ -320,7 +337,7 @@ pub fn parse_resume_bytes(data: &[u8]) -> Result<ResumeState, ResumeError> {
                 ));
             }
             in_body = true;
-            let gseq = parse_u64_range(rest, "archive_end", 0, u64::MAX)
+            let gseq = parse_u64_range(rest, "archive_end", 1, u64::MAX)
                 .map_err(|e| ResumeError::Invalid(e.to_string()))?;
             archive_end = Some(gseq);
         } else {
@@ -328,6 +345,12 @@ pub fn parse_resume_bytes(data: &[u8]) -> Result<ResumeState, ResumeError> {
                 "unknown resume record '{rec_str}'"
             )));
         }
+    }
+
+    if !saw_version {
+        return Err(ResumeError::Invalid(
+            "missing /neotape-resume/1 version header".to_owned(),
+        ));
     }
 
     Ok(ResumeState {
@@ -382,38 +405,46 @@ mod tests {
             archive_name: "home-backup".to_owned(),
         };
         let mut raw = encode_resume_header(&header).unwrap();
-        let p0 = ResumePoint {
-            slice: 0,
-            global_seq: 0,
-            volume: 1,
-            content_bytes: 0,
-            archive_digest: [0u8; 32],
-        };
         let p1 = ResumePoint {
             slice: 1,
+            global_seq: 2,
+            volume: 1,
+            content_bytes: 0,
+            archive_digest: [0x12u8; 32],
+        };
+        let p2 = ResumePoint {
+            slice: 2,
             global_seq: 50,
             volume: 1,
             content_bytes: 1_000_000,
             archive_digest: [0x44u8; 32],
         };
-        let p1_retry = ResumePoint {
-            slice: 1,
+        let p2_retry = ResumePoint {
+            slice: 2,
             global_seq: 50,
             volume: 2,
             content_bytes: 1_000_000,
             archive_digest: [0x44u8; 32],
         };
-        raw.extend_from_slice(&encode_resume_point(&p0));
         raw.extend_from_slice(&encode_resume_point(&p1));
-        raw.extend_from_slice(&encode_resume_point(&p1_retry));
+        raw.extend_from_slice(&encode_resume_point(&p2));
+        raw.extend_from_slice(&encode_resume_point(&p2_retry));
         let valid_len = raw.len() as u64;
         // Simulate a crash mid-record at tail.
-        raw.extend_from_slice(b"/slice/2/100/");
+        raw.extend_from_slice(b"/slice/3/100/");
 
         let parsed = parse_resume_bytes(&raw).unwrap();
         assert_eq!(parsed.header, header);
-        assert_eq!(parsed.points, vec![p0, p1_retry]);
+        assert_eq!(parsed.points, vec![p1, p2_retry]);
         assert_eq!(parsed.archive_end, None);
         assert_eq!(parsed.valid_size, valid_len);
+
+        // Slice 0 and missing version header must be rejected.
+        let mut bad_zero = encode_resume_header(&header).unwrap();
+        bad_zero.extend_from_slice(
+            b"/slice/0/1/1/0/0000000000000000000000000000000000000000000000000000000000000000\0\n",
+        );
+        assert!(parse_resume_bytes(&bad_zero).is_err());
+        assert!(parse_resume_bytes(b"/header/archive_uid/11\0\n").is_err());
     }
 }

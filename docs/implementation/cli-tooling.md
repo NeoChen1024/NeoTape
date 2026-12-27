@@ -1,498 +1,462 @@
 # Appendix: CLI Reference
 
-Status: non-normative implementation reference.
+Status: non-normative implementation reference (v1 Rust CLI design).
 
-This appendix documents the current NeoTape tools and their CLI usage.
+This appendix documents the 11 NeoTape command-line tools, their shared flag
+conventions, media and socket options, exit codes, and resume workflow.
 
-Every long option has a short alias listed by each command's `-h` output.
-Byte-size arguments accept case-insensitive binary `K`, `M`, `G`, and `T`
-suffixes (for example `4M` or `16G`); an unsuffixed value is bytes.
-Numeric arguments use unsigned decimal digits without signs or whitespace.
-Byte sizes must be positive; each option checks its range before narrowing or
-allocating. Invalid numeric arguments exit with usage status 2.
+## Shared Conventions
 
-Human-readable timestamps emitted by CLI tools use locale-independent UTC
-ISO-8601 format `YYYY-MM-DDTHH:MM:SSZ` (`%FT%TZ`), independent of `LC_TIME` or
-the host time zone; an unspecified `created_utc` (`-2^63`) is formatted as
-`unspecified`.
+### Short and Long Options
 
-## TCP archive pipeline
+Short flags are reserved for high-frequency options with one consistent meaning
+across all NeoTape tools:
 
-The archiver and writer are a long-running server / short-lived client pair that
-together produce a NeoTape archive stream over a single TCP or Unix-domain
-socket:
+| Short | Long | Meaning | Tools |
+| --- | --- | --- | --- |
+| `-h` | `--help` | Print help text and exit 0. | All 11 |
+| `-V` | `--version` | Print version and exit 0. | All 11 |
+| `-v` | `--verbose` | Enable operator-facing progress or detail output (`-v`, `-vv`). | `plan`, `mt-pax`, `archiver`, `scan`, `dump` |
+| `-l` | `--listen` | Server socket address (`tcp://host:port` or `unix:///path`). | `archiver`, `raw-store`, `extractor` |
+| `-c` | `--connect` | Client socket address (`tcp://host:port` or `unix:///path`). | `write`, `read` |
+| `-i` | `--input` | Input regular file or `-` for stdin. | `raw-store` |
+| `-o` | `--output` | Output regular file or `-` for stdout. | `plan`, `extractor`, `catalog` |
+| `-f` | `--file` | Output pax file or `-` for stdout (`tar` convention). | `mt-pax` |
+| `-C` | `--directory` | Change working directory before reading sources. | `plan`, `mt-pax`, `archiver` |
+| `-x` | `--one-file-system` | Stay on the source filesystem during traversal. | `plan`, `mt-pax`, `archiver` |
+| `-j` | `--io-threads` | Number of parallel I/O worker threads. | `plan`, `mt-pax`, `archiver` |
+| `-p` | `--plan` | Plan v1 file path. | `mt-pax`, `archiver`, `catalog` |
+| `-n` | `--archive-name` | UTF-8 archive label (at most 63 bytes). | `plan`, `archiver`, `raw-store` |
+| `-b` | `--block-size` | NeoTape record size (`4K` through `8M`). | `archiver`, `raw-store` |
+| `-k` | `--sign-key` / `--verify-key` | Signify `.sec` key on producers or `.pub` key on consumers. | `archiver`, `raw-store`, `write`, `extractor`, `inspect`, `catalog` |
+| `-B` | `--output-buffer-size` | Output buffer capacity. | `mt-pax`, `archiver`, `write` |
+
+All media selectors (`--tape`, `--spool`, `--null`), destructive modes,
+security flags, and advanced options are long-only. `--debug` enables internal
+protocol and validation diagnostics separately from `-v, --verbose`.
+
+### Media and Socket Options
+
+Media tools select their medium with typed flags instead of string prefixes so
+shell path completion works directly:
+
+- `--tape <DEV>`: Linux `st` tape device (such as `/dev/nst0`).
+- `--spool <DIR>`: Spool directory holding numbered `NT<file-num>.NTS` files.
+- `--null`: Discard frames after validation (`neotape-write` only).
+
+Multi-volume tools (`neotape-catalog` and `neotape-scan --resume-output`)
+accept repeatable `--tape` and `--spool` flags and read them in exact command-line
+order.
+
+Socket endpoints use URI syntax:
+
+- `tcp://host:port`
+- `unix:///path/to/socket`
+
+Tools that read `--tape` (`neotape-read`, `neotape-inspect`, `neotape-scan`,
+`neotape-dump`, `neotape-catalog`) start at the tape's current position and
+never rewind before or after reading. Position the tape first, for example with
+`mt -f /dev/nst0 rewind`.
+
+Opening a `--tape` device first requests variable block mode (`MTSETBLK 0`), so
+each NeoTape record is one physical tape block. If a drive refuses variable
+block mode, the tool warns and keeps the drive's current mode; it then works
+only when that fixed block size equals every record size used.
+
+### Value Parsing and Exit Codes
+
+- Byte-size arguments accept case-insensitive binary `K`, `M`, `G`, and `T`
+  suffixes (for example `4M` or `16G`); an unsuffixed value is bytes. Byte
+  sizes must be positive and within each option's range.
+- Unsigned numeric arguments use decimal digits without signs or whitespace.
+- `--created-utc <EPOCH|YYYY-MM-DDTHH:MM:SSZ|none>` sets the UTC creation
+  timestamp (`none` encodes `-2^63`, rendered as `unspecified`). Human-readable
+  timestamps always use locale-independent UTC ISO-8601 `%FT%TZ`.
+- `--uid-salt <STR>` sets deterministic salt bytes for `archive_uid`
+  derivation. A value beginning with `hex:` is decoded as hexadecimal raw
+  bytes; any other value uses its raw UTF-8 bytes. `--uid-salt` and
+  `--archive-uid <HEX64>` are mutually exclusive.
+- Exit codes: `0` success, `1` runtime or validation error, `2` invalid CLI
+  usage, `3` (`neotape-write` only) volume capacity reached and another volume
+  is required.
+
+## TCP Archive Pipeline
+
+`neotape-archiver` (long-running server) and `neotape-write` (short-lived
+per-volume client) transfer a NeoTape stream over a TCP or Unix-domain socket:
 
 ```sh
-# Start the archiver server (long-running, owns archive state):
-build/dev/bin/neotape-archiver --listen tcp://0.0.0.0:9000 \
-  -C /data photos docs
+# Start the archiver server:
+neotape-archiver --listen tcp://0.0.0.0:9000 -C /data photos docs
 
-# Write one volume's worth of data to tape (short-lived, per-volume):
-build/dev/bin/neotape-write --source tcp://tapehost:9000 \
-  --target tape:/dev/nst0 --erase \
+# Write one volume to tape with a BOT recovery bundle:
+neotape-write --connect tcp://tapehost:9000 --tape /dev/nst0 --erase \
   --recovery-bundle output/bot.tar
 
-# Write to a spool directory instead of a real tape device:
-build/dev/bin/neotape-write --source tcp://tapehost:9000 \
-  --target spool:./out
+# Write to a spool directory:
+neotape-write --connect tcp://tapehost:9000 --spool ./out
 
-# Validate the complete stream without retaining frame data:
-build/dev/bin/neotape-write --source tcp://tapehost:9000 \
-  --target null --max-volume-bytes 1T
+# Validate the stream without retaining frame data:
+neotape-write --connect tcp://tapehost:9000 --null --max-volume-bytes 1T
 ```
 
-`--listen` is required. `-T, --created-utc <EPOCH|YYYY-MM-DDTHH:MM:SSZ|none>`
-sets the archive's `created_utc` header timestamp (defaulting to the current
-UTC time; `none` encodes `-2^63` for reproducible or undated archives). Use the
-standalone `mt-pax` command below when a plain pax archive file is needed.
+### `neotape-archiver` Options
 
-`neotape-write` exits with status `3` when the current volume is full and the
-archive requires another writer invocation. Status `0` means the complete
-archive, including `archive_end`, was accepted; `1` reports a runtime or source
-error, and `2` reports invalid command-line usage.
+- `-l, --listen <tcp://|unix://>` (required): socket to bind.
+- `-b, --block-size <SIZE>`: record size from `4K` to `8M` (default `4M`).
+- `-n, --archive-name <NAME>`: UTF-8 archive label (max 63 bytes).
+- `--created-utc <EPOCH|ISO8601|none>`: creation timestamp (default current UTC
+  time in unplanned mode; copied from the plan in `--plan` mode).
+- `--archive-uid <HEX64>` | `--uid-salt <STR>`: explicit 32-byte `archive_uid`
+  or deterministic derivation salt (default: 32 random CSPRNG bytes).
+- `-p, --plan <FILE>`: read entries from a Plan v1 file instead of walking
+  positional `<PATH>` arguments.
+- `--catalog <leading|none>`: control whether `--plan` writes the Plan v1
+  stream as a leading `ch_catalog` tape file ahead of slice 1 (default
+  `leading`; requires `--plan`).
+- `--resume-file <FILE>`: create or continue a resume log (requires `--plan`).
+- `--strict`: abort on any source open, read, size, or BLAKE3 mismatch
+  (requires `--plan`).
+- `-C, --directory <DIR>`, `-x, --one-file-system`, `-j, --io-threads <N>`.
+- `-B, --output-buffer-size <SIZE>`, `--buffer-waterline <PCT>` (`0..=100`),
+  `--metadata-buffer-size <SIZE>` (default `256M`).
+- `--replay-window <N>`: retained unacknowledged frames (`1..=1024`, default
+  `256`).
+- `-k, --sign-key <FILE.sec>`, `--sign-passphrase-file <FILE>`.
+- `-v, --verbose` (repeatable), `--debug`.
+- `[PATH]...`: source paths (required when `--plan` is omitted).
 
-By default the writer refuses to overwrite existing content. `--erase` rewinds
-to BOT and overwrites; `--append` spaces to the end of data and continues
-there. `--resume-mode` writes from the current position without moving the
-tape; see [Resuming an interrupted archive](#resuming-an-interrupted-archive).
+### `neotape-write` Options
 
-`-R, --recovery-bundle <tar>` is available with `--erase` or on an empty
-medium. A tape target
-writes the bundle at BOT using separate 256 KiB records by default. Use
-`-r, --recovery-bundle-block-size <SIZE>` to override that size. The writer
-pads the final bundle record, writes a filemark, and then writes NeoTape frames
-at the volume's own block size. A spool target copies the original tar to
-`RECOVERY.TAR`; it is deliberately outside the numbered `.NTS` stream.
+- `-c, --connect <tcp://|unix://>` (required): archiver or raw-store socket.
+- `--tape <DEV>` | `--spool <DIR>` | `--null` (exactly one required).
+- `--erase` | `--append` | `--resume` (mutually exclusive; default refuses to
+  overwrite non-empty media).
+- `--skip-position-check`: bypass the media position check (requires
+  `--resume`).
+- `--recovery-bundle <FILE.tar>`: write a BOT tar bundle before the first
+  NeoTape frame (not valid with `--append`, `--resume`, or `--null`).
+- `--recovery-bundle-block-size <SIZE>`: physical record size for tape recovery
+  bundles (`4K` through `8M`, multiple of `1K`, default `256K`; `--tape` only).
+- `-B, --output-buffer-size <SIZE>` (default `256M`, minimum `8M`).
+- `--max-volume-bytes <SIZE>`: software capacity limit per volume (recovery
+  bundle padding counts toward this limit).
+- `-k, --verify-key <FILE.pub>` (repeatable): authenticate the server via
+  104-byte challenge-response before touching media, pin the connection to the
+  authenticated `archive_uid`, and require valid signatures on every frame.
+- `--debug`.
 
-An explicit `--max-volume-bytes` also provides a software capacity boundary
-for tape targets. It stops before the next complete record would exceed the
-limit, without waiting for physical EOT; tape recovery-bundle padding counts
-toward this limit. Without this option, tape writes stop at the drive's EOT
-indication. A spool target treats a full filesystem (`ENOSPC`) the same way:
-the record that did not fit is removed and not acknowledged. All of these
-boundaries return status 3 when another volume is needed; for a spool, the
-next volume is another spool directory.
+On `--tape`, `--recovery-bundle` writes the tar using its own record size, pads
+the final record, writes a filemark, and then writes NeoTape records at the
+archive's block size. On `--spool`, the writer copies the tar to
+`RECOVERY.TAR` outside the numbered `NT<file-num>.NTS` stream.
 
-## Resuming an interrupted archive
+When physical EOT, `--max-volume-bytes`, or spool `ENOSPC` stops a volume,
+`neotape-write` does not acknowledge the incomplete record and exits with
+status `3`.
 
-A plan-driven archive that was interrupted can be continued from the start of
-a slice instead of from the beginning. The archiver records what it needs in
-a resume file. The operator positions the medium. The writer checks the
-position before it writes, unless `--force` is given; see
-[Position check](#position-check).
+## Resuming an Interrupted Archive
+
+A plan-driven archive can continue from the start of any 1-based content slice
+(`1`, `2`, and so on). Because the leading `ch_catalog` stream occupies its own
+tape file before slice 1, even slice 1 can resume cleanly without rewriting the
+catalog.
 
 ```sh
-# First run: home.resume does not exist yet and is created.
-build/dev/bin/neotape-archiver --listen unix:///tmp/neotape.sock \
-  --plan home.plan --archive-name home --resume-file home.resume
+# First run creates home.resume:
+neotape-archiver --listen unix:///tmp/neotape.sock \
+  --plan home.plan --resume-file home.resume
 
-# After the failure: load the volume that holds the start of the slice,
-# position after the filemark that ends the previous slice, then run the
-# same command again. An existing resume file means "continue".
-build/dev/bin/neotape-archiver --listen unix:///tmp/neotape.sock \
-  --plan home.plan --archive-name home --resume-file home.resume
-build/dev/bin/neotape-write --source unix:///tmp/neotape.sock \
-  --target tape:/dev/nst0 --resume-mode
+# After interruption, position after the filemark ending the previous tape file
+# (the catalog tape file for slice 1, or slice S-1 for slice S > 1):
+neotape-archiver --listen unix:///tmp/neotape.sock \
+  --plan home.plan --resume-file home.resume
+neotape-write --connect unix:///tmp/neotape.sock --tape /dev/nst0 --resume
 ```
 
-An existing resume file is continued from its last slice record, which names
-the slice that was being written when the run stopped. The resumed run reuses
-the archive UUID, continues the global frame sequence and the volume number
-from that record, and does not write the catalog again. A file without any
-slice record means slice 1 was never reached; the archive then starts over
-from slice 0 under the same UUID. Once the archive is complete the file ends
-with an `/archive_end/` record and the archiver refuses to use it again. To
-start a different archive, use a new file. `--archive-name`,
-`--volume-block-size`, and the signing key may be omitted where they have a
-default; if given, they must match the resume file. The plan file must be the
-original one: its BLAKE3 hash is stored in the resume file and a different
-plan is refused, because replanning can move slice boundaries and leave files
-out of the archive.
+An existing resume file continues from its last `/slice/` record, reusing
+`archive_uid`, `volume_seq_num`, `global_frame_seq_num`, `content_bytes`, and
+the `archive_digest` chain state. A file with no `/slice/` record restarts from
+global frame 1 under the same `archive_uid`. Once `/archive_end/` is recorded,
+the archiver refuses to reuse that resume file.
 
-The slice being resumed is written again in full, so everything on the medium
-from its first frame on is replaced. That first frame may be on an earlier
-volume than the one in the drive when the run failed; the volume number in
-the record says which one to load. Later volumes of the interrupted run are
-no longer part of the archive.
+If `--archive-name`, `--created-utc`, `--block-size`, `--archive-uid`, or
+`--sign-key` is supplied on a resumed run, it must match the resume file. The
+plan's BLAKE3 hash must also match.
 
-Entries of skipped slices are not re-examined on disk: each slice is
-self-contained, and cross-slice hardlinks are never emitted in plan mode. If an
-inode appeared in an earlier slice and again in a later slice, the planner
-emits the first occurrence in the resumed slice as a standalone entry. If a
-planned regular file fails to open, changes size, or fails an optional
-`-H, --hash` BLAKE3 check when archiving, the archiver warns and maintains
-512-byte pax alignment by default, or aborts immediately when `-E, --strict`
-is passed.
+### Position Check
 
-### Position check
+`neotape-write --resume` checks the medium before writing unless
+`--skip-position-check` is given.
 
-`neotape-write --resume-mode` cannot be combined with `--erase`, `--append`,
-or `--recovery-bundle`. The writer checks the position of the medium before
-it writes the first resumed record. `-F, --force` skips the check.
+On `--spool`, remove any partial or interrupted slice files first; the writer
+checks the last record of the highest-numbered `.NTS` file (or accepts an empty
+spool as start of volume).
 
-On a spool, the writer inspects the last record of the highest-numbered
-`.NTS` file. Remove the files of the interrupted slice before the run. An
-empty spool is the start of a volume. A spool that holds only an empty
-`NT000000.NTS` is also the start of a volume.
+On `--tape`, the tape must sit at the start of a tape file and the drive must
+report the tape file number. The writer inspects the needed records and returns
+to the start of that tape file. If it cannot confirm the returned position, it
+aborts.
 
-On tape, the position must be the start of a tape file, and the drive must
-report the tape file number. The writer reads the records that it needs and
-then returns to the start of that tape file. If the writer cannot confirm the
-position after the check, it stops and reports that the position is unknown.
-
-For a slice after slice 0, the check accepts these positions:
+For a resumed frame with `global_frame_seq_num > 1`, the check accepts:
 
 | Position | Condition |
 | --- | --- |
-| After a tape file of this archive | The last record of that tape file has the same `archive_uuid`, ends the previous slice with `END`, and has the `global_frame_seq_num` before the first resumed frame. |
-| Start of a volume | The volume number is 2 or more. After the start of the volume, the medium is blank, or it holds the interrupted copy of the first resumed frame. |
+| After a tape file of this archive | The last record of that tape file has the same `archive_uid`, sets `END = 1`, has `global_frame_seq_num` equal to `first_resumed_global_seq - 1`, and is `ch_catalog` (when resuming slice 1) or `ch_content` of `slice - 1` (when resuming slice `S > 1`). |
+| Start of a volume | The volume number is 2 or more, and the medium is blank or starts with the interrupted copy of the first resumed frame. |
 
-The start of a volume is the group of tape files before the first slice of
-the volume. These tape files hold no frame:
+For `global_frame_seq_num = 1` (restarting from the start of the archive), the
+check accepts EOD at BOT, or a position after a complete archive with another
+`archive_uid`, or after a non-NeoTape tape file.
 
-- A recovery bundle. The first tape file is a recovery bundle if its first
-  record starts with a POSIX `ustar` header.
-- One empty tape file. A writer without `--resume-mode` leaves this tape
-  file if the first item of the volume is a slice boundary.
+If the archiver sends a slice boundary (`tape_eof`) before the first frame,
+`neotape-write --resume` discards it because the tape is already positioned at
+a tape-file boundary.
 
-A position in the start of a volume is BOT, the position after the recovery
-bundle, or the position after the empty tape file. The writer does not write
-at BOT of a tape that starts with a recovery bundle. If the writer starts
-before the empty tape file, it writes over that tape file.
+### Resume File Format
 
-For slice 0 at BOT, the check accepts the tape only if the drive reports end
-of data. Away from BOT, the check accepts the position after a complete
-archive with another UUID, or after a tape file that does not end with a
-NeoTape frame.
-
-If the archiver sends a slice boundary before the first frame, a writer with
-`--resume-mode` does not write it. This occurs when the previous volume ended
-with the last frame of a slice. The position check accepts only a tape file
-boundary, so the medium needs no filemark there. This rule also applies with
-`--force`. Nothing then confirms that the position is a tape file boundary.
-
-### Resume file
-
-The resume file uses the record framing of plan files: every record starts
-with `/`, the first component names the record type, and the record ends with
-`\0\n`. The last field of a record extends to the terminator and is not
-escaped.
+Resume files use NUL+LF record framing (`\0\n`), identical to Plan v1:
 
 | Record | Meaning |
 | --- | --- |
-| `/neotape-resume/1` | Format and version; always the first record. |
-| `/archive_uuid/<uuid>` | Archive UUID to reuse. |
-| `/block_size_kib/<n>` | Record size in KiB, as in the frame header. |
-| `/created_utc/<sec>` | Archive creation time in UTC epoch seconds (`-9223372036854775808` when unspecified). |
-| `/sign_key_id/<hex>` | 16 hex digits of the signing key ID; empty when unsigned. |
-| `/plan_blake3/<hex>` | 64 hex digits; empty when unknown, which skips the plan check with a warning. |
-| `/archive_name/<bytes>` | Archive label bytes, which may include `/` and newline. |
-| `/slice/<slice>/<global_seq>/<volume>/<content_bytes>/<chain_blake3>` | Slice `<slice>` starts at `<global_seq>` on volume `<volume>` after `<content_bytes>` content bytes and linear digest state `<chain_blake3>`. |
-| `/archive_end/<global_seq>` | The `archive_end` frame with this sequence number was acknowledged. Always the last record. |
+| `/neotape-resume/1` | Format version header; always first. |
+| `/header/archive_uid/<64-hex>` | Archive UID to reuse. |
+| `/header/base_archive_uid/<64-hex>` | Optional parent archive UID (omitted when all zero). |
+| `/header/payload_kind/<raw\|pax>` | Archive payload kind. |
+| `/header/block_size_kib/<4..=8192>` | Record size in KiB. |
+| `/header/created_utc/<int64>` | Optional creation time in UTC seconds (omitted when `-2^63`). |
+| `/header/sign_key_id/<16-hex>` | Optional 8-byte signing key ID (omitted when unsigned). |
+| `/header/plan_blake3/<64-hex>` | Optional 32-byte BLAKE3 digest of the plan file (omitted when unknown). |
+| `/header/archive_name/<utf8>` | Optional archive name (omitted when empty). |
+| `/slice/<slice>/<global_seq>/<volume>/<content_bytes>/<chain_blake3>` | 1-based content `<slice>` starts at 1-based `<global_seq>` on `<volume>` after `<content_bytes>` content bytes and digest chain `<chain_blake3>`. |
+| `/archive_end/<global_seq>` | Acknowledged `archive_end` frame sequence number (1-based). Always last. |
 
-The six header records appear once each, before any `/slice/` record. A
-`/slice/` record is appended, and synced, when the writer acknowledges the
-first frame of that slice; the previous slice and its filemark are then on
-the medium. Slice 0 is not recorded. The number of `/slice/` records with the
-same volume number is the number of slice filemarks to skip on that volume,
-not counting a recovery bundle or other tape files ahead of the archive.
+Records are append-only. A `/slice/` record is appended and synced when the
+first frame of that slice is acknowledged. A later `/slice/` record for slice
+`S` supersedes earlier records for `>= S`. An unterminated trailing record
+after a crash is ignored.
 
-Records are only ever appended. A `/slice/` record for slice N supersedes the
-earlier records for N and for every later slice; a resumed run appends such a
-record before it sends its first frame. A final record without its terminator
-is the trace of a crash and is ignored; any other malformed record is an
-error.
+`neotape-scan --resume-output <FILE>` rebuilds a resume file from media volumes
+passed in order starting at `global_frame_seq_num = 1`. It leaves `plan_blake3`
+absent.
 
-`neotape-scan --resume-output <file>` rebuilds a resume file from the media
-when the original is lost. A `/slice/` record holds totals from the start of
-the archive, so the scan reads every record from global frame 0:
+## Raw Byte-Stream Store (`neotape-raw-store`)
 
-- Give one `--source` for each volume, in volume order.
-- The sources together must hold exactly one archive.
-- If the first source does not start at global frame 0, the scan stops with
-  an error and writes no file.
-
-The scan leaves `plan_blake3` empty. If the first frame of a slice is on two
-volumes, the record names the later volume, as the archiver does.
-
-## Raw byte-stream store
-
-`neotape-raw-store` is the raw-stream counterpart to `neotape-archiver` server
-mode.  It reads one uninterpreted byte stream from stdin by default, or from
-`--input <file|->`, packs it directly into `ch_content` frames, and serves those
-NeoTape records to `neotape-write` over TCP or a Unix-domain socket:
+Reads one uninterpreted byte stream from stdin (`-`) or `-i, --input <FILE>`
+and serves `payload_raw` frames (`slice_seq_num = 1`, no catalog) to
+`neotape-write`:
 
 ```sh
-# Store raw bytes from a file:
-build/dev/bin/neotape-raw-store --listen tcp://0.0.0.0:9000 \
+neotape-raw-store --listen tcp://0.0.0.0:9000 \
   --archive-name disk-image --input image.raw
 
-# Or store raw bytes from a pipeline:
-dd if=/dev/nvme0n1 bs=4M | \
-  build/dev/bin/neotape-raw-store --listen unix:///tmp/raw-store.sock
+zfs send -i @snap1 @snap2 | \
+  neotape-raw-store --listen unix:///tmp/raw-store.sock \
+    --archive-name pool-inc --base-archive-uid <64-hex-parent-uid>
 ```
 
-The entire input stream is one slice (`slice_seq_num = 0`). Within that slice,
-`channel_frame_seq_num` starts at 0 and increments for each `ch_content` frame.
-The first content frame is the one with `channel_frame_seq_num = 0`, only the
-last content frame carries `END`, and the store emits `tape_eof` before the
-final `archive_end` frame.
+Options:
+- `-l, --listen <tcp://|unix://>` (required).
+- `-i, --input <FILE|->` (default `-`).
+- `-b, --block-size <SIZE>` (default `4M`), `-n, --archive-name <NAME>`
+  (default `raw`), `--created-utc <EPOCH|ISO8601|none>`.
+- `--archive-uid <HEX64>` | `--uid-salt <STR>`.
+- `--base-archive-uid <HEX64>`: optional parent `archive_uid` (default all-zero
+  standalone).
+- `--replay-window <N>` (`1..=1024`, default `256`).
+- `-k, --sign-key <FILE.sec>`, `--sign-passphrase-file <FILE>`, `--debug`.
 
-## Standalone pax writer
+## Standalone PAX Writer (`mt-pax`)
 
 ```sh
-build/dev/bin/mt-pax -f output.pax --io-thread 4 -P 50 ./source
+mt-pax -f output.pax -j 4 --buffer-waterline 50 ./source
+mt-pax --plan home.plan --slice-output-prefix ./slices/home -j 4
 ```
 
-Multi-threaded pax writer with worker pool.  `--io-thread N` spawns N-1
-workers for small files and streams large files through the serializer.
-`-P <percent>` is the output-buffer waterline write restart threshold.
+Options:
+- `-f, --file <FILE|->`: output pax file (or `-` for stdout). Mutually
+  exclusive with `--slice-output-prefix`.
+- `-p, --plan <FILE>` and `--slice-output-prefix <PREFIX>`: plan-driven
+  per-slice output (`<PREFIX>.<slice>.pax`, 1-based slice numbers).
+- `--strict` (requires `--plan`).
+- `-C, --directory <DIR>`, `-x, --one-file-system`, `-j, --io-threads <N>`.
+- `-B, --output-buffer-size <SIZE>`, `--buffer-waterline <PCT>` (`0..=100`),
+  `--metadata-buffer-size <SIZE>` (default `256M`).
+- `-v, --verbose` (repeatable).
+- `[PATH]...`: source paths (required when `--plan` is omitted).
 
-## Planner
+## Planner (`neotape-plan`)
 
 ```sh
-build/dev/bin/neotape-plan -C /data -o home.plan photos docs
+neotape-plan -C /data -n home-2026 -o home.plan photos docs
 ```
 
-Generates the record-oriented plan metadata stream consumed by
-`neotape-archiver --plan`; see [09-plan-metadata.md](../spec/09-plan-metadata.md).
-The archiver also stores the plan file as the archive catalog at the start of
-slice 0, so the plan must be a regular file that stays unchanged while the
-archiver runs. `--plan-write-mode no` leaves the catalog out; `slice0` is the
-default.
+Writes a Plan v1 stream ([09-plan-metadata.md](../spec/09-plan-metadata.md))
+with 1-based `<slice>` and `<file_num>` ordinals, freezing standard POSIX
+permissions, `mtime`, ownership, device numbers, symlinks, and intra-slice
+hardlink targets (skipping Unix sockets with a warning).
 
-The plan stores each source path without a leading `/`. A plan reader opens
-that path from the `-C` directory. If the plan has no `-C` directory, the plan
-reader uses its own working directory. `neotape-plan` rejects a source whose
-plan path does not name the source from that directory. Use `-C /` with an
-absolute source.
+Options:
+- `-o, --output <FILE|->` (default `-`).
+- `-n, --archive-name <NAME>`: optional `/archive_name/` header record.
+- `--created-utc <EPOCH|ISO8601|none>`: `/created_utc/` header record (default
+  current UTC time; `none` omits `/created_utc/`).
+- `-C, --directory <DIR>` (at most once; emits `/chdir/`).
+- `--slice-size <SIZE>` (default `64G`).
+- `--metadata-buffer-size <SIZE>` (default `256M`).
+- `--hash`: compute and record full-file BLAKE3 digests for regular files.
+- `-x, --one-file-system`, `-j, --io-threads <N>`, `-v, --verbose`.
+- `<PATH>...` (required).
 
-`-m, --metadata-buffer-size` limits the plan metadata that `neotape-plan` keeps
-in memory. The default is 256 MiB. `neotape-plan` writes the oldest slice when
-the metadata reaches the limit. If one slice alone reaches the limit,
-`neotape-plan` ends that slice before the slice has its full data size. A
-hardlink whose target is in a slice that is already written becomes a regular
-file entry.
-
-The plan readers have the same option with the same default: `mt-pax --plan`,
-`neotape-archiver --plan` and `neotape-catalog`. A plan reader uses the limit
-for the hardlink targets of one slice. If a plan was made with a larger `-m`,
-give its readers the same value. `mt-pax` and `neotape-archiver` reject a slice
-that is over the limit. `neotape-catalog --list` and `--summary` give one
-warning and do not check the hardlink records of such slices.
-
-`neotape-plan` freezes file permissions, timestamps, ownership, device numbers,
-symlinks, hardlink targets within each slice, file flags, POSIX.1e/NFSv4 ACLs,
-and extended attributes; pass `-H, --hash` to record full-file BLAKE3 digests
-for regular files. Pass `-E, --strict` to `neotape-archiver --plan` or
-`mt-pax --plan` to abort on any source-file open error, read error, size
-change, or digest mismatch instead of the default warning-and-align behavior.
-
-## Catalog preview
+## Catalog Preview (`neotape-catalog`)
 
 ```sh
-# The catalog stored on the media, unchanged (it is the plan file):
-build/dev/bin/neotape-catalog --source tape:/dev/nst0 > home.plan
+# Extract raw Plan v1 catalog bytes from tape:
+neotape-catalog --tape /dev/nst0 > home.plan
 
-# Catalog spanning multiple volumes (passed in order):
-build/dev/bin/neotape-catalog -s spool:./vol1 -s spool:./vol2 > home.plan
+# Read a multi-volume catalog in order:
+neotape-catalog --spool ./vol1 --spool ./vol2 > home.plan
 
-# One line per entry, or one line per slice:
-build/dev/bin/neotape-catalog --source spool:./in --list
-build/dev/bin/neotape-catalog --plan home.plan --summary
+# Format entries or per-slice totals:
+neotape-catalog --spool ./in --format list
+neotape-catalog --plan home.plan --format summary
 ```
 
-`neotape-catalog` shows what an archive holds without restoring it. With
-`--source` (repeatable in volume order) it reads the catalog from the start of
-the archive's first volume and stops at the catalog's last frame. With
-`--plan` it formats a plan file that has not been archived yet. If a catalog
-continues onto another volume and all required `--source` volumes are not
-supplied, the command reports an error.
+Reads the leading `ch_catalog` tape file from media (stopping at `END = 1`) or
+reads a local Plan v1 file. Fails if the archive has no leading catalog or any
+catalog frame fails validation. Emits a prominent stderr warning if the archive
+carries a non-zero `base_archive_uid`.
 
-The default output is the catalog bytes, which `neotape-archiver --plan`
-accepts again. `--list` prints slice, kind, size, modification time (UTC
-ISO-8601 `%FT%TZ`), owner/group, and path for each entry; `--summary` prints entry and
-byte totals per slice. `/chdir/` records are not shown.
+Options:
+- `--tape <DEV>` / `--spool <DIR>` (repeatable in volume order) |
+  `-p, --plan <FILE>` (exactly one source mode required).
+- `--format <raw|list|summary>` (default `raw`).
+- `-o, --output <FILE|->` (default `-`).
+- `--metadata-buffer-size <SIZE>` (default `256M`).
+- `-k, --verify-key <FILE.pub>` (repeatable), `--require-signed` (media only).
 
-The tape is left where reading stopped. Foreign tape files ahead of
-the first frame, such as the recovery bundle, are skipped. The command fails
-when the archive has no catalog, when the position is not the start of an
-archive, or when a catalog frame fails validation; output written before such
-a failure is incomplete. Signature options match `neotape-extractor`.
-
-## Extractor / Reader (reading pipeline)
-
-The extractor and reader are a long-running server / short-lived client pair for
-reading NeoTape archives back. The extractor applies the shared validation rules
-from [04-validation.md](../spec/04-validation.md) and reassembles the pax content
-stream:
+## Extractor and Reader (`neotape-extractor`, `neotape-read`)
 
 ```sh
-# Start the extractor server (long-running, validates frames):
-build/dev/bin/neotape-extractor --listen tcp://0.0.0.0:9000 -o output.pax
+# Start the extractor server:
+neotape-extractor --listen tcp://0.0.0.0:9000 -o restore.pax \
+  --catalog-output restored.plan
 
-# Read one volume from tape and feed it to the extractor:
-build/dev/bin/neotape-read --source tape:/dev/nst0 --connect tcp://tapehost:9000
-
-# Read from a spool directory:
-build/dev/bin/neotape-read --source spool:./in --connect tcp://tapehost:9000
+# Feed one volume from tape or spool:
+neotape-read --tape /dev/nst0 --connect tcp://tapehost:9000
+neotape-read --spool ./in --connect unix:///tmp/extractor.sock
 ```
 
-`--metadata-output <file>` additionally writes the archive catalog, which for
-a plan-driven archive is the original plan file. Catalog frames that fail
-their hash are left out with a warning.
+### `neotape-extractor` Options
 
-Normal extraction rejects any missing or damaged content record.
-`--salvage` skips invalid records and relaxes archive-level consistency; the
-output then has gaps and is reported as not fully verified.
+- `-l, --listen <tcp://|unix://>` (required).
+- `-o, --output <FILE|->` (default `-`, writes verified `ch_content` bytes).
+- `--catalog-output <FILE>`: write leading `ch_catalog` payload bytes to a
+  file (omitting damaged frames with a warning under the Advisory Catalog
+  Exception).
+- `-k, --verify-key <FILE.pub>` (repeatable), `--require-signed`.
+- `--salvage`: skip invalid records and relax sequence checks (output is
+  reported as not fully verified).
+- `--debug`.
 
-## Reader (TCP client)
+### `neotape-read` Options
+
+- `--tape <DEV>` | `--spool <DIR>` (exactly one required).
+- `-c, --connect <tcp://|unix://>` (required).
+- `--debug`.
+
+## Inspect (`neotape-inspect`)
 
 ```sh
-# Connect to extractor and read from tape:
-build/dev/bin/neotape-read --source tape:/dev/nst0 --connect tcp://extractor_host:9000
-
-# Connect to extractor and read from spool:
-build/dev/bin/neotape-read --source spool:./in --connect unix:///tmp/extractor.sock
+neotape-inspect --spool ./out
+neotape-inspect --tape /dev/nst0 -k trusted.pub --require-signed
 ```
 
-Reads NeoTape records from a tape device or spool directory and forwards them
-to an extractor server over TCP or Unix-domain socket.  The extractor drives
-the protocol (pull model).  One reader instance handles one volume; when the
-volume is exhausted the reader disconnects and the operator starts a new
-instance for the next volume.
+Reads every record from the current medium position, prints a frame table, and
+enforces the full conformance rules from
+[04-validation.md](../spec/04-validation.md). Skips non-NeoTape prefix records
+(such as a BOT recovery bundle) without reporting an error. Emits a prominent
+stderr warning on non-zero `base_archive_uid`.
 
-## Inspect tool
+Options:
+- `--tape <DEV>` | `--spool <DIR>` (exactly one required).
+- `-k, --verify-key <FILE.pub>` (repeatable), `--require-signed`, `--debug`.
 
-`neotape-inspect` scans a spool directory or tape device and prints a
-human-readable table of every NeoTape frame header with frame hash
-verification status, followed by a compliance report:
+## Scan (`neotape-scan`)
 
 ```sh
-# Inspect a spool directory:
-build/dev/bin/neotape-inspect --source spool:./out
-
-# Inspect a tape device:
-build/dev/bin/neotape-inspect --source tape:/dev/nst0
+neotape-scan --spool ./out
+neotape-scan --tape /dev/nst0 -v
+neotape-scan --spool ./vol1 --spool ./vol2 --resume-output rebuilt.resume
 ```
 
-The compliance report applies the full conformance rules from
-[04-validation.md](../spec/04-validation.md), including per-frame structure and
-integrity, archive identity consistency, sequence continuity, channel ordering,
-and `archive_end` rules.
+Reads only the first NeoTape frame of each tape file, deduplicates archives by
+`archive_uid`, and prints each discovered archive identity. With `-v`, also
+prints every tape file's first frame. With `--resume-output`, scans all records
+from global frame 1 across the ordered volumes to reconstruct a `.resume` file.
 
-Like `neotape-read`, both `neotape-inspect` and `neotape-scan` skip records
-before the first NeoTape magic, such as a BOT recovery bundle, as a
-non-NeoTape prefix. Inspect lists and counts them without reporting an issue;
-scan `-v` names the skipped tapefile.
+Options:
+- `--tape <DEV>` / `--spool <DIR>` (at least one required; multiple volumes
+  require `--resume-output`).
+- `--resume-output <FILE>`.
+- `-v, --verbose`.
 
-## Scan tool
-
-`neotape-scan` reads only the first NeoTape frame from each tapefile in a spool
-directory or tape, deduplicates by `archive_uuid` plus `archive_label`, and
-prints each new archive identity immediately when first seen. With `-v`, it
-also prints every tapefile's first frame and marks whether that frame
-introduced a new archive identity:
+## Raw Tape Dump (`neotape-dump`)
 
 ```sh
-# Summarize archive identities found in a spool:
-build/dev/bin/neotape-scan --source spool:./out
-
-# Also list each tapefile's first frame on tape:
-build/dev/bin/neotape-scan --source tape:/dev/nst0 -v
-```
-
-`-r, --resume-output <file>` additionally writes a
-[resume file](#resume-file) for the archive on the sources. Only this mode
-accepts more than one `--source`; see [Resume file](#resume-file) for the
-rules.
-
-## Dump tool
-
-```sh
-build/dev/bin/neotape-dump --source tape:/dev/nst0 --target spool:./raw-dump -v
+neotape-dump --tape /dev/nst0 --spool ./raw-dump -v
 ```
 
 Copies every physical record from the tape's current position into numerically
-ordered spool files, preserving filemark boundaries. It performs no header
-parsing, hash verification, archive identity checks, or sequence checks. The
-target directory must be empty.
+ordered `NT<file-num>.NTS` spool files, preserving filemark boundaries without
+parsing headers. The destination directory must be empty.
 
-## Signing and verification
+Options:
+- `--tape <DEV>` (required).
+- `--spool <DIR>` (required).
+- `-v, --verbose`.
+
+## Signing and Verification
 
 NeoTape does not generate keypairs. Create one with OpenBSD `signify` or a
-compatible implementation and pass the resulting `.sec` and `.pub` files.
+compatible implementation and pass the resulting `.sec` and `.pub` files:
 
 | Tool | Option | Effect |
-|---|---|---|
-| `neotape-archiver`, `neotape-raw-store` | `--sign-secret-key <file.sec>` | Sign every frame. `--sign-passphrase-file` unlocks an encrypted key. |
-| `neotape-write` | `--verify-pubkey <file.pub>` | Authenticate the source server by challenge-response before touching media, then verify each signed frame before writing it. |
-| `neotape-extractor`, `neotape-inspect`, `neotape-catalog` | `--verify-pubkey <file.pub>` | Verify frame signatures. Without a key, signed frames are used but reported as unverified. |
-| same | `--require-signed` | Reject unsigned or untrusted frames. Needs at least one `--verify-pubkey`. |
+| --- | --- | --- |
+| `neotape-archiver`, `neotape-raw-store` | `-k, --sign-key <FILE.sec>` | Sign every frame; `--sign-passphrase-file` unlocks an encrypted key. |
+| `neotape-write` | `-k, --verify-key <FILE.pub>` | Authenticate server by 104-byte challenge-response (pinning `archive_uid`) before touching media, and verify every signed frame. |
+| `neotape-extractor`, `neotape-inspect`, `neotape-catalog` | `-k, --verify-key <FILE.pub>` | Verify frame signatures. Without a key, signed frames are accepted as unverified. |
+| same | `--require-signed` | Reject unsigned or untrusted frames. Requires at least one `--verify-key`. |
 
 See [08-security.md](../spec/08-security.md) for the trust model.
 
-## Backend locators
-
-Backend locators use `<kind>:<locator>` syntax.  The split occurs at the first
-colon only, so locator paths may contain additional colons.
-
-| Kind | Syntax | Used by |
-|------|--------|---------|
-| `tape:` | `tape:/dev/nst0` | `neotape-write --target`, `neotape-read --source` |
-| `spool:` | `spool:./dir` | `neotape-write --target`, `neotape-read --source` |
-| `null` | `null` | `neotape-write --target` |
-| `tcp:` | `tcp://host:port` | `neotape-archiver --listen`, `neotape-raw-store --listen`, `neotape-extractor --listen`, `neotape-write --source`, `neotape-read --connect` |
-| `unix:` | `unix:///path/socket` | `neotape-archiver --listen`, `neotape-raw-store --listen`, `neotape-extractor --listen`, `neotape-write --source`, `neotape-read --connect` |
-
-Tools that read a `tape:` locator (`neotape-read`, `neotape-inspect`,
-`neotape-scan`, `neotape-dump`, `neotape-catalog`) start at the tape's current
-position and never rewind, before or after reading: an archive need not start
-at BOT. Position the tape first, for example with `mt -f /dev/nst0 rewind`.
-
-Opening a `tape:` locator for reading or writing first requests variable
-block mode (`MTSETBLK 0`), so each record is one physical tape block. A drive
-that refuses it produces a warning and stays in its current mode; it then
-works only if its fixed block size equals every record size used.
-
-## Output conventions
+## Output Conventions
 
 | Stream | Content |
-|--------|---------|
-| stdout | Pure payload bytes (for readers) or structured output (for inspect/plan). |
-| stderr | Diagnostics, progress, warnings, BLAKE3 hash of output. |
-| `/dev/tty` | Interactive prompts for volume change, error resolution. |
+| --- | --- |
+| stdout | Pure payload bytes (readers) or structured output (inspect/scan/catalog/plan). |
+| stderr | Diagnostics, progress, warnings, `base_archive_uid` notices, and BLAKE3 output hashes. |
+| `/dev/tty` | Interactive prompts when required. |
 
-Every diagnostic line starts with the executable name. Default output contains
-only lifecycle events, warnings, errors, and one authoritative completion
-summary per process; connection-local protocol details are debug output.
-Progress display updates are serialized with ordinary diagnostics so an event
-always starts on a fresh line.
+Every diagnostic line starts with the executable name. Default output reports
+lifecycle events, warnings, errors, and one completion summary per process.
+Connection-local protocol details require `--debug`.
 
 Frame counters use explicit names:
 
-- `committed_frames` counts unique frames acknowledged by the writer.
-- `frame_transmissions` counts all frame records sent, including retransmits.
-- `forwarded_frames` counts records sent by one reader invocation.
-- `processed_frames` counts records handled by the extractor, excluding suppressed retries.
+- `committed_frames`: unique frames acknowledged by the writer.
+- `frame_transmissions`: all frame records sent, including retransmits.
+- `forwarded_frames`: records sent by one reader invocation.
+- `processed_frames`: records handled by the extractor, excluding suppressed
+  replays.
 
-While `neotape-write` is active it updates an mbuffer-style status line once
-per second:
+While `neotape-write` runs, it updates a status line once per second:
 
 ```text
 in @   136M/s, out @   133M/s, frames @     33/s, volume      4, slice     21, frame    1107012,   1.4T total, buffer  82% full
 ```
 
-`in` counts bytes that passed frame validation; `out`, `frames`, and the
-volume/slice/frame position advance only after the target operation succeeds.
-`total` is the frame bytes handled by this writer invocation, and `buffer` is
-the queued byte percentage relative to `--output-buffer-size`. The status does
-not estimate physical tape capacity.
-
-Paths in diagnostics and listings keep printable ASCII and well-formed UTF-8
-as they are. A backslash is written as `\\`; control characters, bytes that
-are not valid UTF-8, and code points that reorder or hide text (bidirectional
-controls such as U+202E, zero-width characters, tag characters) are written
-as `\xNN`, so a displayed path cannot be rearranged to look like another.
-Visually similar letters from different scripts are not detected. This escaping affects display only; archived and planned
-pathnames remain byte opaque.
+Paths in diagnostics and listings keep printable ASCII and valid UTF-8 as-is,
+escaping `\`, control bytes, invalid UTF-8 bytes, and text-reordering Unicode
+controls (bidirectional controls, zero-width characters, tag characters) as
+`\xNN`. Archived and planned pathnames remain byte-opaque.

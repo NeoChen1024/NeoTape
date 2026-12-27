@@ -96,7 +96,7 @@ impl TryFrom<u8> for PayloadKind {
 #[repr(u8)]
 pub enum ChannelType {
     Content = 1,
-    Metadata = 2,
+    Catalog = 2,
     ArchiveEnd = 255,
 }
 
@@ -106,7 +106,7 @@ impl TryFrom<u8> for ChannelType {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             1 => Ok(Self::Content),
-            2 => Ok(Self::Metadata),
+            2 => Ok(Self::Catalog),
             255 => Ok(Self::ArchiveEnd),
             other => Err(FormatError::InvalidChannelType(other)),
         }
@@ -232,6 +232,10 @@ pub enum FormatError {
     BaseEqualsArchiveUid,
     #[error("invalid channel_type {0}")]
     InvalidChannelType(u8),
+    #[error("global_frame_seq_num must be >= 1")]
+    ZeroGlobalFrameSeqNum,
+    #[error("invalid sequence field for channel: {0}")]
+    InvalidSequenceForChannel(&'static str),
     #[error("frame_payload_size {actual} exceeds record capacity {max}")]
     PayloadSizeOverflow { actual: usize, max: usize },
     #[error("non-END slice frame has short payload ({actual} < {expected})")]
@@ -367,6 +371,10 @@ fn validate_header_semantics(header: &FrameHeader) -> Result<(), FormatError> {
         ));
     }
 
+    if header.global_frame_seq_num == 0 {
+        return Err(FormatError::ZeroGlobalFrameSeqNum);
+    }
+
     let payload_len = usize::try_from(header.frame_payload_size).expect("u32 fits in usize");
     let max_payload = rec_size - FIXED_HEADER_SIZE;
     if payload_len > max_payload {
@@ -377,7 +385,17 @@ fn validate_header_semantics(header: &FrameHeader) -> Result<(), FormatError> {
     }
 
     match header.channel_type {
-        ChannelType::Content | ChannelType::Metadata => {
+        ChannelType::Content => {
+            if header.slice_seq_num == 0 {
+                return Err(FormatError::InvalidSequenceForChannel(
+                    "ch_content slice_seq_num must be >= 1",
+                ));
+            }
+            if header.channel_frame_seq_num == 0 {
+                return Err(FormatError::InvalidSequenceForChannel(
+                    "ch_content channel_frame_seq_num must be >= 1",
+                ));
+            }
             if !header.is_end() && payload_len != max_payload {
                 return Err(FormatError::ShortNonEndFrame {
                     actual: payload_len,
@@ -385,7 +403,28 @@ fn validate_header_semantics(header: &FrameHeader) -> Result<(), FormatError> {
                 });
             }
             if header.has_sideband() || header.sideband_data.iter().any(|&b| b != 0) {
-                return Err(FormatError::InvalidSidebandForChannel(header.channel_type));
+                return Err(FormatError::InvalidSidebandForChannel(ChannelType::Content));
+            }
+        }
+        ChannelType::Catalog => {
+            if header.slice_seq_num != 0 {
+                return Err(FormatError::InvalidSequenceForChannel(
+                    "ch_catalog slice_seq_num must be 0",
+                ));
+            }
+            if header.channel_frame_seq_num == 0 {
+                return Err(FormatError::InvalidSequenceForChannel(
+                    "ch_catalog channel_frame_seq_num must be >= 1",
+                ));
+            }
+            if !header.is_end() && payload_len != max_payload {
+                return Err(FormatError::ShortNonEndFrame {
+                    actual: payload_len,
+                    expected: max_payload,
+                });
+            }
+            if header.has_sideband() || header.sideband_data.iter().any(|&b| b != 0) {
+                return Err(FormatError::InvalidSidebandForChannel(ChannelType::Catalog));
             }
         }
         ChannelType::ArchiveEnd => {
@@ -393,7 +432,9 @@ fn validate_header_semantics(header: &FrameHeader) -> Result<(), FormatError> {
                 return Err(FormatError::InvalidArchiveEnd("END flag must be 1"));
             }
             if !header.has_sideband() {
-                return Err(FormatError::InvalidSidebandForChannel(ChannelType::ArchiveEnd));
+                return Err(FormatError::InvalidSidebandForChannel(
+                    ChannelType::ArchiveEnd,
+                ));
             }
             if header.slice_seq_num != 0 {
                 return Err(FormatError::InvalidArchiveEnd("slice_seq_num must be 0"));
@@ -755,12 +796,12 @@ pub fn default_header_template(
         base_archive_uid,
         created_utc,
         volume_seq_num: 1,
-        slice_seq_num: 0,
+        slice_seq_num: 1,
         channel_type: ChannelType::Content,
         frame_payload_size: 0,
         flags: 0,
-        global_frame_seq_num: 0,
-        channel_frame_seq_num: 0,
+        global_frame_seq_num: 1,
+        channel_frame_seq_num: 1,
         sideband_data: [0u8; SIDEBAND_SIZE],
         signature: [0u8; SIGNATURE_SIZE],
         frame_hash: [0u8; HASH_SIZE],

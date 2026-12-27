@@ -1,7 +1,7 @@
 //! Shared frame, sequence, replay, signature, and `archive_end` conformance validator
 //! (`docs/spec/04-validation.md`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use thiserror::Error;
 
@@ -17,10 +17,10 @@ use crate::signature::{TrustedKeyRing, signature_key_id, verify_frame_hash_signa
 /// Validation operating mode (`04-validation.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationMode {
-    /// Strict conformance validation (e.g. `neotape-inspect`, writing pipeline).
+    /// Strict conformance validation (such as `neotape-inspect` and the writing pipeline).
     Normal,
-    /// Normal restore mode permitting the Advisory Metadata Exception for damaged
-    /// `ch_metadata` frames when no trusted-key check fails.
+    /// Normal restore mode permitting the Advisory Catalog Exception for damaged
+    /// `ch_catalog` frames when no trusted-key check fails.
     Restore,
     /// Best-effort recovery mode: keeps frame-level integrity and signature policy,
     /// relaxes archive identity and sequence continuity.
@@ -34,7 +34,7 @@ pub enum SignaturePolicy {
     IntegrityOnly,
     /// Verify every signed frame against `TrustedKeyRing`; unsigned frames allowed.
     Verify(TrustedKeyRing),
-    /// Require every frame (including `ch_metadata` and `archive_end`) to be signed and valid.
+    /// Require every frame (including `ch_catalog` and `archive_end`) to be signed and valid.
     RequireSigned(TrustedKeyRing),
 }
 
@@ -72,8 +72,8 @@ pub enum FrameDecision {
         signature_status: SignatureStatus,
         warnings: Vec<String>,
     },
-    /// Restore-mode Advisory Metadata Exception downgraded a `ch_metadata` integrity failure.
-    AdvisoryMetadataDropped {
+    /// Restore-mode Advisory Catalog Exception downgraded a `ch_catalog` integrity failure.
+    AdvisoryCatalogDropped {
         header: FrameHeader,
         warning: String,
     },
@@ -94,18 +94,12 @@ pub enum ValidationError {
     Sequence(String),
     #[error("replay verification failed: {0}")]
     Replay(String),
-    #[error("slice/channel ordering error: {0}")]
+    #[error("stream/channel ordering error: {0}")]
     ChannelOrdering(String),
     #[error("archive_end validation failed: {0}")]
     ArchiveEnd(String),
     #[error("invalid validator configuration: {0}")]
     Configuration(String),
-}
-
-#[derive(Debug, Clone)]
-struct ChannelState {
-    next_seq: u64,
-    ended: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,9 +113,15 @@ struct ArchiveIdentity {
     uid: [u8; 32],
 }
 
+/// Non-interleaved archive stream phase: optional leading `ch_catalog`, then `ch_content`
+/// slices `1..=K`, then `archive_end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArchiveLifecycle {
-    Open,
+enum ArchivePhase {
+    Start,
+    InCatalog { next_ch_seq: u64 },
+    AfterCatalog,
+    InContent { slice: u64, next_ch_seq: u64 },
+    AfterContent { last_slice: u64 },
     Closed,
 }
 
@@ -142,20 +142,18 @@ pub struct FrameValidator {
     identity: Option<ArchiveIdentity>,
 
     next_global_seq: u64,
-    current_slice: Option<u64>,
-    slice_channels: HashMap<ChannelType, ChannelState>,
+    phase: ArchivePhase,
 
     total_content_bytes: u64,
     digest_chain: Hash,
-    had_advisory_metadata_failure: bool,
-    lifecycle: ArchiveLifecycle,
+    had_advisory_catalog_failure: bool,
 
     replay_window: VecDeque<(u64, Hash)>,
     active_replay: Option<ActiveReplay>,
 }
 
 impl FrameValidator {
-    /// Create a validator starting from frame 0 of a stream.
+    /// Create a validator starting from frame 1 of an archive stream.
     pub fn new(
         mode: ValidationMode,
         sig_policy: SignaturePolicy,
@@ -173,13 +171,11 @@ impl FrameValidator {
             origin: StreamOrigin::FromStart,
             pinned_uid: None,
             identity: None,
-            next_global_seq: 0,
-            current_slice: None,
-            slice_channels: HashMap::new(),
+            next_global_seq: 1,
+            phase: ArchivePhase::Start,
             total_content_bytes: 0,
             digest_chain: [0u8; 32],
-            had_advisory_metadata_failure: false,
-            lifecycle: ArchiveLifecycle::Open,
+            had_advisory_catalog_failure: false,
             replay_window: VecDeque::with_capacity(
                 usize::try_from(MAX_REPLAY_WINDOW).expect("1024 fits in usize"),
             ),
@@ -188,7 +184,7 @@ impl FrameValidator {
     }
 
     /// Create a mid-archive validator (for continuation-volume writers that do not see
-    /// `global_frame_seq_num = 0`). Frame-local `archive_end` rules are still enforced
+    /// `global_frame_seq_num = 1`). Frame-local `archive_end` rules are still enforced
     /// without claiming whole-archive summary verification.
     pub fn new_mid_archive(
         mode: ValidationMode,
@@ -201,7 +197,7 @@ impl FrameValidator {
 
     #[must_use]
     pub fn archive_closed(&self) -> bool {
-        self.lifecycle == ArchiveLifecycle::Closed
+        self.phase == ArchivePhase::Closed
     }
 
     #[must_use]
@@ -212,6 +208,18 @@ impl FrameValidator {
     #[must_use]
     pub fn next_global_seq(&self) -> u64 {
         self.next_global_seq
+    }
+
+    #[must_use]
+    pub fn current_slice(&self) -> Option<u64> {
+        match self.phase {
+            ArchivePhase::InContent { slice, .. }
+            | ArchivePhase::AfterContent { last_slice: slice } => Some(slice),
+            ArchivePhase::Start
+            | ArchivePhase::InCatalog { .. }
+            | ArchivePhase::AfterCatalog
+            | ArchivePhase::Closed => None,
+        }
     }
 
     #[must_use]
@@ -230,28 +238,29 @@ impl FrameValidator {
         self.pinned_uid = Some(uid);
     }
 
-    /// Confirm that every open channel in the active slice reached `END = 1`.
-    pub fn check_current_slice_complete(&self) -> Result<(), ValidationError> {
-        let slice = self.current_slice.unwrap_or(0);
-        for (ch, state) in &self.slice_channels {
-            if !state.ended {
-                return Err(ValidationError::ChannelOrdering(format!(
-                    "slice {slice} channel {ch:?} did not reach END"
-                )));
-            }
+    /// Confirm that any active `ch_catalog` stream or `ch_content` slice reached `END = 1`.
+    pub fn check_current_stream_complete(&self) -> Result<(), ValidationError> {
+        match self.phase {
+            ArchivePhase::InCatalog { .. } => Err(ValidationError::ChannelOrdering(
+                "ch_catalog stream did not reach END".to_owned(),
+            )),
+            ArchivePhase::InContent { slice, .. } => Err(ValidationError::ChannelOrdering(
+                format!("slice {slice} ch_content did not reach END"),
+            )),
+            ArchivePhase::Start
+            | ArchivePhase::AfterCatalog
+            | ArchivePhase::AfterContent { .. }
+            | ArchivePhase::Closed => Ok(()),
         }
-        Ok(())
     }
 
     fn reset_for_new_archive(&mut self) {
         self.identity = None;
-        self.next_global_seq = 0;
-        self.current_slice = None;
-        self.slice_channels.clear();
+        self.next_global_seq = 1;
+        self.phase = ArchivePhase::Start;
         self.total_content_bytes = 0;
         self.digest_chain = [0u8; 32];
-        self.had_advisory_metadata_failure = false;
-        self.lifecycle = ArchiveLifecycle::Open;
+        self.had_advisory_catalog_failure = false;
         self.replay_window.clear();
         self.active_replay = None;
         self.origin = StreamOrigin::FromStart;
@@ -332,20 +341,20 @@ impl FrameValidator {
             } else {
                 FormatError::NonZeroPayloadPadding
             };
-            // Advisory Metadata Exception applies ONLY in Restore mode for unambiguously
-            // identified ch_metadata frames when no trusted-key check is bypassed.
+            // Advisory Catalog Exception applies ONLY in Restore mode for unambiguously
+            // identified ch_catalog frames when no trusted-key check is bypassed.
             if self.mode == ValidationMode::Restore
-                && header.channel_type == ChannelType::Metadata
+                && header.channel_type == ChannelType::Catalog
                 && !(header.is_signed() && self.sig_policy.keyring().is_some())
                 && !self.sig_policy.requires_signed()
-                && self.can_accept_advisory_metadata_drop(&header, record)?
+                && self.can_accept_advisory_catalog_drop(&header, record)?
             {
                 let prefix = extract_archive_prefix(record)?;
-                self.advance_logical_state_for_dropped_metadata(&header, prefix, logical_hash)?;
-                return Ok(FrameDecision::AdvisoryMetadataDropped {
+                self.advance_logical_state_for_dropped_catalog(&header, prefix, logical_hash)?;
+                return Ok(FrameDecision::AdvisoryCatalogDropped {
                     header,
                     warning: format!(
-                        "downgraded advisory ch_metadata integrity failure ({reason}) and dropped payload"
+                        "downgraded advisory ch_catalog integrity failure ({reason}) and dropped payload"
                     ),
                 });
             }
@@ -367,7 +376,7 @@ impl FrameValidator {
             return Ok(is_replay_decision);
         }
 
-        // Step 5: Logical sequence, slice/channel ordering, and archive_end checks.
+        // Step 5: Logical sequence, stream ordering, and archive_end checks.
         self.advance_logical_frame(&header, logical_hash, &mut warnings)?;
 
         Ok(FrameDecision::Accepted {
@@ -445,12 +454,12 @@ impl FrameValidator {
         }
     }
 
-    fn can_accept_advisory_metadata_drop(
+    fn can_accept_advisory_catalog_drop(
         &self,
         header: &FrameHeader,
         record: &[u8],
     ) -> Result<bool, ValidationError> {
-        if self.lifecycle == ArchiveLifecycle::Closed || self.active_replay.is_some() {
+        if self.phase == ArchivePhase::Closed || self.active_replay.is_some() {
             return Ok(false);
         }
         let prefix = extract_archive_prefix(record)?;
@@ -458,15 +467,27 @@ impl FrameValidator {
             if prefix != ident.prefix || header.global_frame_seq_num != self.next_global_seq {
                 return Ok(false);
             }
-        } else if self.origin == StreamOrigin::FromStart
-            && (header.global_frame_seq_num != 0 || header.slice_seq_num != 0)
-        {
-            return Ok(false);
+            match self.phase {
+                ArchivePhase::InCatalog { next_ch_seq }
+                    if header.channel_frame_seq_num == next_ch_seq => {}
+                _ => return Ok(false),
+            }
+        } else {
+            if let Some(pinned) = self.pinned_uid
+                && pinned != header.archive_uid
+            {
+                return Ok(false);
+            }
+            if self.origin == StreamOrigin::FromStart
+                && (header.global_frame_seq_num != 1 || header.channel_frame_seq_num != 1)
+            {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
 
-    fn advance_logical_state_for_dropped_metadata(
+    fn advance_logical_state_for_dropped_catalog(
         &mut self,
         header: &FrameHeader,
         prefix: ArchivePrefix,
@@ -474,7 +495,7 @@ impl FrameValidator {
     ) -> Result<(), ValidationError> {
         let mut dummy_warnings = Vec::new();
         self.check_or_init_identity(header, prefix, &mut dummy_warnings)?;
-        self.had_advisory_metadata_failure = true;
+        self.had_advisory_catalog_failure = true;
         self.advance_logical_frame(header, logical_hash, &mut dummy_warnings)
     }
 
@@ -484,26 +505,35 @@ impl FrameValidator {
         prefix: ArchivePrefix,
         warnings: &mut Vec<String>,
     ) -> Result<(), ValidationError> {
-        if self.lifecycle == ArchiveLifecycle::Closed {
+        if self.phase == ArchivePhase::Closed {
             if self
                 .identity
                 .as_ref()
                 .is_some_and(|id| id.uid == header.archive_uid)
             {
-                if header.channel_type == ChannelType::ArchiveEnd
-                    && header.global_frame_seq_num + 1 == self.next_global_seq
-                {
+                if header.global_frame_seq_num < self.next_global_seq {
                     return Ok(());
                 }
                 return Err(ValidationError::ArchiveEnd(
                     "new logical frame for already-closed archive_uid".to_owned(),
                 ));
             }
-            if header.global_frame_seq_num != 0
-                || (header.channel_type != ChannelType::ArchiveEnd && header.slice_seq_num != 0)
-            {
+            if self.active_replay.is_some() {
+                return Err(ValidationError::Replay(
+                    "incomplete replay suffix before new archive".to_owned(),
+                ));
+            }
+            let valid_start = header.global_frame_seq_num == 1
+                && match header.channel_type {
+                    ChannelType::Catalog => header.channel_frame_seq_num == 1,
+                    ChannelType::Content => {
+                        header.slice_seq_num == 1 && header.channel_frame_seq_num == 1
+                    }
+                    ChannelType::ArchiveEnd => true,
+                };
+            if !valid_start {
                 return Err(ValidationError::Sequence(
-                    "new archive after archive_end must start at global_seq=0, slice_seq=0"
+                    "new archive after archive_end must start at global_seq=1 with valid initial stream sequence"
                         .to_owned(),
                 ));
             }
@@ -530,9 +560,9 @@ impl FrameValidator {
         }
 
         if self.origin == StreamOrigin::FromStart {
-            if header.global_frame_seq_num != 0 {
+            if header.global_frame_seq_num != 1 {
                 return Err(ValidationError::Sequence(format!(
-                    "archive must start at global_frame_seq_num=0, got {}",
+                    "archive must start at global_frame_seq_num=1, got {}",
                     header.global_frame_seq_num
                 )));
             }
@@ -628,69 +658,154 @@ impl FrameValidator {
         Ok(None)
     }
 
-    fn validate_slice_frame(
+    fn validate_catalog_frame(
         &mut self,
         header: &FrameHeader,
         logical_hash: Hash,
     ) -> Result<(), ValidationError> {
         let from_start = self.origin == StreamOrigin::FromStart;
-        match self.current_slice {
-            None => {
-                if from_start && header.slice_seq_num != 0 {
+        match self.phase {
+            ArchivePhase::Start => {
+                if from_start && header.channel_frame_seq_num != 1 {
                     return Err(ValidationError::Sequence(format!(
-                        "first slice must be slice_seq_num=0, got {}",
-                        header.slice_seq_num
+                        "first ch_catalog frame must have channel_frame_seq_num=1, got {}",
+                        header.channel_frame_seq_num
                     )));
                 }
-                self.current_slice = Some(header.slice_seq_num);
+                self.phase = if header.is_end() {
+                    ArchivePhase::AfterCatalog
+                } else {
+                    ArchivePhase::InCatalog {
+                        next_ch_seq: header.channel_frame_seq_num + 1,
+                    }
+                };
             }
-            Some(cur) if header.slice_seq_num != cur => {
-                if header.slice_seq_num != cur + 1 {
+            ArchivePhase::InCatalog { next_ch_seq } => {
+                if header.channel_frame_seq_num != next_ch_seq {
                     return Err(ValidationError::Sequence(format!(
-                        "slice_seq_num jump from {cur} to {}",
-                        header.slice_seq_num
+                        "ch_catalog channel_frame_seq_num mismatch: expected {next_ch_seq}, got {}",
+                        header.channel_frame_seq_num
                     )));
                 }
-                self.check_current_slice_complete()?;
-                self.slice_channels.clear();
-                self.current_slice = Some(header.slice_seq_num);
+                self.phase = if header.is_end() {
+                    ArchivePhase::AfterCatalog
+                } else {
+                    ArchivePhase::InCatalog {
+                        next_ch_seq: next_ch_seq + 1,
+                    }
+                };
             }
-            Some(_) => {}
+            ArchivePhase::AfterCatalog => {
+                return Err(ValidationError::ChannelOrdering(
+                    "ch_catalog frame received after END".to_owned(),
+                ));
+            }
+            ArchivePhase::InContent { .. } | ArchivePhase::AfterContent { .. } => {
+                return Err(ValidationError::ChannelOrdering(
+                    "ch_catalog is only permitted before content slices".to_owned(),
+                ));
+            }
+            ArchivePhase::Closed => {
+                return Err(ValidationError::ArchiveEnd(
+                    "ch_catalog received after archive_end".to_owned(),
+                ));
+            }
+        }
+        self.digest_chain = chain_archive_digest_step(&self.digest_chain, &logical_hash);
+        Ok(())
+    }
+
+    fn next_content_phase(slice: u64, ch_seq: u64, is_end: bool) -> ArchivePhase {
+        if is_end {
+            ArchivePhase::AfterContent { last_slice: slice }
+        } else {
+            ArchivePhase::InContent {
+                slice,
+                next_ch_seq: ch_seq + 1,
+            }
+        }
+    }
+
+    fn validate_content_frame(
+        &mut self,
+        header: &FrameHeader,
+        logical_hash: Hash,
+    ) -> Result<(), ValidationError> {
+        let from_start = self.origin == StreamOrigin::FromStart;
+        let (slice, ch_seq, is_end) = (
+            header.slice_seq_num,
+            header.channel_frame_seq_num,
+            header.is_end(),
+        );
+        match self.phase {
+            ArchivePhase::Start => {
+                if from_start && (slice != 1 || ch_seq != 1) {
+                    return Err(ValidationError::Sequence(format!(
+                        "first ch_content frame must be slice=1, channel_frame_seq=1, got slice={slice}, ch_seq={ch_seq}"
+                    )));
+                }
+                self.phase = Self::next_content_phase(slice, ch_seq, is_end);
+            }
+            ArchivePhase::InCatalog { .. } => {
+                return Err(ValidationError::ChannelOrdering(
+                    "ch_catalog did not reach END before ch_content".to_owned(),
+                ));
+            }
+            ArchivePhase::AfterCatalog => {
+                if slice != 1 || ch_seq != 1 {
+                    return Err(ValidationError::Sequence(format!(
+                        "first ch_content slice after catalog must start at slice=1, channel_frame_seq=1, got slice={slice}, ch_seq={ch_seq}"
+                    )));
+                }
+                self.phase = Self::next_content_phase(1, 1, is_end);
+            }
+            ArchivePhase::InContent {
+                slice: cur_slice,
+                next_ch_seq,
+            } => {
+                if slice != cur_slice {
+                    return Err(ValidationError::ChannelOrdering(format!(
+                        "slice {cur_slice} ch_content did not reach END before slice {slice}"
+                    )));
+                }
+                if ch_seq != next_ch_seq {
+                    return Err(ValidationError::Sequence(format!(
+                        "channel_frame_seq_num mismatch in slice {cur_slice}: expected {next_ch_seq}, got {ch_seq}"
+                    )));
+                }
+                self.phase = Self::next_content_phase(cur_slice, ch_seq, is_end);
+            }
+            ArchivePhase::AfterContent { last_slice } => {
+                if slice == last_slice {
+                    return Err(ValidationError::ChannelOrdering(format!(
+                        "ch_content frame after END in slice {last_slice}"
+                    )));
+                }
+                if slice != last_slice + 1 {
+                    return Err(ValidationError::Sequence(format!(
+                        "slice_seq_num jump from {last_slice} to {slice}"
+                    )));
+                }
+                if ch_seq != 1 {
+                    return Err(ValidationError::Sequence(format!(
+                        "new slice {slice} must start at channel_frame_seq_num=1, got {ch_seq}"
+                    )));
+                }
+                self.phase = Self::next_content_phase(slice, 1, is_end);
+            }
+            ArchivePhase::Closed => {
+                return Err(ValidationError::ArchiveEnd(
+                    "ch_content received after archive_end".to_owned(),
+                ));
+            }
         }
 
-        let slice = self.current_slice.expect("slice initialized above");
-        let ch = header.channel_type;
-        let state = self.slice_channels.entry(ch).or_insert(ChannelState {
-            next_seq: if from_start || header.channel_frame_seq_num == 0 {
-                0
-            } else {
-                header.channel_frame_seq_num
-            },
-            ended: false,
-        });
-        if state.ended {
-            return Err(ValidationError::ChannelOrdering(format!(
-                "frame after END for slice {slice} channel {ch:?}"
-            )));
-        }
-        if header.channel_frame_seq_num != state.next_seq {
-            return Err(ValidationError::Sequence(format!(
-                "channel_frame_seq_num mismatch in slice {slice} {ch:?}: expected {}, got {}",
-                state.next_seq, header.channel_frame_seq_num
-            )));
-        }
-        state.next_seq += 1;
-        if header.is_end() {
-            state.ended = true;
-        }
-        if ch == ChannelType::Content {
-            self.total_content_bytes = self
-                .total_content_bytes
-                .checked_add(u64::from(header.frame_payload_size))
-                .ok_or_else(|| {
-                    ValidationError::ArchiveEnd("total_content_bytes overflow".to_owned())
-                })?;
-        }
+        self.total_content_bytes = self
+            .total_content_bytes
+            .checked_add(u64::from(header.frame_payload_size))
+            .ok_or_else(|| {
+                ValidationError::ArchiveEnd("total_content_bytes overflow".to_owned())
+            })?;
         self.digest_chain = chain_archive_digest_step(&self.digest_chain, &logical_hash);
         Ok(())
     }
@@ -700,10 +815,16 @@ impl FrameValidator {
         header: &FrameHeader,
         warnings: &mut Vec<String>,
     ) -> Result<(), ValidationError> {
-        self.check_current_slice_complete()?;
+        self.check_current_stream_complete()?;
         let sb = ArchiveEndSideband::decode(&header.sideband_data)?;
         if self.origin == StreamOrigin::FromStart {
-            let expected_slices = self.current_slice.map_or(0, |s| s + 1);
+            let expected_slices = match self.phase {
+                ArchivePhase::Start | ArchivePhase::AfterCatalog => 0,
+                ArchivePhase::AfterContent { last_slice } => last_slice,
+                ArchivePhase::InCatalog { .. }
+                | ArchivePhase::InContent { .. }
+                | ArchivePhase::Closed => unreachable!("checked complete and not closed"),
+            };
             if sb.total_slices != expected_slices {
                 return Err(ValidationError::ArchiveEnd(format!(
                     "total_slices mismatch: header has {}, observed {expected_slices}",
@@ -717,9 +838,9 @@ impl FrameValidator {
                 )));
             }
             if sb.archive_digest != self.digest_chain {
-                if self.had_advisory_metadata_failure && self.mode == ValidationMode::Restore {
+                if self.had_advisory_catalog_failure && self.mode == ValidationMode::Restore {
                     warnings.push(
-                        "archive_digest mismatch downgraded to warning due to earlier advisory ch_metadata failure"
+                        "archive_digest mismatch downgraded to warning due to earlier advisory ch_catalog failure"
                             .to_owned(),
                     );
                 } else {
@@ -729,7 +850,7 @@ impl FrameValidator {
                 }
             }
         }
-        self.lifecycle = ArchiveLifecycle::Closed;
+        self.phase = ArchivePhase::Closed;
         Ok(())
     }
 
@@ -746,12 +867,9 @@ impl FrameValidator {
             )));
         }
         match header.channel_type {
-            ChannelType::Content | ChannelType::Metadata => {
-                self.validate_slice_frame(header, logical_hash)?;
-            }
-            ChannelType::ArchiveEnd => {
-                self.validate_archive_end_frame(header, warnings)?;
-            }
+            ChannelType::Catalog => self.validate_catalog_frame(header, logical_hash)?,
+            ChannelType::Content => self.validate_content_frame(header, logical_hash)?,
+            ChannelType::ArchiveEnd => self.validate_archive_end_frame(header, warnings)?,
         }
         self.record_replay_hash(header.global_frame_seq_num, logical_hash);
         self.next_global_seq += 1;

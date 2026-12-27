@@ -32,9 +32,9 @@ A future Plan v2 specification and companion restore tooling can build on
   (`/meta/<mode>/<mtime>/<uid>/<uname>/<gid>/<gname>/<filepath>\0\n`) emitted
   only when `size` and `mtime` are unchanged or `<blake3>` confirms identical
   file contents.
-- Disabling the Advisory Metadata Exception ([04-validation.md](04-validation.md))
+- Disabling the Advisory Catalog Exception ([04-validation.md](04-validation.md))
   when `base_archive_uid != 0` and exact snapshot restoration is requested,
-  because losing `/delete/` or `/meta/` in `ch_metadata` affects restore
+  because losing `/delete/` or `/meta/` in `ch_catalog` affects restore
   accuracy (emergency `ch_content` extraction still recovers all added and
   modified files).
 - Bounded-memory external-sort / merge-diff planning against large base plans
@@ -80,14 +80,13 @@ not planned.
 ## Additional Channel Types
 
 Values `0` and `3`–`254` in `channel_type` remain reserved for future channel
-allocations. Because channels within a slice may interleave freely, a new
-channel only needs to define its payload, completion rules, and interaction with
-existing channels.
+allocations. A new channel defines its stream position, payload format,
+completion rules, and tape-file boundaries.
 
-## Sideband Data Area for Slice Channels
+## Sideband Data Area for Non-End Channels
 
 In `header_version = 1`, `sideband_data` (`280..408`) is used by `archive_end`
-and stays zero (`SIDEBAND = 0`) on `ch_content` and `ch_metadata`. Future
+and stays zero (`SIDEBAND = 0`) on `ch_content` and `ch_catalog`. Future
 channels or header versions may define channel-specific sideband structures.
 
 ## Multiple Catalog Replicas
@@ -105,4 +104,4 @@ more data. Open questions include:
 - Separating intentional reopen from accidental overwrite.
 - Updating `archive_end` sideband commitments (`total_slices`,
   `total_content_bytes`, `archive_digest`) and multi-archive media.
-- Superseding the slice 0 catalog.
+- Superseding the leading `ch_catalog` stream.

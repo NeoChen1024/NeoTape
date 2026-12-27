@@ -49,8 +49,13 @@ For every received frame record, the validator MUST verify:
 - Record length equals `volume_block_size_kib * 1024`
 - `volume_block_size_kib` is within `4..=8192`
 - `frame_payload_size <= (volume_block_size_kib * 1024) - 512`
-- Every `ch_content` or `ch_metadata` frame with `END = 0` uses full payload
+- Every `ch_content` or `ch_catalog` frame with `END = 0` uses full payload
   capacity (`frame_payload_size = (volume_block_size_kib * 1024) - 512`)
+- `global_frame_seq_num` is non-zero (`>= 1`)
+- `slice_seq_num` is `>= 1` for `ch_content`, and `0` for `ch_catalog` and
+  `archive_end`
+- `channel_frame_seq_num` is `>= 1` for `ch_content` and `ch_catalog`, and `0`
+  for `archive_end`
 - `archive_uid` is not 32 zero bytes
 - `base_archive_uid` does not equal `archive_uid`
 - `archive_name` ends with a NUL byte at or before offset 79, has valid UTF-8
@@ -69,7 +74,7 @@ Specifically:
 
 - Unknown `channel_type` or `payload_kind` values MUST be rejected in normal
   mode.
-- For `ch_content` and `ch_metadata`, `SIDEBAND` MUST be `0` and all 128 bytes
+- For `ch_content` and `ch_catalog`, `SIDEBAND` MUST be `0` and all 128 bytes
   of `sideband_data` MUST be zero.
 - For `archive_end`, `SIDEBAND` MUST be `1` and `_sideband_reserved` (bytes
   `48..128` of `sideband_data`) MUST be zero.
@@ -81,7 +86,7 @@ signature. Signature verification does not replace frame integrity checking.
 
 In every signature mode, `SIGNED = 0` requires all 72 bytes of `signature` to
 be zero. Readers MUST reject non-zero signature bytes when `SIGNED = 0`,
-including on advisory `ch_metadata` frames.
+including on advisory `ch_catalog` frames.
 
 ### Integrity-Only Mode
 
@@ -109,9 +114,9 @@ When one or more trusted public keys are configured:
 ### Require-Signed Mode
 
 Require-signed mode MUST NOT run without at least one trusted public key. Every
-frame—including `ch_metadata`, `ch_content`, and `archive_end`—MUST set
+frame—including `ch_catalog`, `ch_content`, and `archive_end`—MUST set
 `SIGNED = 1` and verify against a configured trusted key. Readers MUST reject
-unsigned frames. Advisory metadata handling MUST NOT bypass this check.
+unsigned frames. Advisory catalog handling MUST NOT bypass this check.
 
 ## Archive Identity Validation
 
@@ -141,12 +146,14 @@ These rules govern the logical frame stream after verified replay suppression.
 Only explicit salvage mode may skip missing frames. Within one archive, the
 validator MUST enforce:
 
-- `global_frame_seq_num` starts at `0` and increments by `1` without gaps
+- `global_frame_seq_num` starts at `1` and increments by `1` without gaps
   across all logical frames, including `archive_end`.
-- `slice_seq_num` starts at `0`, stays constant within a slice, and increments
-  by `1` at each new slice.
-- `channel_frame_seq_num` starts at `0` and increments by `1` within each
-  `(slice_seq_num, channel_type)` stream.
+- Optional leading `ch_catalog` carries `slice_seq_num = 0` and
+  `channel_frame_seq_num` starting at `1` and incrementing by `1`.
+- Each `ch_content` slice starts at `slice_seq_num = 1`, stays constant within
+  the slice, increments by `1` at each new slice, and carries
+  `channel_frame_seq_num` starting at `1` and incrementing by `1` within that
+  slice.
 
 Volume boundaries do not reset any sequence number.
 
@@ -191,31 +198,33 @@ assume equivalence.
 An equivalent replay of `archive_end` does not reopen the archive. Readers
 SHOULD report accepted replays separately from errors.
 
-## Slice and Channel Ordering
+## Stream and Channel Ordering
 
-Within each slice of an intact logical stream:
+Within an intact logical archive stream:
 
-- Each channel forms at most one stream, tracked independently by its
-  `channel_frame_seq_num` and `END` state.
-- `ch_metadata` and `ch_content` frames may interleave in any order.
-  Interleaving does not reset `channel_frame_seq_num` for either channel.
+- Channels NEVER interleave.
+- At most one `ch_catalog` stream may appear, and only before the first
+  `ch_content` slice. Any `ch_catalog` frame after `ch_content` starts MUST be
+  rejected.
+- Before a `ch_content` slice starts, any preceding `ch_catalog` stream or
+  preceding `ch_content` slice MUST have reached `END = 1`.
 
 ## `END` Flag Rules
 
 These rules apply to the logical stream after replay removal.
 
-- `channel_frame_seq_num = 0`, `END = 0`: first frame of a multi-frame channel
-  stream.
-- `channel_frame_seq_num = 0`, `END = 1`: single-frame channel stream.
-- `channel_frame_seq_num > 0`, `END = 1`: final frame of a multi-frame channel
-  stream.
+- `channel_frame_seq_num = 1`, `END = 0`: first frame of a multi-frame stream.
+- `channel_frame_seq_num = 1`, `END = 1`: single-frame stream.
+- `channel_frame_seq_num > 1`, `END = 0`: continuation frame.
+- `channel_frame_seq_num > 1`, `END = 1`: final frame of a multi-frame stream.
 
-For every channel present in a slice:
+For the leading `ch_catalog` stream (if present) and for every `ch_content`
+slice:
 
-- The channel MUST have exactly one frame with `END = 1`.
-- No later frame for `(slice_seq_num, channel_type)` may follow `END = 1`.
-- Before starting a new slice, accepting `archive_end`, or completing the
-  stream, every channel present in the current slice MUST reach `END = 1`.
+- The stream MUST have exactly one frame with `END = 1`.
+- No later frame for that stream may follow `END = 1`.
+- Before starting the next stream, accepting `archive_end`, or completing the
+  archive, the active stream MUST reach `END = 1`.
 
 ## `archive_end` Validation
 
@@ -229,21 +238,22 @@ A conforming validator MUST verify that an `archive_end` frame has:
 - `frame_payload_size = 0`
 - `_sideband_reserved` (`sideband_data[48..128]`) all zero
 
-Before accepting `archive_end`, the validator MUST confirm that every channel
-present in the preceding slice reached `END = 1`.
+Before accepting `archive_end`, the validator MUST confirm that any preceding
+`ch_catalog` stream or `ch_content` slice reached `END = 1`.
 
 If the validator observed the logical archive stream continuously from
-`global_frame_seq_num = 0`, it MUST verify all `sideband_data` summary fields
+`global_frame_seq_num = 1`, it MUST verify all `sideband_data` summary fields
 ([02-frame-header.md](02-frame-header.md#sideband_data)):
 
-- `total_slices` equals `0` if no slice preceded `archive_end`, or
-  `last_slice_seq_num + 1` otherwise.
+- `total_slices` equals `0` if no `ch_content` slice preceded `archive_end`, or
+  `last_slice_seq_num` otherwise.
 - `total_content_bytes` equals the sum of `frame_payload_size` across all
   unique accepted `ch_content` frames.
-- `archive_digest` equals `chain[N]` over the `N = global_frame_seq_num` unique
-  logical frames preceding `archive_end`, where `chain[0]` is 32 zero bytes and
+- `archive_digest` equals `chain[N]` over the `N = global_frame_seq_num - 1`
+  unique logical frames (`1..=N`) preceding `archive_end`, where `chain[0]` is
+  32 zero bytes and
   `chain[i+1] = BLAKE3("NeoTape-chain\0" || chain[i] || logical_frame_hash[i])`
-  (subject only to the advisory metadata exception below).
+  (subject only to the advisory catalog exception below).
 
 A validator seeded mid-archive (such as a continuation-volume writer) MUST
 enforce the frame-local `archive_end` rules above without claiming
@@ -252,24 +262,27 @@ whole-archive summary verification.
 Each cleanly completed archive contains exactly one logical `archive_end`. Once
 accepted, that archive context is closed:
 
-- Any later new logical frame with the same `archive_uid` MUST be rejected.
+- Any later new logical frame with the same `archive_uid` MUST be rejected
+  (verified replays within the replay window remain allowed).
 - A later frame MAY start a new archive only with a different `archive_uid`,
-  `global_frame_seq_num = 0`, and `slice_seq_num = 0`.
+  `global_frame_seq_num = 1`, and valid starting stream fields (`ch_catalog`
+  with `slice_seq_num = 0, channel_frame_seq_num = 1`, `ch_content` with
+  `slice_seq_num = 1, channel_frame_seq_num = 1`, or `archive_end`).
 
-## Advisory Metadata Exception
+## Advisory Catalog Exception
 
-`ch_metadata` is advisory in normal restore mode.
+`ch_catalog` is advisory in normal restore mode.
 
-Once a frame is unambiguously identified as `ch_metadata`, a restore-mode
-reader or extractor MAY downgrade a metadata-only integrity failure to a
+Once a frame is unambiguously identified as `ch_catalog`, a restore-mode
+reader or extractor MAY downgrade a catalog-only integrity failure to a
 warning if record framing, header parsing, archive identity, and sequence
 continuity all remain intact.
 
-When this exception fires, the tool SHOULD warn, drop the damaged metadata
+When this exception fires, the tool SHOULD warn, drop the damaged catalog
 payload, and continue. On `archive_end`, `total_slices` and
 `total_content_bytes` MUST still match; an `archive_digest` mismatch caused by
-that damaged `ch_metadata` frame MAY likewise be downgraded to a warning. If no
-`ch_metadata` integrity failure occurred earlier, an `archive_digest` mismatch
+that damaged `ch_catalog` frame MAY likewise be downgraded to a warning. If no
+`ch_catalog` integrity failure occurred earlier, an `archive_digest` mismatch
 MUST be rejected.
 
 This exception MUST NOT bypass checks for:
@@ -280,7 +293,7 @@ This exception MUST NOT bypass checks for:
 - Reserved-bit, padding, or non-zero unsigned signature violations
 - Signature verification failures or require-signed policy failures
 
-With trusted-key verification enabled, a signed `ch_metadata` frame whose hash
+With trusted-key verification enabled, a signed `ch_catalog` frame whose hash
 or signature fails MUST be rejected.
 
 ## Salvage Validation Mode

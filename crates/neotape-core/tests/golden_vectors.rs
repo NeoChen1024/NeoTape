@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use neotape_core::common::{CREATED_UTC_UNSPECIFIED, hex_decode_fixed, hex_encode};
 use neotape_core::format::{
     ArchiveEndSideband, ChannelType, FLAG_END, FLAG_SIDEBAND, FLAG_SIGNED, FormatError,
-    PayloadKind, build_record, default_header_template, derive_archive_uid, rebind_record_volume,
-    verify_record_integrity,
+    PayloadKind, build_record, chain_archive_digest_step, default_header_template,
+    derive_archive_uid, rebind_record_volume, verify_record_integrity,
 };
 use neotape_core::signature::{
     AUTH_RESPONSE_SIZE, SignifyPublicKey, SignatureError, TrustedKeyRing, load_signify_public_key,
@@ -81,7 +81,6 @@ fn archive_uid_derivation_matches_b3sum_golden_vectors() {
         b"salt-dep-02",
     )
     .unwrap();
-    // Look up dependent expected_uid_hex inside the dependent section.
     let dep_section = &manifest[manifest.find("\"dependent\"").unwrap()..];
     let expected_dep = hex_decode_fixed::<32>(
         &manifest_hex_field(dep_section, "expected_uid_hex"),
@@ -110,7 +109,6 @@ fn signify_keys_and_104b_auth_response_match_3rdparty_signify() {
         manifest_hex_field(&manifest, "nopass_pubkey_hex")
     );
 
-    // Encrypted secret key checks: missing passphrase, wrong passphrase, right passphrase.
     assert!(matches!(
         load_signify_secret_key(&keys_dir().join("test_pass.sec"), None),
         Err(SignatureError::PassphraseRequired)
@@ -130,11 +128,10 @@ fn signify_keys_and_104b_auth_response_match_3rdparty_signify() {
     assert_eq!(pass_pub.key_id, pass_sec.key_id);
     assert_eq!(pass_pub.verifying_key, pass_sec.public_key().verifying_key);
 
-    // TrustedKeyRing must reject duplicate 8-byte key IDs mapping to distinct public keys.
     let second_pub = load_signify_public_key(&keys_dir().join("test_second.pub")).unwrap();
     let mut ring = TrustedKeyRing::new();
     ring.insert(nopass_pub.clone()).unwrap();
-    ring.insert(nopass_pub.clone()).unwrap(); // identical key is idempotent
+    ring.insert(nopass_pub.clone()).unwrap();
     ring.insert(second_pub.clone()).unwrap();
     let colliding = SignifyPublicKey {
         key_id: nopass_pub.key_id,
@@ -146,7 +143,6 @@ fn signify_keys_and_104b_auth_response_match_3rdparty_signify() {
         Err(SignatureError::DuplicateKeyId(_))
     ));
 
-    // Exact byte-for-byte RFC 8032 match on 104-byte auth_response against 3rdparty/signify.
     let nonce = hex_decode_fixed::<32>(&manifest_hex_field(&manifest, "auth_nonce_hex"), "nonce")
         .unwrap();
     let uid = hex_decode_fixed::<32>(
@@ -166,7 +162,6 @@ fn signify_keys_and_104b_auth_response_match_3rdparty_signify() {
     assert_eq!(authed_archive, uid);
     assert_eq!(authed_key_id, nopass_pub.key_id);
 
-    // Mutating archive_uid or nonce must fail verification.
     let mut tampered = golden_resp;
     tampered[0] ^= 0x01;
     assert!(matches!(
@@ -178,18 +173,18 @@ fn signify_keys_and_104b_auth_response_match_3rdparty_signify() {
 #[test]
 fn unsigned_archive_replay_and_rust_encoder_match_golden_bytes() {
     let manifest = fs::read_to_string(golden_dir().join("manifest.json")).unwrap();
-    let f0 = fs::read(golden_dir().join("unsigned_f0_meta.bin")).unwrap();
-    let f1 = fs::read(golden_dir().join("unsigned_f1_content.bin")).unwrap();
-    let f1_rep = fs::read(golden_dir().join("unsigned_f1_replay_vol2.bin")).unwrap();
-    let f2 = fs::read(golden_dir().join("unsigned_f2_end.bin")).unwrap();
+    let f1 = fs::read(golden_dir().join("unsigned_f1_catalog.bin")).unwrap();
+    let f2 = fs::read(golden_dir().join("unsigned_f2_content.bin")).unwrap();
+    let f2_rep = fs::read(golden_dir().join("unsigned_f2_replay_vol2.bin")).unwrap();
+    let f3 = fs::read(golden_dir().join("unsigned_f3_end.bin")).unwrap();
 
-    // Validate full stream including volume-2 replay of frame 1.
+    // Validate full 1-based stream including volume-2 replay of frame 2.
     let mut validator =
         FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly).unwrap();
-    let d0 = validator.validate_record(&f0).unwrap();
-    assert!(matches!(d0, FrameDecision::Accepted { is_replay: false, .. }));
     let d1 = validator.validate_record(&f1).unwrap();
-    let (h1, lh1) = match d1 {
+    assert!(matches!(d1, FrameDecision::Accepted { is_replay: false, .. }));
+    let d2 = validator.validate_record(&f2).unwrap();
+    let (h2, lh2) = match d2 {
         FrameDecision::Accepted {
             header,
             logical_hash,
@@ -198,31 +193,48 @@ fn unsigned_archive_replay_and_rust_encoder_match_golden_bytes() {
         } => (header, logical_hash),
         other => panic!("unexpected {other:?}"),
     };
-    let d1_rep = validator.validate_record(&f1_rep).unwrap();
+    let d2_rep = validator.validate_record(&f2_rep).unwrap();
     assert!(matches!(
-        d1_rep,
+        d2_rep,
         FrameDecision::Accepted {
             is_replay: true,
             ..
         }
     ));
-    let d2 = validator.validate_record(&f2).unwrap();
-    assert!(matches!(d2, FrameDecision::Accepted { is_replay: false, .. }));
+    let d3 = validator.validate_record(&f3).unwrap();
+    assert!(matches!(d3, FrameDecision::Accepted { is_replay: false, .. }));
     assert!(validator.archive_closed());
     assert_eq!(
         hex_encode(&validator.archive_digest()),
         manifest_hex_field(&manifest, "archive_digest_hex")
     );
 
+    // Multi-frame replay ending at archive_end after archive is closed must be suppressed cleanly.
+    assert!(matches!(
+        validator.validate_record(&f2_rep).unwrap(),
+        FrameDecision::Accepted {
+            is_replay: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        validator.validate_record(&f3).unwrap(),
+        FrameDecision::Accepted {
+            is_replay: true,
+            ..
+        }
+    ));
+    assert!(validator.archive_closed());
+
     // Verify Rust `build_record` + `rebind_record_volume` reproduce golden bytes bit-for-bit.
     let payload = b"NeoTape golden archive payload 01234567\n";
     let (mut built_rec, built_logical, built_frame_hash) =
-        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h1, payload, None).unwrap();
-    assert_eq!(built_rec, f1);
-    assert_eq!(built_logical, lh1);
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h2, payload, None).unwrap();
+    assert_eq!(built_rec, f2);
+    assert_eq!(built_logical, lh2);
     assert_eq!(
         hex_encode(&built_frame_hash),
-        manifest_hex_field(&manifest, "f1_frame_hash_hex")
+        manifest_hex_field(&manifest, "f2_frame_hash_hex")
     );
 
     let rep_fh = rebind_record_volume::<fn(&[u8; 32]) -> [u8; 72]>(
@@ -232,17 +244,17 @@ fn unsigned_archive_replay_and_rust_encoder_match_golden_bytes() {
         None,
     )
     .unwrap();
-    assert_eq!(built_rec, f1_rep);
+    assert_eq!(built_rec, f2_rep);
     assert_eq!(
         hex_encode(&rep_fh),
-        manifest_hex_field(&manifest, "f1_replay_frame_hash_hex")
+        manifest_hex_field(&manifest, "f2_replay_frame_hash_hex")
     );
 }
 
 #[test]
 fn signed_golden_archive_matches_3rdparty_signify_byte_for_byte() {
-    let s0 = fs::read(golden_dir().join("signed_f0_content.bin")).unwrap();
-    let s1 = fs::read(golden_dir().join("signed_f1_end.bin")).unwrap();
+    let s1 = fs::read(golden_dir().join("signed_f1_content.bin")).unwrap();
+    let s2 = fs::read(golden_dir().join("signed_f2_end.bin")).unwrap();
 
     let nopass_pub = load_signify_public_key(&keys_dir().join("test_nopass.pub")).unwrap();
     let nopass_sec = load_signify_secret_key(&keys_dir().join("test_nopass.sec"), None).unwrap();
@@ -251,8 +263,8 @@ fn signed_golden_archive_matches_3rdparty_signify_byte_for_byte() {
 
     let mut validator =
         FrameValidator::new(ValidationMode::Normal, SignaturePolicy::RequireSigned(ring)).unwrap();
-    let d0 = validator.validate_record(&s0).unwrap();
-    let h0 = match d0 {
+    let d1 = validator.validate_record(&s1).unwrap();
+    let h1 = match d1 {
         FrameDecision::Accepted {
             header,
             signature_status: SignatureStatus::Verified,
@@ -261,13 +273,13 @@ fn signed_golden_archive_matches_3rdparty_signify_byte_for_byte() {
         other => panic!("unexpected {other:?}"),
     };
     assert!(verify_frame_hash_signature(
-        &h0.signature,
-        &h0.frame_hash,
+        &h1.signature,
+        &h1.frame_hash,
         &nopass_pub
     ));
-    let d1 = validator.validate_record(&s1).unwrap();
+    let d2 = validator.validate_record(&s2).unwrap();
     assert!(matches!(
-        d1,
+        d2,
         FrameDecision::Accepted {
             signature_status: SignatureStatus::Verified,
             ..
@@ -275,21 +287,23 @@ fn signed_golden_archive_matches_3rdparty_signify_byte_for_byte() {
     ));
     assert!(validator.archive_closed());
 
-    // Rust deterministic Ed25519 signing must match 3rdparty/signify byte-for-byte.
-    let (rust_s0, _, _) =
-        build_record(&h0, b"signed-frame-payload", Some(|fh: &[u8; 32]| sign_frame_hash(&nopass_sec, fh)))
-            .unwrap();
-    assert_eq!(rust_s0, s0);
+    let (rust_s1, _, _) = build_record(
+        &h1,
+        b"signed-frame-payload",
+        Some(|fh: &[u8; 32]| sign_frame_hash(&nopass_sec, fh)),
+    )
+    .unwrap();
+    assert_eq!(rust_s1, s1);
 }
 
 #[test]
 fn dependent_raw_archive_accepts_zero_volume_seq_and_warns_base_uid() {
-    let d0 = fs::read(golden_dir().join("dep_raw_f0_content.bin")).unwrap();
-    let d1 = fs::read(golden_dir().join("dep_raw_f1_end.bin")).unwrap();
+    let d1 = fs::read(golden_dir().join("dep_raw_f1_content.bin")).unwrap();
+    let d2 = fs::read(golden_dir().join("dep_raw_f2_end.bin")).unwrap();
 
     let mut validator =
         FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly).unwrap();
-    match validator.validate_record(&d0).unwrap() {
+    match validator.validate_record(&d1).unwrap() {
         FrameDecision::Accepted {
             header, warnings, ..
         } => {
@@ -302,12 +316,12 @@ fn dependent_raw_archive_accepts_zero_volume_seq_and_warns_base_uid() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(validator.validate_record(&d1).is_ok());
+    assert!(validator.validate_record(&d2).is_ok());
     assert!(validator.archive_closed());
 }
 
 #[test]
-fn all_24_single_violation_negative_golden_frames_fail_for_exact_reason() {
+fn all_28_single_violation_negative_golden_frames_fail_for_exact_reason() {
     type ErrorPredicate = fn(&FormatError) -> bool;
     let cases: &[(&str, ErrorPredicate)] = &[
         ("bad_magic", |e| matches!(e, FormatError::InvalidMagic)),
@@ -356,6 +370,18 @@ fn all_24_single_violation_negative_golden_frames_fail_for_exact_reason() {
         ("bad_flags_reserved_bit63", |e| {
             matches!(e, FormatError::ReservedFlagsSet(_))
         }),
+        ("bad_global_seq_zero", |e| {
+            matches!(e, FormatError::ZeroGlobalFrameSeqNum)
+        }),
+        ("bad_content_slice_zero", |e| {
+            matches!(e, FormatError::InvalidSequenceForChannel(_))
+        }),
+        ("bad_content_ch_seq_zero", |e| {
+            matches!(e, FormatError::InvalidSequenceForChannel(_))
+        }),
+        ("bad_catalog_slice_nonzero", |e| {
+            matches!(e, FormatError::InvalidSequenceForChannel(_))
+        }),
         ("bad_reserved_208", |e| {
             matches!(e, FormatError::NonZeroReserved("_reserved"))
         }),
@@ -392,30 +418,47 @@ fn all_24_single_violation_negative_golden_frames_fail_for_exact_reason() {
         let data = fs::read(golden_dir().join(format!("neg_{name}.bin"))).unwrap();
         let err = verify_record_integrity(&data)
             .expect_err(&format!("expected negative vector {name} to fail"));
-        assert!(check(&err), "negative vector {name} failed with wrong error: {err:?}");
+        assert!(
+            check(&err),
+            "negative vector {name} failed with wrong error: {err:?}"
+        );
     }
 }
 
 #[test]
-fn validator_enforces_conflicting_replay_advisory_metadata_and_pinned_uid() {
-    let f0 = fs::read(golden_dir().join("unsigned_f0_meta.bin")).unwrap();
-    let f1 = fs::read(golden_dir().join("unsigned_f1_content.bin")).unwrap();
-    let f2 = fs::read(golden_dir().join("unsigned_f2_end.bin")).unwrap();
+fn validator_enforces_catalog_ordering_replays_advisory_drop_and_empty_archives() {
+    let f1 = fs::read(golden_dir().join("unsigned_f1_catalog.bin")).unwrap();
+    let f2 = fs::read(golden_dir().join("unsigned_f2_content.bin")).unwrap();
+    let f3 = fs::read(golden_dir().join("unsigned_f3_end.bin")).unwrap();
 
-    // Conflicting replay at global_seq=1 must be rejected.
-    let (h1, _) = verify_record_integrity(&f1).unwrap();
-    let mut h1_conflict = h1.clone();
-    h1_conflict.volume_seq_num = 2;
+    // Conflicting replay at global_seq=2 must be rejected.
+    let (h2, _) = verify_record_integrity(&f2).unwrap();
+    let mut h2_conflict = h2.clone();
+    h2_conflict.volume_seq_num = 2;
     let (bad_rep, _, _) =
-        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h1_conflict, b"DIFFERENT PAYLOAD!!", None)
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h2_conflict, b"DIFFERENT PAYLOAD!!", None)
             .unwrap();
     let mut v =
         FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly).unwrap();
-    v.validate_record(&f0).unwrap();
     v.validate_record(&f1).unwrap();
+    v.validate_record(&f2).unwrap();
     assert!(matches!(
         v.validate_record(&bad_rep),
         Err(ValidationError::Replay(_))
+    ));
+
+    // ch_catalog after ch_content MUST be rejected (no interleaving, leading catalog only).
+    let mut late_cat_h = h2.clone();
+    late_cat_h.channel_type = ChannelType::Catalog;
+    late_cat_h.slice_seq_num = 0;
+    late_cat_h.global_frame_seq_num = 3;
+    late_cat_h.channel_frame_seq_num = 1;
+    late_cat_h.flags = FLAG_END;
+    let (late_cat, _, _) =
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&late_cat_h, b"late-catalog", None).unwrap();
+    assert!(matches!(
+        v.validate_record(&late_cat),
+        Err(ValidationError::ChannelOrdering(_))
     ));
 
     // Pinned archive_uid rejects mismatched archive immediately.
@@ -423,28 +466,28 @@ fn validator_enforces_conflicting_replay_advisory_metadata_and_pinned_uid() {
         FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly).unwrap();
     pinned.pin_archive_uid([0xEEu8; 32]);
     assert!(matches!(
-        pinned.validate_record(&f0),
+        pinned.validate_record(&f1),
         Err(ValidationError::IdentityMismatch(_))
     ));
 
-    // Advisory Metadata Exception in Restore mode downgrades damaged unsigned ch_metadata
+    // Advisory Catalog Exception in Restore mode downgrades damaged unsigned ch_catalog
     // and its cascading archive_digest mismatch, while keeping ch_content intact.
-    let mut damaged_f0 = f0.clone();
-    damaged_f0[512] ^= 0xFF;
+    let mut damaged_f1 = f1.clone();
+    damaged_f1[512] ^= 0xFF;
     let mut restore_v =
         FrameValidator::new(ValidationMode::Restore, SignaturePolicy::IntegrityOnly).unwrap();
     assert!(matches!(
-        restore_v.validate_record(&damaged_f0).unwrap(),
-        FrameDecision::AdvisoryMetadataDropped { .. }
+        restore_v.validate_record(&damaged_f1).unwrap(),
+        FrameDecision::AdvisoryCatalogDropped { .. }
     ));
     assert!(matches!(
-        restore_v.validate_record(&f1).unwrap(),
+        restore_v.validate_record(&f2).unwrap(),
         FrameDecision::Accepted {
             is_replay: false,
             ..
         }
     ));
-    match restore_v.validate_record(&f2).unwrap() {
+    match restore_v.validate_record(&f3).unwrap() {
         FrameDecision::Accepted { warnings, .. } => {
             assert!(
                 warnings.iter().any(|w| w.contains("archive_digest")),
@@ -453,51 +496,90 @@ fn validator_enforces_conflicting_replay_advisory_metadata_and_pinned_uid() {
         }
         other => panic!("unexpected {other:?}"),
     }
+}
 
-    // Multi-archive sequence: same archive_uid after archive_end rejected; new uid accepted.
+#[test]
+fn validator_handles_catalog_only_and_multi_archive_empty_sequences() {
+    let f1 = fs::read(golden_dir().join("unsigned_f1_catalog.bin")).unwrap();
+    let f2 = fs::read(golden_dir().join("unsigned_f2_content.bin")).unwrap();
+    let f3 = fs::read(golden_dir().join("unsigned_f3_end.bin")).unwrap();
+    let (h2, _) = verify_record_integrity(&f2).unwrap();
+
+    // Catalog-only archive: ch_catalog frame 1 + archive_end frame 2 (total_slices = 0).
+    let uid_cat_only = [0x99u8; 32];
+    let mut cat_h = default_header_template(
+        PayloadKind::Pax,
+        4,
+        "catalog-only".to_owned(),
+        uid_cat_only,
+        [0u8; 32],
+        1_718_500_000,
+    );
+    cat_h.channel_type = ChannelType::Catalog;
+    cat_h.slice_seq_num = 0;
+    cat_h.global_frame_seq_num = 1;
+    cat_h.channel_frame_seq_num = 1;
+    cat_h.flags = FLAG_END;
+    let (cat_f1, cat_lh1, _) =
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&cat_h, b"/neotape-plan/1\0\n", None).unwrap();
+    let mut cat_end_h = cat_h;
+    cat_end_h.channel_type = ChannelType::ArchiveEnd;
+    cat_end_h.global_frame_seq_num = 2;
+    cat_end_h.channel_frame_seq_num = 0;
+    cat_end_h.flags = FLAG_END | FLAG_SIDEBAND;
+    cat_end_h.sideband_data = ArchiveEndSideband {
+        total_slices: 0,
+        total_content_bytes: 0,
+        archive_digest: chain_archive_digest_step(&[0u8; 32], &cat_lh1),
+    }
+    .encode();
+    let (cat_f2, _, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&cat_end_h, &[], None).unwrap();
+    let mut cat_v =
+        FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly).unwrap();
+    cat_v.validate_record(&cat_f1).unwrap();
+    cat_v.validate_record(&cat_f2).unwrap();
+    assert!(cat_v.archive_closed());
+
+    // Multi-archive sequence: same archive_uid new frame after archive_end rejected;
+    // empty archive (archive_end at global_seq=1) with new uid accepted.
     let mut multi =
         FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly).unwrap();
-    multi.validate_record(&f0).unwrap();
     multi.validate_record(&f1).unwrap();
     multi.validate_record(&f2).unwrap();
+    multi.validate_record(&f3).unwrap();
+
+    let mut bad_after_close = h2;
+    bad_after_close.global_frame_seq_num = 4;
+    let (bad_f4, _, _) =
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&bad_after_close, b"x", None).unwrap();
     assert!(matches!(
-        multi.validate_record(&f0),
+        multi.validate_record(&bad_f4),
         Err(ValidationError::ArchiveEnd(_))
     ));
 
     let uid2 = [0xABu8; 32];
-    let mut new_h = default_header_template(
+    let mut empty_end = default_header_template(
         PayloadKind::Raw,
         4,
-        "second-archive".to_owned(),
+        "empty-archive".to_owned(),
         uid2,
         [0u8; 32],
         1_718_500_000,
     );
-    new_h.flags = FLAG_END;
-    let (n0, nlh0, _) =
-        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&new_h, b"second", None).unwrap();
-    let mut new_end = default_header_template(
-        PayloadKind::Raw,
-        4,
-        "second-archive".to_owned(),
-        uid2,
-        [0u8; 32],
-        1_718_500_000,
-    );
-    new_end.channel_type = ChannelType::ArchiveEnd;
-    new_end.flags = FLAG_END | FLAG_SIDEBAND;
-    new_end.global_frame_seq_num = 1;
-    let chain = neotape_core::format::chain_archive_digest_step(&[0u8; 32], &nlh0);
-    new_end.sideband_data = ArchiveEndSideband {
-        total_slices: 1,
-        total_content_bytes: 6,
-        archive_digest: chain,
+    empty_end.channel_type = ChannelType::ArchiveEnd;
+    empty_end.slice_seq_num = 0;
+    empty_end.global_frame_seq_num = 1;
+    empty_end.channel_frame_seq_num = 0;
+    empty_end.flags = FLAG_END | FLAG_SIDEBAND;
+    empty_end.sideband_data = ArchiveEndSideband {
+        total_slices: 0,
+        total_content_bytes: 0,
+        archive_digest: [0u8; 32],
     }
     .encode();
-    let (n1, _, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&new_end, &[], None).unwrap();
-    assert!(multi.validate_record(&n0).is_ok());
-    assert!(multi.validate_record(&n1).is_ok());
+    let (empty_rec, _, _) =
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&empty_end, &[], None).unwrap();
+    assert!(multi.validate_record(&empty_rec).is_ok());
     assert!(multi.archive_closed());
     let _ = FLAG_SIGNED;
 }

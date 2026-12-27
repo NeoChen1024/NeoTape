@@ -9,7 +9,7 @@ POSIX pax slices without re-querying live filesystem metadata.
 
 This chapter defines both the planning stream consumed by
 `neotape-archiver --plan` and `mt-pax --plan` and the archive catalog stored in
-`ch_metadata`.
+`ch_catalog`.
 
 Because the plan fixes slice boundaries, entry order, hardlink targets, and
 entry attributes before archiving starts:
@@ -17,9 +17,9 @@ entry attributes before archiving starts:
 - An interrupted archive can resume from any slice boundary in O(1) metadata
   state without rescanning earlier slices on disk.
 - If regular-file contents are unchanged, archiving the same plan again yields
-  bit-for-bit identical `ch_content` and `ch_metadata` streams even if live
+  bit-for-bit identical `ch_content` and `ch_catalog` streams even if live
   timestamps, permissions, inode numbers, or user/group databases changed.
-- Restoring a Plan v1 archive never requires the plan; `ch_metadata` remains
+- Restoring a Plan v1 archive never requires the plan; `ch_catalog` remains
   advisory.
 
 ## Record Framing
@@ -89,8 +89,8 @@ additional `/` or `\n` bytes.
 
 | #  | Field        | Description |
 | -: | ------------ | ----------- |
-| 1  | `<slice>`    | Slice number (`0..2^64-1` canonical decimal, 0-based). |
-| 2  | `<file_num>` | Entry index within `<slice>` (`0..2^64-1` canonical decimal, 0-based). |
+| 1  | `<slice>`    | Slice number (`1..2^64-1` canonical decimal, 1-based; MUST NOT be `0`). |
+| 2  | `<file_num>` | Entry index within `<slice>` (`1..2^64-1` canonical decimal, 1-based; MUST NOT be `0`). |
 | 3  | `<kind>`     | Entry type: `f` regular file, `h` hardlink, `d` directory, `l` symlink, `c` char device, `b` block device, `p` FIFO. Unix domain sockets are skipped with a warning during scanning and MUST NOT appear in a plan. |
 | 4  | `<ext>`      | Sub-entry flags (possibly empty `""`): subset of `lk` in strictly canonical order (`l`, then `k`) with no duplicates. |
 | 5  | `<mode>`     | Permission and special-mode bits (`S_ISUID \| S_ISGID \| S_ISVTX \| 0777`) in octal (`0000`–`7777`), excluding `S_IFMT`. Writers emit 4 octal digits; readers accept 1 to 4 octal digits. |
@@ -162,13 +162,13 @@ or extra sub-entry records, and wrong field counts.
 
 In a complete planning stream:
 
-- Slices start at `0`, are contiguous, and increase by `1`.
-- Within each slice, `file_num` starts at `0` and increments by `1` for each
+- Slices start at `1`, are contiguous, and increase by `1`.
+- Within each slice, `file_num` starts at `1` and increments by `1` for each
   main entry record. Sub-entry records do not increment `file_num`.
 - Entry records for a slice MUST be contiguous.
 
-Catalog records in `ch_metadata` are parsed across concatenated `ch_metadata`
-payloads of the slice; a single record may cross NeoTape frame boundaries.
+Catalog records in `ch_catalog` are parsed across concatenated `ch_catalog`
+payloads; a single record may cross NeoTape frame boundaries.
 
 ## NeoTape PAX Encoding Profile
 
@@ -281,20 +281,22 @@ produces bit-for-bit identical bytes for the same entry metadata and content:
 /archive_name/work-2026-q4\0\n
 /created_utc/1718400000\0\n
 /chdir//data/work\0\n
-/0/0/d//0755/0/1718400000/1000/alice/1000/staff///src\0\n
-/0/1/f/k/0644/1234/1718400000.500000000/1000/alice/1000/staff//5079ee47bd2b280cfde66af2d277ac82f67e359d0f0502dcd62a8757b3c0b642/src/main.rs\0\n
+/1/1/d//0755/0/1718400000/1000/alice/1000/staff///src\0\n
+/1/2/f/k/0644/1234/1718400000.500000000/1000/alice/1000/staff//5079ee47bd2b280cfde66af2d277ac82f67e359d0f0502dcd62a8757b3c0b642/src/main.rs\0\n
 /nlink/2\0\n
-/0/2/h/l/0644/0/1718400000.500000000/1000/alice/1000/staff///share/also-main.rs\0\n
+/1/3/h/l/0644/0/1718400000.500000000/1000/alice/1000/staff///share/also-main.rs\0\n
 /link/src/main.rs\0\n
-/0/3/l/l/0777/0/1718400000/0//0////docs/latest\0\n
+/1/4/l/l/0777/0/1718400000/0//0////docs/latest\0\n
 /link/readme.txt\0\n
-/0/4/f//0644/5678/1718400000/0//0////docs/readme.txt\0\n
+/1/5/f//0644/5678/1718400000/0//0////docs/readme.txt\0\n
 ```
 
-## Catalog Role (`ch_metadata`)
+## Catalog Role (`ch_catalog`)
 
-A plan-driven archiver writes the Plan v1 stream byte for byte as the leading
-`ch_metadata` run of slice 0. Catalog readers list entries, inspect optional
-`<blake3>` digests, locate slices, and ignore `/chdir/` directives.
+A plan-driven archiver writes the Plan v1 stream byte for byte as the optional
+leading `ch_catalog` tape file (`slice_seq_num = 0`) before slice 1. Catalog
+readers list entries, inspect optional `<blake3>` digests, locate slices, and
+ignore `/chdir/` directives.
 
-An archive created without a plan is a single slice with no catalog.
+An archive created without a plan is a single slice (`slice_seq_num = 1`) with
+no catalog.

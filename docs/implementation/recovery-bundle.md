@@ -70,8 +70,8 @@ archive (`--format=pax`) containing:
 Pass the generated tar to a non-append `neotape-write` invocation:
 
 ```sh
-neotape-write --source unix:///run/neotape/archive.sock \
-  --target tape:/dev/nst0 --erase \
+neotape-write --connect unix:///run/neotape/archive.sock \
+  --tape /dev/nst0 --erase \
   --recovery-bundle output/bot.tar
 ```
 

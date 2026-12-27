@@ -41,11 +41,11 @@ meaningful payload bytes and does not locate the next frame.
 
 ### Slice
 
-A writer-declared content grouping, identified by `slice_seq_num`.
+A writer-declared content grouping, identified by 1-based `slice_seq_num` (`1`,
+`2`, and so on).
 
-A slice carries at most one `ch_metadata` stream and at most one `ch_content`
-stream. At least one frame must be present. Frames of the two channels MAY
-appear in any order and MAY interleave. A slice MAY span backend volumes.
+A slice carries one `ch_content` stream of one or more frames. A slice MAY span
+backend volumes.
 
 ### Frame
 
@@ -53,28 +53,29 @@ A fixed-size NeoTape transport record inside an archive volume.
 
 Each Frame occupies one NeoTape record of `volume_block_size_kib * 1024` bytes.
 It contains a 512-byte Frame Header, `frame_payload_size` payload bytes, and
-zero padding to the end of the record. Explicit sequence numbers and length
-fields chain frames together without parsing payload bytes.
+zero padding to the end of the record. Explicit 1-based sequence numbers and
+length fields chain frames together without parsing payload bytes.
 
 ### Channel
 
-A stream partition within a slice: `ch_metadata` or `ch_content`. Frames of
-different channels may interleave in any order. `channel_frame_seq_num` is
-scoped to `(slice_seq_num, channel_type)`, and `channel_frame_seq_num = 0`
-marks the first frame of that channel in the slice.
+The logical role of a NeoTape frame stream: `ch_catalog` (archive-level),
+`ch_content` (per-slice), or `archive_end` (archive-level control). Frames of
+different channels NEVER interleave. `channel_frame_seq_num` starts at `1` on
+the first frame of each `ch_catalog` or `ch_content` stream and uses `0` on
+`archive_end`.
 
 ### `ch_content`
 
-The ordered payload byte stream carried by `ch_content` frames of one slice.
-Normal payload readers such as `neotape-extractor` emit only `ch_content`
-bytes.
+The ordered payload byte stream carried by the `ch_content` frames of one slice
+(`slice_seq_num >= 1`). Normal payload readers such as `neotape-extractor` emit
+only `ch_content` bytes.
 
-### `ch_metadata`
+### `ch_catalog`
 
-Advisory metadata bytes carried by the `ch_metadata` frames of one slice. Its
-records may describe other slices; see [Archive Catalog](#archive-catalog). It
-supports listing, diagnostics, and slice selection. It is not part of the
-content stream and is not required for basic restore correctness.
+The optional archive-level catalog byte stream (`slice_seq_num = 0`) stored in
+its own leading tape file ahead of the first `ch_content` slice. It supports
+listing, diagnostics, and slice selection. It is not part of the content stream
+and is not required for basic restore correctness.
 
 ## Headers and Metadata
 
@@ -98,11 +99,12 @@ with `END = 1` and `SIDEBAND = 1`. It carries zero payload bytes
 
 ### Archive Catalog
 
-Optional metadata listing the planned slices and authoritative archived entry
-metadata of a plan-driven archive. The archiver writes the plan stream as the
-leading `ch_metadata` run of slice 0 (see
-[09-plan-metadata.md](09-plan-metadata.md)). For readers, the catalog is an
-advisory index and is not required for basic restore correctness.
+Optional archive-level metadata listing the planned slices and authoritative
+archived entry metadata of a plan-driven archive. The archiver writes the Plan
+v1 stream as an optional leading `ch_catalog` tape file (`slice_seq_num = 0`)
+before slice 1 (see [09-plan-metadata.md](09-plan-metadata.md)). For readers,
+the catalog is an advisory index and is not required for basic restore
+correctness.
 
 ## Payload Terms
 
@@ -116,8 +118,8 @@ transports opaque bytes without parsing payload internals.
 
 ### `END`
 
-Frame flag indicating the final frame of a channel within the current slice, or
-marking `archive_end`.
+Frame flag indicating the final frame of a `ch_catalog` stream, the final frame
+of a `ch_content` slice, or marking `archive_end`.
 
 ### `SIGNED`
 
@@ -128,7 +130,7 @@ frame.
 
 Frame flag indicating that `sideband_data` holds channel-defined data. In
 `header_version = 1`, `archive_end` requires `SIDEBAND = 1`, while `ch_content`
-and `ch_metadata` require `SIDEBAND = 0`.
+and `ch_catalog` require `SIDEBAND = 0`.
 
 Exact flag bit assignments live in [02-frame-header.md](02-frame-header.md).
 
@@ -235,10 +237,13 @@ files. Ordering, archive boundaries, and record framing follow
 - An **Archive** spans one or more **Backend Volumes**.
 - A **Backend Volume** lives on one **Physical Medium** or virtual spool.
 - A **Physical Medium** may hold multiple **Archive** instances sequentially.
-- A **Backend Volume** holds complete slices, partial slices, or only an
-  Archive End frame. A slice may span volumes.
-- A **Slice** holds at most one stream per channel, in any order and possibly
-  interleaved. At least one frame must be present.
+- A **Backend Volume** holds a catalog tape file, complete slices, partial
+  slices, or only an Archive End frame. Both the catalog and a slice may span
+  volumes.
+- An **Archive** holds at most one leading `ch_catalog` stream (before slice 1)
+  followed by zero or more `ch_content` slices (`slice_seq_num = 1, 2, ...`).
+- Channels NEVER interleave. Each `ch_catalog` stream and each `ch_content`
+  slice occupies its own tape file.
 - A **Frame** occupies exactly one **NeoTape Record**.
 - A normal payload reader emits only `ch_content` payload bytes.
 - Clean archive completion requires a valid **Archive End** frame.

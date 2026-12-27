@@ -185,9 +185,10 @@ A plan file grows with the number of entries, not with any configured buffer:
 a 5.3-million-entry tree produces a plan of roughly 700 MiB. No component may
 hold a whole plan, or any structure with one element per plan entry, in
 memory. The pax writer consumes the plan one record at a time through
-`PlanReader`, the archiver copies it into the slice 0 catalog through a
-fixed-size buffer, and the extractor writes catalog payloads out frame by
-frame. New consumers of the plan or the catalog must stream it the same way.
+`PlanReader`, the archiver copies it into the leading `ch_catalog` stream
+through a fixed-size buffer, and the extractor writes catalog payloads out
+frame by frame. New consumers of the plan or the catalog must stream it the
+same way.
 
 `PlanReader` keeps one set of paths: the entries of the current slice that have
 a link count. `PlanReader` needs this set to check hardlink targets. The set is

@@ -57,14 +57,13 @@ Examples:
 ```text
 Under spool-dir:
 RECOVERY.TAR
-NT000000.NTS      slice 0
+NT000000.NTS      catalog (optional)
 NT000001.NTS      slice 1
 NT000002.NTS      slice 2
 NT000003.NTS      archive_end
-NT000004.NTS      slice 0 of a second archive
-NT000005.NTS      slice 1
-NT000006.NTS      slice 2
-NT000007.NTS      archive_end
+NT000004.NTS      slice 1 of a second archive
+NT000005.NTS      slice 2
+NT000006.NTS      archive_end
 ```
 
 There is no dedicated Volume Header tape file. Volume transitions are backend

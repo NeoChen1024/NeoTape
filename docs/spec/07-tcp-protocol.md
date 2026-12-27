@@ -232,7 +232,7 @@ Writer                                   Archiver
   key IDs with distinct public keys at key-load time), verify the signature,
   reject an all-zero `archive_uid`, and reject any later `frame_record` on that
   connection whose `archive_uid` does not match the authenticated
-  `archive_uid`. In `--resume-mode`, Writer MAY also compare this authenticated
+  `archive_uid`. In `--resume` mode, Writer MAY also compare this authenticated
   `archive_uid` against the medium before requesting frames.
 - Domain separation between `"NeoTape-auth\0"` and `"NeoTape-frame\0"` keeps
   connection authentication signatures and frame signatures cryptographically
