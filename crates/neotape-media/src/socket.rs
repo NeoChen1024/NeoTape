@@ -195,6 +195,14 @@ impl SocketStream {
         }
     }
 
+    /// Duplicate the underlying socket descriptor so reader and writer threads can own handles.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+        }
+    }
+
     /// Non-blocking check for pending incoming data, peer hang-up, or socket error.
     pub fn is_readable(&self) -> io::Result<bool> {
         poll_readable(self.raw_fd())
@@ -205,6 +213,14 @@ impl SocketStream {
         match self {
             Self::Tcp(s) => s.shutdown(Shutdown::Write),
             Self::Unix(s) => s.shutdown(Shutdown::Write),
+        }
+    }
+
+    /// Half-close the read side of the socket (wakes a blocked reader thread on local fault).
+    pub fn shutdown_read(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(Shutdown::Read),
+            Self::Unix(s) => s.shutdown(Shutdown::Read),
         }
     }
 
@@ -246,6 +262,40 @@ impl Write for SocketStream {
             Self::Tcp(s) => s.flush(),
             Self::Unix(s) => s.flush(),
         }
+    }
+}
+
+/// Wait until either `primary` or `secondary` has `POLLIN`/`POLLHUP`/`POLLERR`.
+/// Returns `(primary_ready, secondary_ready)`.
+#[expect(unsafe_code)]
+pub fn poll_two_readable(primary: RawFd, secondary: RawFd) -> io::Result<(bool, bool)> {
+    let mut pfds = [
+        libc::pollfd {
+            fd: primary,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: secondary,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `pfds` is a valid 2-element array of `libc::pollfd`.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+        return Ok((
+            (pfds[0].revents & mask) != 0,
+            (pfds[1].revents & mask) != 0,
+        ));
     }
 }
 

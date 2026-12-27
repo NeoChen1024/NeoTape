@@ -1,12 +1,12 @@
 # Recovery Bundle Implementation
 
-Status: target design for the Rust rewrite (to be implemented in Phase 3; the
-legacy C++ `bot_bundle` CMake target remains active until Phase 5 cutover).
+Status: implemented in `rescue/` for the Rust rewrite (the legacy C++
+`bot_bundle` CMake target remains active until Phase 5 cutover).
 
-## Planned Strategy
+## Strategy
 
-After the Rust rewrite, NeoTape will package a standalone, minimal C99 restore
-utility inside the optional BOT recovery bundle (`RECOVERY.TAR` / `bot.tar`).
+NeoTape packages a standalone, minimal C99 restore utility inside the optional
+BOT recovery bundle (`RECOVERY.TAR` / `bot.tar`).
 
 This separates long-term emergency disaster recovery from the main Rust
 toolchain:
@@ -21,7 +21,7 @@ toolchain:
   -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0`, or using the bundled `Makefile`) and
   pipe raw `ch_content` directly into `tar` or `bsdtar`.
 
-## Planned Scope of `rescue/neotape_rescue.c`
+## Scope of `rescue/neotape_rescue.c`
 
 The rescue tool stays intentionally narrow so it remains small, auditable, and
 easy to verify:
@@ -41,7 +41,8 @@ easy to verify:
 - Emits verified `ch_content` payload bytes to stdout so an operator pipes the
   stream directly to `bsdtar -xf -` or `tar -xf -` (using a UTF-8 locale such
   as `LC_ALL=C.UTF-8` when extracting with `bsdtar`).
-- Supports multi-volume continuation across sequential operator runs or inputs.
+- Supports multi-volume continuation across ordered `--tape` / `--spool` inputs
+  or sequential cartridges on one tape drive (`--prompt-next`).
 
 It intentionally omits archive creation, socket networking, catalog parsing,
 and signing creation.
@@ -49,21 +50,22 @@ and signing creation.
 ## Continuous Cross-Implementation Verification
 
 To prevent drift between the main Rust implementation and the C99 rescue
-extractor, the automated test suite will compile `rescue/neotape_rescue.c` and
-execute it against Rust-generated multi-volume, replayed, and BOT-prefixed
-archives, comparing restored output against source data.
+extractor, the automated test suite compiles `rescue/neotape_rescue.c` from an
+extracted recovery bundle and executes it against Rust-generated multi-volume,
+replayed, and BOT-prefixed archives as well as independent golden vectors.
 
-## Planned Bundle Contents and Format
+## Bundle Contents and Format
 
-The bundle builder (`rescue/build_bundle.sh`) will create a POSIX pax tar
-archive (`--format=pax`) containing:
+The bundle builder (`rescue/build_bundle.sh`) creates a POSIX pax tar archive
+(`--format=pax`) rooted at `neotape-rescue/` containing:
 
-- `rescue/neotape_rescue.c`, `rescue/Makefile`, and `rescue/README.md`
-  (documenting the exact portable `cc -O2` command, BLAKE3 flags, and UTF-8
-  locale note for `bsdtar`)
-- Portable C sources from `3rdparty/BLAKE3/c/` (`blake3.c`, `blake3_dispatch.c`,
-  `blake3_portable.c`, `blake3.h`, `blake3_impl.h`)
-- Normative format specification documents from `docs/spec/`
+- `neotape_rescue.c`, `Makefile`, and `README.md` (documenting the exact
+  portable `cc -O2` command, BLAKE3 flags, and UTF-8 locale note for `bsdtar`)
+- Portable C sources copied from `3rdparty/BLAKE3/c/` into `blake3/`
+  (`blake3.c`, `blake3_dispatch.c`, `blake3_portable.c`, `blake3.h`,
+  `blake3_impl.h`)
+- Normative format specification documents copied from `docs/spec/` into
+  `spec/`
 
 ## Writing the Bundle
 

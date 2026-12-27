@@ -1,5 +1,205 @@
+//! `neotape-raw-store`: serve an uninterpreted byte stream as `payload_raw` NeoTape frames.
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::Parser;
+use neotape_cli::{
+    CliError, EXIT_OK, UidSalt, current_utc_seconds, load_optional_signer,
+    parse_block_size_kib_arg, parse_created_utc_cli, parse_uid_hex_arg, parse_uid_salt_arg,
+    resolve_archive_uid, run_cli,
+};
+use neotape_core::common::hex_encode;
+use neotape_core::format::{ARCHIVE_UID_SIZE, ArchiveUid, PayloadKind};
+use neotape_core::protocol::MAX_REPLAY_WINDOW;
+use neotape_media::socket::parse_endpoint;
+use neotape_session::frame_builder::{FrameBuilder, FrameBuilderConfig};
+use neotape_session::progress::write_diagnostic;
+use neotape_session::volume_server::{
+    VolumeQueueSender, VolumeServerOptions, run_volume_server,
+};
+
+fn parse_replay_window(s: &str) -> Result<u64, String> {
+    neotape_core::common::parse_u64_range(s, "replay window", 1, MAX_REPLAY_WINDOW)
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "neotape-raw-store",
+    version,
+    about = "Pack a raw byte stream into payload_raw NeoTape frames and serve to neotape-write"
+)]
+struct Cli {
+    /// Socket address to listen on (`tcp://host:port` or `unix:///path`).
+    #[arg(short = 'l', long, value_name = "ADDR", required = true)]
+    listen: String,
+
+    /// Input file path or `-` for stdin.
+    #[arg(short = 'i', long, value_name = "FILE|-", default_value = "-")]
+    input: PathBuf,
+
+    /// NeoTape record block size (`4K` through `8M`, default `4M`).
+    #[arg(
+        short = 'b',
+        long,
+        value_name = "SIZE",
+        default_value = "4M",
+        value_parser = parse_block_size_kib_arg
+    )]
+    block_size: u16,
+
+    /// Human-readable UTF-8 archive label (max 63 bytes).
+    #[arg(short = 'n', long, value_name = "NAME", default_value = "raw")]
+    archive_name: String,
+
+    /// Creation UTC timestamp (`EPOCH`, `YYYY-MM-DDTHH:MM:SSZ`, or `none`).
+    #[arg(long, value_name = "TIME", value_parser = parse_created_utc_cli)]
+    created_utc: Option<i64>,
+
+    /// Explicit 32-byte `archive_uid` (64 lowercase hex characters; conflicts with --uid-salt).
+    #[arg(long, value_name = "HEX64", value_parser = parse_uid_hex_arg, conflicts_with = "uid_salt")]
+    archive_uid: Option<ArchiveUid>,
+
+    /// Deterministic salt for `archive_uid` derivation (`hex:<HEX>` or raw UTF-8).
+    #[arg(long, value_name = "STR", value_parser = parse_uid_salt_arg)]
+    uid_salt: Option<UidSalt>,
+
+    /// Optional parent `base_archive_uid` (64 lowercase hex characters) for dependent streams.
+    #[arg(long, value_name = "HEX64", value_parser = parse_uid_hex_arg)]
+    base_archive_uid: Option<ArchiveUid>,
+
+    /// Retained unacknowledged frames for multi-volume replay (`1..=1024`).
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 256,
+        value_parser = parse_replay_window
+    )]
+    replay_window: u64,
+
+    /// Signify `.sec` key file to sign every frame and authenticate to writers.
+    #[arg(short = 'k', long, value_name = "FILE.sec")]
+    sign_key: Option<PathBuf>,
+
+    /// Passphrase file unlocking an encrypted `--sign-key`.
+    #[arg(long, value_name = "FILE")]
+    sign_passphrase_file: Option<PathBuf>,
+
+    /// Enable internal protocol debug diagnostics.
+    #[arg(long)]
+    debug: bool,
+}
+
+fn produce_raw_stream(
+    mut input: Box<dyn Read + Send>,
+    cfg: FrameBuilderConfig,
+    queue: &VolumeQueueSender,
+) -> Result<(), String> {
+    let mut builder = FrameBuilder::new(cfg).map_err(|e| e.to_string())?;
+    builder.begin_content_slice(1).map_err(|e| e.to_string())?;
+
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read input failed: {e}")),
+        };
+        let frames = builder.feed(&buf[..n]).map_err(|e| e.to_string())?;
+        for frame in frames {
+            queue.send_frame(frame)?;
+        }
+    }
+
+    let last_content = builder.finish_stream().map_err(|e| e.to_string())?;
+    queue.send_frame(last_content)?;
+    queue.send_tape_eof()?;
+    let end_frame = builder.build_archive_end().map_err(|e| e.to_string())?;
+    queue.send_frame(end_frame)?;
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<u8, CliError> {
+    let listen_addr = parse_endpoint(&cli.listen).map_err(|e| CliError::usage(e.to_string()))?;
+    let signer = load_optional_signer(
+        cli.sign_key.as_deref(),
+        cli.sign_passphrase_file.as_deref(),
+    )?;
+    let created_utc = cli.created_utc.unwrap_or_else(current_utc_seconds);
+    let base_uid = cli.base_archive_uid.unwrap_or([0u8; ARCHIVE_UID_SIZE]);
+    let archive_uid = resolve_archive_uid(
+        cli.archive_uid,
+        cli.uid_salt.as_ref().map(UidSalt::as_bytes),
+        PayloadKind::Raw,
+        cli.block_size,
+        &cli.archive_name,
+        &base_uid,
+        created_utc,
+    )?;
+
+    let input: Box<dyn Read + Send> = if cli.input.as_os_str() == "-" {
+        Box::new(io::stdin())
+    } else {
+        let f = File::open(&cli.input)
+            .map_err(|e| CliError::runtime(format!("open {}: {e}", cli.input.display())))?;
+        Box::new(f)
+    };
+
+    let is_signed = signer.is_some();
+    let fb_cfg = FrameBuilderConfig {
+        payload_kind: PayloadKind::Raw,
+        volume_block_size_kib: cli.block_size,
+        archive_name: cli.archive_name,
+        archive_uid,
+        base_archive_uid: base_uid,
+        created_utc,
+        signed: is_signed,
+        first_global_seq: 1,
+        initial_content_bytes: 0,
+        initial_archive_digest: [0u8; 32],
+    };
+
+    write_diagnostic(&format!(
+        "neotape-raw-store: archive_uid={}",
+        hex_encode(&archive_uid)
+    ));
+
+    let server_opts = VolumeServerOptions {
+        listen_address: listen_addr,
+        listen_display: cli.listen,
+        log_label: "neotape-raw-store".to_owned(),
+        archive_uid,
+        volume_block_size_kib: cli.block_size,
+        replay_window: cli.replay_window,
+        queue_capacity: 16,
+        first_global_seq: 1,
+        initial_volume_seq_num: 1,
+        frame_signer: signer,
+        on_ack: None,
+        debug: cli.debug,
+    };
+
+    let summary = run_volume_server(server_opts, move |queue| {
+        produce_raw_stream(input, fb_cfg, &queue)
+    })
+    .map_err(|e| CliError::runtime(e.to_string()))?;
+
+    write_diagnostic(&format!(
+        "neotape-raw-store: archive complete: volumes={} committed_frames={} frame_transmissions={} connections={} uncommitted_disconnects={}",
+        summary.committed_volumes,
+        summary.committed_frames,
+        summary.frame_transmissions,
+        summary.connections,
+        summary.uncommitted_disconnects
+    ));
+    Ok(EXIT_OK)
+}
+
 fn main() -> ExitCode {
-    neotape_cli::unimplemented_bin("neotape-raw-store")
+    let cli = Cli::parse();
+    run_cli("neotape-raw-store", || run(cli))
 }

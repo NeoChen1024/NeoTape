@@ -4,11 +4,20 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
-use neotape_core::common::{hex_encode, parse_byte_size};
-use neotape_core::format::{ChannelType, PayloadKind};
-use neotape_core::signature::{TrustedKeyRing, load_signify_public_key};
+use neotape_core::common::{
+    hex_decode_fixed, hex_decode_lower, hex_encode, parse_byte_size, parse_created_utc_arg,
+};
+use neotape_core::format::{
+    ARCHIVE_UID_SIZE, ArchiveUid, ChannelType, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, PayloadKind,
+    derive_archive_uid, derive_random_archive_uid, encode_archive_name, validate_archive_uid,
+};
+use neotape_core::signature::{
+    SignifySecretKey, TrustedKeyRing, load_signify_public_key, load_signify_secret_key,
+    read_passphrase_file,
+};
 use neotape_core::validate::SignaturePolicy;
 use neotape_media::tape::MediaSource;
 
@@ -148,4 +157,127 @@ pub fn format_uid_or_none(uid: &[u8; 32]) -> String {
     } else {
         hex_encode(uid)
     }
+}
+
+/// Return current UTC Unix epoch seconds.
+#[must_use]
+pub fn current_utc_seconds() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(0),
+    }
+}
+
+/// Parse `--block-size <SIZE>` (`4K..=8M`, multiple of 1 KiB) into `volume_block_size_kib`.
+pub fn parse_block_size_kib_arg(text: &str) -> Result<u16, String> {
+    let min = u64::try_from(MIN_BLOCK_SIZE).expect("fits");
+    let max = u64::try_from(MAX_BLOCK_SIZE).expect("fits");
+    let bytes = parse_byte_size(text, "block size", min, max).map_err(|e| e.to_string())?;
+    if !bytes.is_multiple_of(1024) {
+        return Err("block size must be a multiple of 1 KiB".to_owned());
+    }
+    u16::try_from(bytes / 1024).map_err(|_| "block size KiB out of range".to_owned())
+}
+
+/// Parse `--created-utc <EPOCH|YYYY-MM-DDTHH:MM:SSZ|none>`.
+pub fn parse_created_utc_cli(text: &str) -> Result<i64, String> {
+    parse_created_utc_arg(text).map_err(|e| e.to_string())
+}
+
+/// Parse a 64-character lowercase hexadecimal 32-byte UID argument.
+pub fn parse_uid_hex_arg(text: &str) -> Result<ArchiveUid, String> {
+    hex_decode_fixed::<ARCHIVE_UID_SIZE>(text, "archive UID").map_err(|e| e.to_string())
+}
+
+/// Raw salt bytes parsed from `--uid-salt` (wrapped in a newtype so `clap` does not
+/// interpret `Option<Vec<u8>>` as a repeatable `u8` option).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UidSalt(pub Vec<u8>);
+
+impl UidSalt {
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Parse `--uid-salt <STR>`: `hex:<HEX>` decodes raw bytes; any other value uses raw UTF-8 bytes.
+pub fn parse_uid_salt_arg(text: &str) -> Result<UidSalt, String> {
+    if let Some(hex_str) = text.strip_prefix("hex:") {
+        hex_decode_lower(hex_str, "uid-salt")
+            .map(UidSalt)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(UidSalt(text.as_bytes().to_vec()))
+    }
+}
+
+/// Resolve the 32-byte `archive_uid` from explicit `--archive-uid`, `--uid-salt`, or CSPRNG.
+pub fn resolve_archive_uid(
+    explicit_uid: Option<ArchiveUid>,
+    uid_salt: Option<&[u8]>,
+    payload_kind: PayloadKind,
+    block_size_kib: u16,
+    archive_name: &str,
+    base_archive_uid: &ArchiveUid,
+    created_utc: i64,
+) -> Result<ArchiveUid, CliError> {
+    encode_archive_name(archive_name).map_err(|e| CliError::usage(e.to_string()))?;
+    if explicit_uid.is_some() && uid_salt.is_some() {
+        return Err(CliError::usage(
+            "--archive-uid and --uid-salt are mutually exclusive",
+        ));
+    }
+    if let Some(uid) = explicit_uid {
+        validate_archive_uid(&uid, base_archive_uid)
+            .map_err(|e| CliError::usage(e.to_string()))?;
+        return Ok(uid);
+    }
+    if let Some(salt) = uid_salt {
+        derive_archive_uid(
+            payload_kind,
+            block_size_kib,
+            archive_name,
+            base_archive_uid,
+            created_utc,
+            salt,
+        )
+        .map_err(|e| CliError::runtime(e.to_string()))
+    } else {
+        derive_random_archive_uid(
+            payload_kind,
+            block_size_kib,
+            archive_name,
+            base_archive_uid,
+            created_utc,
+        )
+        .map_err(|e| CliError::runtime(e.to_string()))
+    }
+}
+
+/// Load an optional signify secret signing key (`--sign-key` + optional `--sign-passphrase-file`).
+pub fn load_optional_signer(
+    sign_key: Option<&Path>,
+    passphrase_file: Option<&Path>,
+) -> Result<Option<SignifySecretKey>, CliError> {
+    if passphrase_file.is_some() && sign_key.is_none() {
+        return Err(CliError::usage(
+            "--sign-passphrase-file requires --sign-key",
+        ));
+    }
+    let Some(key_path) = sign_key else {
+        return Ok(None);
+    };
+    let pass = if let Some(pf) = passphrase_file {
+        Some(
+            read_passphrase_file(pf).map_err(|e| {
+                CliError::runtime(format!("read passphrase file {}: {e}", pf.display()))
+            })?,
+        )
+    } else {
+        None
+    };
+    let key = load_signify_secret_key(key_path, pass.as_ref().map(|z| z.as_slice()))
+        .map_err(|e| CliError::runtime(format!("load sign key {}: {e}", key_path.display())))?;
+    Ok(Some(key))
 }

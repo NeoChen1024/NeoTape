@@ -1,1 +1,778 @@
-// Module stub for Phase 3.
+//! Long-running multi-volume socket server (`neotape-archiver` and `neotape-raw-store`).
+//!
+//! Owns the 1-based `volume_seq_num`, credit-based pipelining, 104-byte `auth_response`
+//! handshake, bounded replay retention buffer (`max_replay_window = 1024`), and ordered
+//! `ack_frame` tracking across sequential short-lived `neotape-write` client connections.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use neotape_core::format::{
+    ArchiveUid, ChannelType, Hash, rebind_record_volume, validate_block_size_kib,
+};
+use neotape_core::protocol::{
+    MAX_REPLAY_WINDOW, Message, MessageType, decode_ack_frame, decode_auth_challenge,
+    decode_next_frame,
+};
+use neotape_core::signature::{SignifySecretKey, sign_auth_response, sign_frame_hash};
+use neotape_media::socket::{
+    EndpointAddress, SocketError, SocketListener, SocketStream, poll_two_readable,
+};
+use thiserror::Error;
+
+use crate::frame_builder::BuiltFrame;
+use crate::progress::write_diagnostic;
+
+/// Errors returned by [`run_volume_server`].
+#[derive(Debug, Error)]
+pub enum VolumeServerError {
+    #[error("{0}")]
+    InvalidConfig(String),
+    #[error("socket error: {0}")]
+    Socket(#[from] SocketError),
+    #[error("producer failed: {0}")]
+    Producer(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// One stream item sent from the producer thread to the volume server.
+#[derive(Debug)]
+pub enum ProducerItem {
+    Frame(BuiltFrame),
+    /// Stream / slice boundary (causes Writer to write a tape filemark).
+    TapeEof,
+}
+
+/// Optional callback invoked when a frame is acknowledged by a writer (`(frame_meta, volume_seq)`).
+pub type AckCallback = Box<dyn FnMut(&RetainedFrameMeta, u64) -> Result<(), String> + Send>;
+
+/// Compact metadata preserved in the retention window for ACK / resume hooks.
+#[derive(Debug, Clone, Copy)]
+pub struct RetainedFrameMeta {
+    pub global_frame_seq_num: u64,
+    pub slice_seq_num: u64,
+    pub channel_type: ChannelType,
+    pub channel_frame_seq_num: u64,
+    pub content_bytes_before: u64,
+    pub archive_digest_before: Hash,
+}
+
+/// Configuration for [`run_volume_server`].
+pub struct VolumeServerOptions {
+    pub listen_address: EndpointAddress,
+    pub listen_display: String,
+    pub log_label: String,
+    pub archive_uid: ArchiveUid,
+    pub volume_block_size_kib: u16,
+    pub replay_window: u64,
+    pub queue_capacity: usize,
+    pub first_global_seq: u64,
+    pub initial_volume_seq_num: u64,
+    pub frame_signer: Option<SignifySecretKey>,
+    pub on_ack: Option<AckCallback>,
+    pub debug: bool,
+}
+
+impl fmt::Debug for VolumeServerOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VolumeServerOptions")
+            .field("listen_display", &self.listen_display)
+            .field("volume_block_size_kib", &self.volume_block_size_kib)
+            .field("replay_window", &self.replay_window)
+            .field("signed", &self.frame_signer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Completion counters returned by [`run_volume_server`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VolumeServerSummary {
+    pub committed_volumes: u64,
+    pub committed_frames: u64,
+    pub frame_transmissions: u64,
+    pub connections: u64,
+    pub uncommitted_disconnects: u64,
+}
+
+/// Producer handle used to push frames and `TapeEof` markers into the server queue.
+#[derive(Debug)]
+pub struct VolumeQueueSender {
+    tx: Sender<ProducerItem>,
+    wake_tx: UnixStream,
+}
+
+impl VolumeQueueSender {
+    fn notify(&self) {
+        let mut s = &self.wake_tx;
+        let _ = s.write(&[1u8]);
+    }
+
+    /// Push one [`ProducerItem`], returning `Err` if the server has shut down.
+    pub fn send(&self, item: ProducerItem) -> Result<(), String> {
+        self.tx
+            .send(item)
+            .map_err(|_| "frame consumer disconnected".to_owned())?;
+        self.notify();
+        Ok(())
+    }
+
+    /// Push a [`BuiltFrame`].
+    pub fn send_frame(&self, frame: BuiltFrame) -> Result<(), String> {
+        self.send(ProducerItem::Frame(frame))
+    }
+
+    /// Push a stream boundary (`tape_eof`).
+    pub fn send_tape_eof(&self) -> Result<(), String> {
+        self.send(ProducerItem::TapeEof)
+    }
+}
+
+impl Drop for VolumeQueueSender {
+    fn drop(&mut self) {
+        self.notify();
+    }
+}
+
+struct VolumeQueueReceiver {
+    rx: Receiver<ProducerItem>,
+    wake_rx: UnixStream,
+}
+
+impl VolumeQueueReceiver {
+    fn drain_wake(&mut self) {
+        let mut scratch = [0u8; 64];
+        while self.wake_rx.read(&mut scratch).is_ok_and(|n| n > 0) {}
+    }
+
+    /// Wait until either the client socket becomes readable (`Ok(false)`) or the producer
+    /// queue has an item / closed (`Ok(true)`).
+    fn wait_ready(&mut self, client_fd: std::os::fd::RawFd) -> io::Result<bool> {
+        loop {
+            self.drain_wake();
+            if !self.rx.is_empty() {
+                return Ok(true);
+            }
+            // Also detect closed channel without blocking.
+            let (client_ready, wake_ready) = poll_two_readable(client_fd, self.wake_rx.as_raw_fd())?;
+            if client_ready {
+                return Ok(false);
+            }
+            if wake_ready {
+                return Ok(true);
+            }
+        }
+    }
+
+    fn try_pop(&self) -> Result<ProducerItem, TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+fn make_queue(capacity: usize) -> io::Result<(VolumeQueueSender, VolumeQueueReceiver)> {
+    let (tx, rx) = bounded(capacity.max(1));
+    let (wake_tx, wake_rx) = UnixStream::pair()?;
+    wake_tx.set_nonblocking(true)?;
+    wake_rx.set_nonblocking(true)?;
+    Ok((
+        VolumeQueueSender { tx, wake_tx },
+        VolumeQueueReceiver { rx, wake_rx },
+    ))
+}
+
+struct RetainedFrame {
+    meta: RetainedFrameMeta,
+    record: Vec<u8>,
+    logical_frame_hash: Hash,
+    trailing_tape_eof: bool,
+}
+
+struct RetentionBuffer {
+    limit: usize,
+    frames: VecDeque<RetainedFrame>,
+}
+
+impl RetentionBuffer {
+    fn new(limit: u64) -> Self {
+        let cap = usize::try_from(limit).expect("replay window <= 1024 fits in usize");
+        Self {
+            limit: cap,
+            frames: VecDeque::with_capacity(cap),
+        }
+    }
+
+    fn add(&mut self, frame: BuiltFrame) {
+        if self.frames.len() >= self.limit {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(RetainedFrame {
+            meta: RetainedFrameMeta {
+                global_frame_seq_num: frame.global_frame_seq_num,
+                slice_seq_num: frame.slice_seq_num,
+                channel_type: frame.channel_type,
+                channel_frame_seq_num: frame.channel_frame_seq_num,
+                content_bytes_before: frame.content_bytes_before,
+                archive_digest_before: frame.archive_digest_before,
+            },
+            record: frame.record,
+            logical_frame_hash: frame.logical_frame_hash,
+            trailing_tape_eof: false,
+        });
+    }
+
+    fn find(&self, global_seq: u64) -> Option<&RetainedFrame> {
+        self.frames
+            .iter()
+            .find(|f| f.meta.global_frame_seq_num == global_seq)
+    }
+
+    fn mark_trailing_tape_eof(&mut self, global_seq: u64) {
+        if let Some(f) = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|f| f.meta.global_frame_seq_num == global_seq)
+        {
+            f.trailing_tape_eof = true;
+        }
+    }
+
+    fn ack(&mut self, global_seq: u64) -> Option<RetainedFrameMeta> {
+        let mut acked = None;
+        while self
+            .frames
+            .front()
+            .is_some_and(|f| f.meta.global_frame_seq_num <= global_seq)
+        {
+            let popped = self.frames.pop_front().expect("front exists");
+            if popped.meta.global_frame_seq_num == global_seq {
+                acked = Some(popped.meta);
+            }
+        }
+        acked
+    }
+}
+
+struct ServeState {
+    next_volume_seq_num: u64,
+    first_global_seq: u64,
+    last_acked_global_frame: Option<u64>,
+    archive_complete: bool,
+}
+
+impl ServeState {
+    fn next_unacked_global_frame(&self) -> u64 {
+        self.last_acked_global_frame
+            .map_or(self.first_global_seq, |last| last + 1)
+    }
+}
+
+struct ClientServeResult {
+    archive_complete: bool,
+    volume_committed: bool,
+    frame_transmissions: u64,
+    disconnect_reason: String,
+    fatal_error: Option<String>,
+}
+
+struct ClientSession<'a> {
+    client: &'a mut SocketStream,
+    opts: &'a mut VolumeServerOptions,
+    state: &'a mut ServeState,
+    retention: &'a mut RetentionBuffer,
+    queue: &'a mut VolumeQueueReceiver,
+    producer_error: &'a Arc<Mutex<Option<String>>>,
+    volume_committed: bool,
+    frames_served: u64,
+    next_send_seq: u64,
+    peer_credits: u64,
+    archive_end_seq: Option<u64>,
+    pending_replay_tape_eof: bool,
+    fatal_error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestOutcome {
+    Continue,
+    Completed,
+    Disconnect,
+}
+
+impl ClientSession<'_> {
+    fn outstanding(&self) -> u64 {
+        self.next_send_seq
+            .saturating_sub(self.state.next_unacked_global_frame())
+    }
+
+    fn handle_auth_challenge(&mut self, payload: &[u8]) -> bool {
+        let Ok(nonce) = decode_auth_challenge(payload) else {
+            let _ = self
+                .client
+                .send_error("auth_challenge payload must be 32 bytes");
+            return false;
+        };
+        let Some(ref signer) = self.opts.frame_signer else {
+            let _ = self
+                .client
+                .send_error("auth challenge requires configured frame signer");
+            return false;
+        };
+        match sign_auth_response(signer, &nonce, &self.opts.archive_uid) {
+            Ok(resp) => self.client.write_message(&Message::auth_response(&resp)).is_ok(),
+            Err(e) => {
+                let _ = self.client.send_error(format!("auth signing failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn process_ack(&mut self, payload: &[u8]) -> RequestOutcome {
+        let Ok(gseq) = decode_ack_frame(payload) else {
+            let _ = self.client.send_error("ack_frame payload must be 8 bytes");
+            return RequestOutcome::Disconnect;
+        };
+        let expected = self.state.next_unacked_global_frame();
+        if gseq != expected || gseq >= self.next_send_seq {
+            let _ = self
+                .client
+                .send_error(format!("ack {gseq} out of order; expected {expected}"));
+            return RequestOutcome::Disconnect;
+        }
+        if !self.volume_committed {
+            self.volume_committed = true;
+            if self.opts.debug {
+                write_diagnostic(&format!(
+                    "{}: volume {} committed",
+                    self.opts.log_label, self.state.next_volume_seq_num
+                ));
+            }
+        }
+        self.state.last_acked_global_frame = Some(gseq);
+        if let Some(meta) = self.retention.ack(gseq)
+            && let Some(ref mut cb) = self.opts.on_ack
+            && let Err(err) = cb(&meta, self.state.next_volume_seq_num)
+        {
+            let _ = self.client.send_error(&err);
+            self.fatal_error = Some(err);
+            return RequestOutcome::Disconnect;
+        }
+        if self.archive_end_seq.is_some_and(|end| gseq >= end) {
+            return RequestOutcome::Completed;
+        }
+        RequestOutcome::Continue
+    }
+
+    fn handle_request(&mut self, req: &Message) -> RequestOutcome {
+        if self.archive_end_seq.is_some()
+            && !matches!(req.msg_type, MessageType::AckFrame | MessageType::NextFrame)
+        {
+            let _ = self.client.send_error("unexpected request after archive end");
+            return RequestOutcome::Disconnect;
+        }
+        match req.msg_type {
+            MessageType::NextFrame => {
+                let Ok(credit) = decode_next_frame(&req.payload) else {
+                    let _ = self
+                        .client
+                        .send_error("next_frame payload must be 4-byte non-zero credit");
+                    return RequestOutcome::Disconnect;
+                };
+                if self.archive_end_seq.is_some() {
+                    return RequestOutcome::Continue;
+                }
+                let Some(next) = self.peer_credits.checked_add(u64::from(credit)) else {
+                    let _ = self.client.send_error("next_frame credit overflow");
+                    return RequestOutcome::Disconnect;
+                };
+                self.peer_credits = next;
+                RequestOutcome::Continue
+            }
+            MessageType::AckFrame => self.process_ack(&req.payload),
+            MessageType::AuthChallenge => {
+                let _ = self
+                    .client
+                    .send_error("auth_challenge must be the first request");
+                RequestOutcome::Disconnect
+            }
+            MessageType::TapeEof
+            | MessageType::AuthResponse
+            | MessageType::FrameRecord
+            | MessageType::Error => {
+                let _ = self.client.send_error("unexpected request type");
+                RequestOutcome::Disconnect
+            }
+        }
+    }
+
+    /// Drain any `ack_frame` messages already queued in the kernel receive buffer after a send error.
+    fn drain_received_acks(&mut self) -> bool {
+        while self.client.is_readable().unwrap_or(false) {
+            let Ok(Some(req)) = self.client.read_message() else {
+                return false;
+            };
+            if req.msg_type != MessageType::AckFrame {
+                continue;
+            }
+            match self.process_ack(&req.payload) {
+                RequestOutcome::Completed => return true,
+                RequestOutcome::Disconnect => return false,
+                RequestOutcome::Continue => {}
+            }
+        }
+        false
+    }
+
+    fn send_rebound_frame(
+        &mut self,
+        mut record: Vec<u8>,
+        logical_hash: Hash,
+        gseq: u64,
+    ) -> Result<(), String> {
+        let vol = self.state.next_volume_seq_num;
+        let res = if let Some(ref signer) = self.opts.frame_signer {
+            rebind_record_volume(
+                &mut record,
+                vol,
+                &logical_hash,
+                Some(|fh: &[u8; 32]| sign_frame_hash(signer, fh)),
+            )
+        } else {
+            rebind_record_volume::<fn(&[u8; 32]) -> [u8; 72]>(&mut record, vol, &logical_hash, None)
+        };
+        res.map_err(|e| format!("rebind frame {gseq}: {e}"))?;
+        if self.opts.debug {
+            write_diagnostic(&format!(
+                "{}: sending frame global_seq={gseq} volume={vol}",
+                self.opts.log_label
+            ));
+        }
+        self.client
+            .write_message(&Message::frame_record(record))
+            .map_err(|e| e.to_string())?;
+        self.frames_served += 1;
+        self.next_send_seq += 1;
+        Ok(())
+    }
+
+    fn finish(&self, complete: bool, reason: String) -> ClientServeResult {
+        ClientServeResult {
+            archive_complete: complete,
+            volume_committed: self.volume_committed,
+            frame_transmissions: self.frames_served,
+            disconnect_reason: reason,
+            fatal_error: self.fatal_error.clone(),
+        }
+    }
+
+    fn read_and_handle_one(&mut self) -> Result<RequestOutcome, ClientServeResult> {
+        match self.client.read_message() {
+            Ok(None) => Err(self.finish(false, String::new())),
+            Err(e) => {
+                let done = self.drain_received_acks();
+                Err(self.finish(done, e.to_string()))
+            }
+            Ok(Some(req)) => Ok(self.handle_request(&req)),
+        }
+    }
+
+    fn send_next_outbound(&mut self) -> Result<(), ClientServeResult> {
+        if self.pending_replay_tape_eof {
+            self.pending_replay_tape_eof = false;
+            self.peer_credits -= 1;
+            if let Err(e) = self.client.write_message(&Message::tape_eof()) {
+                let done = self.drain_received_acks();
+                return Err(self.finish(done, e.to_string()));
+            }
+            return Ok(());
+        }
+
+        if let Some(retained) = self.retention.find(self.next_send_seq) {
+            let record = retained.record.clone();
+            let logical_hash = retained.logical_frame_hash;
+            let gseq = retained.meta.global_frame_seq_num;
+            let is_end = retained.meta.channel_type == ChannelType::ArchiveEnd;
+            let trailing_eof = retained.trailing_tape_eof;
+            if is_end {
+                self.archive_end_seq = Some(gseq);
+                self.peer_credits = 0;
+            } else {
+                self.peer_credits -= 1;
+                if trailing_eof {
+                    self.pending_replay_tape_eof = true;
+                }
+            }
+            if let Err(e) = self.send_rebound_frame(record, logical_hash, gseq) {
+                let done = self.drain_received_acks();
+                return Err(self.finish(done, e));
+            }
+            return Ok(());
+        }
+
+        let item = match self.queue.try_pop() {
+            Ok(it) => Some(it),
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => match self.queue.wait_ready(self.client.raw_fd()) {
+                Ok(false) => return Ok(()),
+                Ok(true) => match self.queue.try_pop() {
+                    Ok(it) => Some(it),
+                    Err(TryRecvError::Empty) => return Ok(()),
+                    Err(TryRecvError::Disconnected) => None,
+                },
+                Err(e) => return Err(self.finish(false, e.to_string())),
+            },
+        };
+
+        let Some(item) = item else {
+            let reason = self
+                .producer_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "frame queue closed before archive_end".to_owned());
+            let _ = self.client.send_error(&reason);
+            return Err(self.finish(false, reason));
+        };
+
+        match item {
+            ProducerItem::TapeEof => {
+                if self.next_send_seq > self.state.first_global_seq {
+                    self.retention
+                        .mark_trailing_tape_eof(self.next_send_seq - 1);
+                }
+                self.peer_credits -= 1;
+                if let Err(e) = self.client.write_message(&Message::tape_eof()) {
+                    let done = self.drain_received_acks();
+                    return Err(self.finish(done, e.to_string()));
+                }
+            }
+            ProducerItem::Frame(frame) => {
+                let gseq = frame.global_frame_seq_num;
+                if gseq != self.next_send_seq {
+                    let _ = self.client.send_error("requested frame sequence mismatch");
+                    return Err(self.finish(false, "frame sequence mismatch".to_owned()));
+                }
+                let is_end = frame.channel_type == ChannelType::ArchiveEnd;
+                if is_end {
+                    self.archive_end_seq = Some(gseq);
+                    self.peer_credits = 0;
+                } else {
+                    self.peer_credits -= 1;
+                }
+                let record = frame.record.clone();
+                let logical_hash = frame.logical_frame_hash;
+                self.retention.add(frame);
+                if let Err(e) = self.send_rebound_frame(record, logical_hash, gseq) {
+                    let done = self.drain_received_acks();
+                    return Err(self.finish(done, e));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run(mut self) -> ClientServeResult {
+        match self.client.read_message() {
+            Ok(None) => return self.finish(false, String::new()),
+            Err(e) => return self.finish(false, e.to_string()),
+            Ok(Some(first)) => {
+                if first.msg_type == MessageType::AuthChallenge {
+                    if !self.handle_auth_challenge(&first.payload) {
+                        return self.finish(false, "auth_challenge failed".to_owned());
+                    }
+                } else {
+                    match self.handle_request(&first) {
+                        RequestOutcome::Continue => {}
+                        RequestOutcome::Completed => return self.finish(true, String::new()),
+                        RequestOutcome::Disconnect => return self.finish(false, String::new()),
+                    }
+                }
+            }
+        }
+
+        loop {
+            while self.client.is_readable().unwrap_or(false) {
+                match self.read_and_handle_one() {
+                    Ok(RequestOutcome::Continue) => {}
+                    Ok(RequestOutcome::Completed) => return self.finish(true, String::new()),
+                    Ok(RequestOutcome::Disconnect) => return self.finish(false, String::new()),
+                    Err(res) => return res,
+                }
+            }
+
+            if self.archive_end_seq.is_some()
+                || self.peer_credits == 0
+                || self.outstanding() >= self.opts.replay_window
+            {
+                match self.read_and_handle_one() {
+                    Ok(RequestOutcome::Continue) => continue,
+                    Ok(RequestOutcome::Completed) => return self.finish(true, String::new()),
+                    Ok(RequestOutcome::Disconnect) => return self.finish(false, String::new()),
+                    Err(res) => return res,
+                }
+            }
+
+            if let Err(res) = self.send_next_outbound() {
+                return res;
+            }
+        }
+    }
+}
+
+fn record_client_outcome(
+    log_label: &str,
+    state: &mut ServeState,
+    summary: &mut VolumeServerSummary,
+    result: &ClientServeResult,
+    committed_before: u64,
+    committed_after: u64,
+) {
+    if result.archive_complete {
+        if result.volume_committed {
+            summary.committed_volumes += 1;
+        }
+        state.archive_complete = true;
+    } else if result.volume_committed {
+        summary.committed_volumes += 1;
+        write_diagnostic(&format!(
+            "{log_label}: volume committed: volume={} frames={} committed_through_global_seq={} next_volume={}",
+            state.next_volume_seq_num,
+            committed_after.saturating_sub(committed_before),
+            state.last_acked_global_frame.unwrap_or(0),
+            state.next_volume_seq_num + 1
+        ));
+        state.next_volume_seq_num += 1;
+    } else {
+        summary.uncommitted_disconnects += 1;
+        let suffix = if result.disconnect_reason.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", result.disconnect_reason)
+        };
+        write_diagnostic(&format!(
+            "{log_label}: warning: client disconnected before commit{suffix}; retrying volume={}",
+            state.next_volume_seq_num
+        ));
+    }
+}
+
+/// Bind the listening socket, spawn `producer`, and serve volumes until `archive_end` is
+/// acknowledged.
+pub fn run_volume_server<F>(
+    mut opts: VolumeServerOptions,
+    producer: F,
+) -> Result<VolumeServerSummary, VolumeServerError>
+where
+    F: FnOnce(VolumeQueueSender) -> Result<(), String> + Send + 'static,
+{
+    validate_block_size_kib(opts.volume_block_size_kib)
+        .map_err(|e| VolumeServerError::InvalidConfig(e.to_string()))?;
+    if opts.replay_window == 0 || opts.replay_window > MAX_REPLAY_WINDOW {
+        return Err(VolumeServerError::InvalidConfig(format!(
+            "replay window must be from 1 to {MAX_REPLAY_WINDOW}"
+        )));
+    }
+    if opts.first_global_seq == 0 {
+        return Err(VolumeServerError::InvalidConfig(
+            "first_global_seq must be >= 1".to_owned(),
+        ));
+    }
+
+    let listener = SocketListener::bind(&opts.listen_address)?;
+    write_diagnostic(&format!(
+        "{}: listening on {}",
+        opts.log_label, opts.listen_display
+    ));
+
+    let (queue_tx, mut queue_rx) = make_queue(opts.queue_capacity)?;
+    let producer_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let err_slot = Arc::clone(&producer_error);
+    let producer_handle = thread::spawn(move || {
+        if let Err(err) = producer(queue_tx)
+            && let Ok(mut guard) = err_slot.lock()
+            && guard.is_none()
+        {
+            *guard = Some(err);
+        }
+    });
+
+    let mut retention = RetentionBuffer::new(opts.replay_window);
+    let mut state = ServeState {
+        next_volume_seq_num: opts.initial_volume_seq_num,
+        first_global_seq: opts.first_global_seq,
+        last_acked_global_frame: None,
+        archive_complete: false,
+    };
+    let mut summary = VolumeServerSummary::default();
+    let mut server_err: Option<VolumeServerError> = None;
+
+    while !state.archive_complete {
+        let mut client = match listener.accept() {
+            Ok(c) => c,
+            Err(e) => {
+                server_err = Some(VolumeServerError::Socket(e));
+                break;
+            }
+        };
+        summary.connections += 1;
+        let committed_before = state.next_unacked_global_frame();
+        let result = ClientSession {
+            client: &mut client,
+            opts: &mut opts,
+            state: &mut state,
+            retention: &mut retention,
+            queue: &mut queue_rx,
+            producer_error: &producer_error,
+            volume_committed: false,
+            frames_served: 0,
+            next_send_seq: committed_before,
+            peer_credits: 0,
+            archive_end_seq: None,
+            pending_replay_tape_eof: false,
+            fatal_error: None,
+        }
+        .run();
+
+        summary.frame_transmissions += result.frame_transmissions;
+        let committed_after = state.next_unacked_global_frame();
+        summary.committed_frames = committed_after.saturating_sub(opts.first_global_seq);
+
+        if let Some(fatal) = result.fatal_error {
+            server_err = Some(VolumeServerError::Producer(fatal));
+            break;
+        }
+        if !result.archive_complete
+            && let Ok(guard) = producer_error.lock()
+            && let Some(ref err) = *guard
+        {
+            server_err = Some(VolumeServerError::Producer(err.clone()));
+            break;
+        }
+        record_client_outcome(
+            &opts.log_label,
+            &mut state,
+            &mut summary,
+            &result,
+            committed_before,
+            committed_after,
+        );
+    }
+
+    drop(queue_rx);
+    let _ = producer_handle.join();
+
+    if let Some(err) = server_err {
+        return Err(err);
+    }
+    if let Ok(guard) = producer_error.lock()
+        && let Some(ref err) = *guard
+    {
+        return Err(VolumeServerError::Producer(err.clone()));
+    }
+    Ok(summary)
+}

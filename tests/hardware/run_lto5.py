@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
@@ -37,8 +38,9 @@ async def proxy(listen_path, source_path, log_path, ready_path):
                         if seq == 255:
                             continue
                     elif kind == 2:
-                        seq = struct.unpack_from("<Q", payload, 131)[0]
-                        log.write(f"frame\t{seq}\t{payload[9]}\n")
+                        # header_version = 1 offsets: global_frame_seq_num @ 192, channel_type @ 176.
+                        seq = struct.unpack_from("<Q", payload, 192)[0]
+                        log.write(f"frame\t{seq}\t{payload[176]}\n")
                     out.write(header + payload)
                     await out.drain()
             tasks = [asyncio.create_task(forward(reader, remote_writer, "up")),
@@ -105,18 +107,18 @@ def main():
         asyncio.run(proxy(root / "proxy.sock", root / "archiver.sock",
                           root / "v1-wire.tsv", root / "proxy.ready"))
         return
-    binaries = opts.bin_dir.resolve() if opts.bin_dir else repo / "build/hardware/bin"
-    secret = repo / "3rdparty/signify/regress/regresskey.sec"
-    public = repo / "3rdparty/signify/regress/regresskey.pub"
+    binaries = opts.bin_dir.resolve() if opts.bin_dir else repo / "target/release"
+    secret = repo / "tests/vectors/keys/test_nopass.sec"
+    public = repo / "tests/vectors/keys/test_nopass.pub"
     children = []
     logs = []
     results = {}
-    def command(label, arguments, accepted=(0,), timeout=3600):
+    def command(label, arguments, accepted=(0,), timeout=3600, env=None):
         print(f"START {label}", flush=True)
         begin = time.monotonic()
         with (root / f"{label}.log").open("w") as log:
             result = subprocess.run(list(map(str, arguments)), stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=timeout)
+                                    stderr=subprocess.STDOUT, timeout=timeout, env=env)
         results[label] = dict(exit=result.returncode, seconds=time.monotonic()-begin)
         (root / "results.json").write_text(json.dumps(results, indent=2))
         print(f"END {label}: {results[label]}", flush=True)
@@ -151,14 +153,14 @@ def main():
         # this existing test partition in the current NeoTape CLI.
         archiver = server("archiver", [binaries / "neotape-archiver",
             "--listen", "unix://" + str(root / "archiver.sock"),
-            "--plan", root / "source.plan", "--volume-block-size", "1M",
-            "--sign-secret-key", secret, "--retention-frame-count", "64",
-            "--output-buffer-size", "256M", "--io-thread", "8",
-            "--archive-name", "lto5-hardware-20261002", "--debug"])
+            "--plan", root / "source.plan", "--block-size", "1M",
+            "--sign-key", secret, "--replay-window", "64",
+            "--output-buffer-size", "256M", "--io-threads", "8",
+            "--archive-name", "lto5-hardware-v1", "--debug"])
         wait_socket(root / "archiver.sock", archiver)
         extractor = server("extractor", [binaries / "neotape-extractor",
             "--listen", "unix://" + str(root / "extractor.sock"),
-            "-o", root / "restored.pax", "--verify-pubkey", public, "--require-signed"])
+            "-o", root / "restored.pax", "--verify-key", public, "--require-signed"])
         wait_socket(root / "extractor.sock", extractor)
         proxy_process = server("proxy", [sys.executable, __file__, "--proxy",
             "--device", opts.device, "--root", root, "--repo", repo])
@@ -169,9 +171,9 @@ def main():
             if volume > 8:
                 raise RuntimeError("archive did not finish within eight volumes")
             address = root / ("proxy.sock" if volume == 1 else "archiver.sock")
-            options = [binaries / "neotape-write", "--source", "unix://" + str(address),
-                "--target", "tape:" + opts.device, "--erase",
-                "--verify-pubkey", public, "--output-buffer-size", "256M", "--debug"]
+            options = [binaries / "neotape-write", "--connect", "unix://" + str(address),
+                "--tape", opts.device, "--erase",
+                "--verify-key", public, "--output-buffer-size", "256M", "--debug"]
             if volume == 1:
                 options += ["--recovery-bundle", root / "recovery.tar",
                             "--max-volume-bytes", "257M"]
@@ -185,14 +187,15 @@ def main():
                 force_fixed_block()
             # Readers start at the current position; return to the volume start.
             command(f"v{volume}-rewind-read", ["mt", "-f", opts.device, "rewind"], timeout=600)
-            command(f"v{volume}-read", [binaries / "neotape_capture_volume",
-                "tape:" + opts.device, "unix://" + str(root / "extractor.sock"),
-                root / f"volume-{volume}", public])
+            command(f"v{volume}-read", [binaries / "neotape-read",
+                "--tape", opts.device, "--connect", "unix://" + str(root / "extractor.sock"),
+                "--debug"])
             status = command_output(f"v{volume}-after-read-status", ["mt", "-f", opts.device, "status"])
             if volume == 1:
                 require_variable_block(status, "reader")
                 acks = [int(row[1]) for row in csv.reader((root / "v1-wire.tsv").open(), delimiter="\t") if row and row[0] == "ack"]
-                read = [int(row["global"]) for row in csv.DictReader((root / "volume-1/records.tsv").open(), delimiter="\t") if row["event"] == "record"]
+                read_log = (root / "v1-read.log").read_text()
+                read = [int(m.group(1)) for m in re.finditer(r"acked global_seq=(\d+)", read_log)]
                 if acks != read or 255 not in acks:
                     raise RuntimeError("V1 ACK/readback mismatch or lost-ACK injection not reached")
                 print(f"V1 CHECKPOINT: {len(read)} committed records read back, ACK 255 withheld", flush=True)
@@ -201,10 +204,10 @@ def main():
                 # Both must skip the BOT recovery bundle as a non-NeoTape prefix.
                 command(f"v{volume}-rewind-inspect", ["mt", "-f", opts.device, "rewind"], timeout=600)
                 command(f"v{volume}-inspect", [binaries / "neotape-inspect",
-                    "--source", "tape:" + opts.device])
+                    "--tape", opts.device, "--verify-key", public, "--require-signed"])
                 command(f"v{volume}-rewind-scan", ["mt", "-f", opts.device, "rewind"], timeout=600)
                 command(f"v{volume}-scan", [binaries / "neotape-scan",
-                    "--source", "tape:" + opts.device, "-v"])
+                    "--tape", opts.device, "-v"])
             # Retained originals are now on SSD before overwriting the partition.
         results["volumes"] = volume
         if archiver.wait(timeout=60) != 0 or extractor.wait(timeout=60) != 0:
@@ -214,7 +217,8 @@ def main():
             raise RuntimeError("expected lost-ACK retry was not suppressed")
         restored = root / "restored"
         restored.mkdir()
-        command("unpack", ["bsdtar", "-xpf", root / "restored.pax", "-C", restored])
+        unpack_env = dict(os.environ, LC_ALL="C.UTF-8")
+        command("unpack", ["bsdtar", "-xpf", root / "restored.pax", "-C", restored], env=unpack_env)
         print("START compare-to-source-manifest", flush=True)
         results["source_comparison"] = dict(entries=verify_tree(root), passed=True)
         (root / "results.json").write_text(json.dumps(results, indent=2))
