@@ -14,6 +14,11 @@ The implementation lives in `crates/neotape-pax/`:
 - `pax_codec.rs`: deterministic USTAR and PAX extended-header encoder
   implementing the NeoTape PAX Encoding Profile in
   [Plan metadata](../spec/09-plan-metadata.md#neotape-pax-encoding-profile).
+- `pax_decode.rs`: push-based streaming USTAR and PAX extended-header decoder
+  with zero `unsafe` code.
+- `extract.rs` and `extract_sys.rs`: safe `openat` + `O_NOFOLLOW` filesystem
+  extractor with bottom-up post-order directory metadata restoration, shared by
+  `neotape-extractor --extract-dir` and `mt-pax --extract`.
 - `source_spec.rs`: tar-compatible opaque `OsStr` path rules and kernel-matched
   `-C` resolution.
 - `walker.rs`: POSIX `lstat`/`readdir` traversal, `O_NOFOLLOW | O_NONBLOCK |

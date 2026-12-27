@@ -16,7 +16,7 @@ across all NeoTape tools:
 | --- | --- | --- | --- |
 | `-h` | `--help` | Print help text and exit 0. | All 11 |
 | `-V` | `--version` | Print version and exit 0. | All 11 |
-| `-v` | `--verbose` | Enable extra detail (stderr on `plan`, `mt-pax`, `archiver`, `dump`, and `scan -vv`; stdout listing on `scan -v`). | `plan`, `mt-pax`, `archiver`, `scan`, `dump` |
+| `-v` | `--verbose` | Enable extra detail (stderr on `plan`, `mt-pax`, `archiver`, `extractor`, `dump`, and `scan -vv`; stdout listing on `scan -v`). | `plan`, `mt-pax`, `archiver`, `extractor`, `scan`, `dump` |
 | `-l` | `--listen` | Server socket address (`tcp://host:port` or `unix:///path`). | `archiver`, `raw-store`, `extractor` |
 | `-c` | `--connect` | Client socket address (`tcp://host:port` or `unix:///path`). | `write`, `read` |
 | `-i` | `--input` | Input regular file or `-` for stdin. | `raw-store` |
@@ -286,14 +286,19 @@ Options:
 - `--replay-window <N>` (`1..=1024`, default `256`).
 - `-k, --sign-key <FILE.sec>`, `--sign-passphrase-file <FILE>`, `--debug`.
 
-## Standalone PAX Writer (`mt-pax`)
+## Standalone PAX Tool (`mt-pax`)
 
 ```sh
 mt-pax -f output.pax -j 4 --buffer-waterline 50 ./source
 mt-pax --plan home.plan --slice-output-prefix ./slices/home -j 4
+mt-pax --extract -f output.pax -C /restore
 ```
 
-Options:
+`mt-pax` creates NeoTape-profile POSIX PAX archives by default. Pass `--extract`
+to unpack a PAX archive directly into `-C <DIR>` (default `.`) using the native
+`O_NOFOLLOW` extractor.
+
+Create options:
 - `-f, --file <FILE|->`: output pax file (or `-` for stdout). Mutually
   exclusive with `--slice-output-prefix`.
 - `-p, --plan <FILE>` and `--slice-output-prefix <PREFIX>`: plan-driven
@@ -304,6 +309,12 @@ Options:
   `--metadata-buffer-size <SIZE>` (default `256M`).
 - `-v, --verbose` (repeatable).
 - `[PATH]...`: source paths (required when `--plan` is omitted).
+
+Extract options (`--extract`):
+- `-f, --file <FILE|->`: input pax archive or `-` for stdin (default `-`).
+- `-C, --directory <DIR>`: target directory (default `.`).
+- `-v, --verbose` (repeatable: `-v` paths, `-vv` kind/mode/size/path).
+- Shared extraction policy flags listed under `neotape-extractor`.
 
 ## Planner (`neotape-plan`)
 
@@ -361,9 +372,11 @@ Options:
 ## Extractor and Reader (`neotape-extractor`, `neotape-read`)
 
 ```sh
-# Start the extractor server:
+# Start the extractor server (stream to file/stdout, or extract payload_pax directly):
 neotape-extractor --listen tcp://0.0.0.0:9000 -o restore.pax \
   --catalog-output restored.plan
+neotape-extractor --listen tcp://0.0.0.0:9000 --extract-dir /restore \
+  --require-empty
 
 # Feed one volume from tape or spool:
 neotape-read --tape /dev/nst0 --connect tcp://tapehost:9000
@@ -373,7 +386,10 @@ neotape-read --spool ./in --connect unix:///tmp/extractor.sock
 ### `neotape-extractor` Options
 
 - `-l, --listen <tcp://|unix://>` (required).
-- `-o, --output <FILE|->` (default `-`, writes verified `ch_content` bytes).
+- `-o, --output <FILE|->` (default `-`, writes verified `ch_content` bytes;
+  mutually exclusive with `--extract-dir`).
+- `--extract-dir <DIR>`: extract verified `payload_pax` entries directly into
+  `<DIR>` via `openat` + `O_NOFOLLOW` containment (rejects `payload_raw`).
 - `--catalog-output <FILE>`: write leading `ch_catalog` payload bytes to a
   file (omitting damaged frames with a warning under the Advisory Catalog
   Exception).
@@ -383,7 +399,23 @@ neotape-read --spool ./in --connect unix:///tmp/extractor.sock
   `SIGINT` or `SIGTERM` to flush recovered bytes and stop (a second signal
   terminates immediately). `--salvage` exits with status `1` if zero valid
   NeoTape frames are recovered without reaching `archive_end`.
-- `--debug`.
+- `-v, --verbose` (repeatable; `--extract-dir` diagnostics), `--debug`.
+
+Extraction policy flags (`neotape-extractor --extract-dir` and `mt-pax --extract`):
+
+By default, the extractor restores `01777` mode bits and strips `setuid` and
+`setgid` bits. It overwrites existing entries without following symlinks. It
+allows symlink targets, skips `c` and `b` device nodes with a warning, and
+restores ownership only when running as root.
+
+- `--reject-unsafe-symlinks`: reject symlinks whose target is absolute or
+  escapes the extraction root.
+- `--numeric-owner`: use numeric `uid`/`gid` instead of `uname`/`gname` lookups.
+- `--no-same-owner` / `--same-owner`: disable or force ownership restoration.
+- `--preserve-special-bits`: restore `setuid` and `setgid` mode bits (`07777`).
+- `--allow-devices`: create `c`/`b` device nodes via `mknodat`.
+- `--keep-old-files`: skip entries whose target path already exists.
+- `--require-empty`: fail immediately if the target directory is not empty.
 
 If a wrong volume is loaded mid-restore (after at least one prior volume was
 accepted and before the new reader connection mutates validator state),

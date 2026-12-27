@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{ArgMatches, CommandFactory, ValueEnum};
+use clap::{ArgMatches, Args, CommandFactory, ValueEnum};
 use clap_complete::Shell;
 use neotape_core::common::{
     hex_decode_fixed, hex_decode_lower, hex_encode, parse_byte_size, parse_created_utc_arg,
@@ -26,6 +26,9 @@ use neotape_core::signature::{
 use neotape_core::validate::SignaturePolicy;
 use neotape_media::spool::scan_spool_files;
 use neotape_media::tape::{MediaError, MediaSource};
+use neotape_pax::extract::{
+    DevicePolicy, ExtractOptions, OverwritePolicy, OwnerRestorePolicy, SymlinkPolicy,
+};
 use neotape_pax::pipeline::PaxProgressState;
 use neotape_session::progress::{
     PeriodicProgress, ProgressMode, ProgressRenderMode, RateSampler, TransferCounters,
@@ -162,6 +165,96 @@ pub fn finalize_eject_after_completion(
                 format_media_error_with_hint(&err, true)
             ));
             base_exit_code | EXIT_EJECT_FAILED_BIT
+        }
+    }
+}
+
+/// Shared extraction safety and metadata policy flags for `neotape-extractor --extract-dir`
+/// and `mt-pax --extract`.
+#[derive(Debug, Clone, Args)]
+#[expect(clippy::struct_excessive_bools)]
+pub struct ExtractCliArgs {
+    /// Reject symlinks whose target is absolute or escapes the extraction root.
+    #[arg(long, help_heading = "Extraction Policy")]
+    pub reject_unsafe_symlinks: bool,
+
+    /// Use numeric `uid`/`gid` instead of `uname`/`gname` lookups when restoring ownership.
+    #[arg(long, help_heading = "Extraction Policy")]
+    pub numeric_owner: bool,
+
+    /// Do not restore file ownership even when running as root.
+    #[arg(long, conflicts_with = "same_owner", help_heading = "Extraction Policy")]
+    pub no_same_owner: bool,
+
+    /// Attempt to restore file ownership even when running as non-root.
+    #[arg(long, conflicts_with = "no_same_owner", help_heading = "Extraction Policy")]
+    pub same_owner: bool,
+
+    /// Allow restoring `setuid`/`setgid` mode bits (stripped by default; sticky bit `1777` is preserved).
+    #[arg(long, help_heading = "Extraction Policy")]
+    pub preserve_special_bits: bool,
+
+    /// Allow creating character and block device nodes (`c`/`b`; skipped with warning by default).
+    #[arg(long, help_heading = "Extraction Policy")]
+    pub allow_devices: bool,
+
+    /// Skip entries whose target path already exists instead of overwriting.
+    #[arg(long, help_heading = "Extraction Policy")]
+    pub keep_old_files: bool,
+
+    /// Refuse to extract into a non-empty target directory.
+    #[arg(long, help_heading = "Extraction Policy")]
+    pub require_empty: bool,
+}
+
+impl ExtractCliArgs {
+    /// Returns `true` if any extraction-only policy option was explicitly enabled.
+    #[must_use]
+    pub fn any_set(&self) -> bool {
+        self.reject_unsafe_symlinks
+            || self.numeric_owner
+            || self.no_same_owner
+            || self.same_owner
+            || self.preserve_special_bits
+            || self.allow_devices
+            || self.keep_old_files
+            || self.require_empty
+    }
+
+    /// Convert CLI flags into [`ExtractOptions`].
+    #[must_use]
+    pub fn into_options(&self, verbose: u8, log_label: &str) -> ExtractOptions {
+        let owner_policy = if self.no_same_owner {
+            OwnerRestorePolicy::Never
+        } else if self.same_owner {
+            OwnerRestorePolicy::Always
+        } else {
+            OwnerRestorePolicy::Auto
+        };
+        ExtractOptions {
+            owner_policy,
+            device_policy: if self.allow_devices {
+                DevicePolicy::Allow
+            } else {
+                DevicePolicy::SkipWithWarning
+            },
+            symlink_policy: if self.reject_unsafe_symlinks {
+                SymlinkPolicy::RejectUnsafe
+            } else {
+                SymlinkPolicy::AllowAll
+            },
+            overwrite_policy: if self.keep_old_files {
+                OverwritePolicy::KeepOld
+            } else {
+                OverwritePolicy::Overwrite
+            },
+            numeric_owner: self.numeric_owner,
+            preserve_special_bits: self.preserve_special_bits,
+            require_empty: self.require_empty,
+            verbose,
+            log_label: log_label.to_owned(),
+            progress_bytes: None,
+            progress_entries: None,
         }
     }
 }

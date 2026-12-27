@@ -309,3 +309,176 @@ fn gnu_tar_restores_negative_subsecond_mtime_per_posix() {
     assert_eq!(m125.mtime(), -2);
     assert_eq!(m125.mtime_nsec(), 750_000_000);
 }
+
+#[test]
+fn rust_pax_extractor_extracts_python_golden_vectors() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    use neotape_pax::extract::{ExtractOptions, PaxExtractor};
+
+    let dir = TempDir::new().unwrap();
+    let g_out = dir.path().join("golden_out");
+    let golden_bytes = fs::read(golden_dir().join("pax_extractable.tar")).unwrap();
+    let mut ext = PaxExtractor::open(&g_out, ExtractOptions::default()).unwrap();
+    ext.write_all(&golden_bytes).unwrap();
+    let sum = ext.finish(false).unwrap();
+    assert!(sum.saw_eoa);
+    assert_eq!(sum.entries_extracted, 9);
+    assert_eq!(fs::read(g_out.join("plain.txt")).unwrap(), b"plain-ascii\n");
+    assert_eq!(
+        fs::symlink_metadata(g_out.join("plain.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    let split_path = g_out.join("p".repeat(100)).join("n".repeat(80));
+    assert_eq!(fs::read(&split_path).unwrap(), b"split");
+    assert_eq!(
+        fs::symlink_metadata(&split_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    let deep_path = g_out
+        .join("dir_".repeat(40))
+        .join(format!("{}end.txt", "file_".repeat(25)));
+    assert_eq!(fs::read(&deep_path).unwrap(), b"deep");
+    assert_eq!(fs::metadata(&deep_path).unwrap().mtime(), 1_700_000_002);
+    assert_eq!(
+        fs::metadata(&deep_path).unwrap().mtime_nsec(),
+        500_000_000
+    );
+    assert_eq!(fs::read(g_out.join("檔案_αβγ.txt")).unwrap(), b"utf8-ok");
+    assert_eq!(fs::metadata(g_out.join("檔案_αβγ.txt")).unwrap().mtime(), -2);
+    let cp932 = g_out.join(Path::new(OsStr::from_bytes(b"raw_\x82\xa0_cp932.bin")));
+    assert_eq!(fs::read(&cp932).unwrap(), b"cp932-ok");
+    assert_eq!(
+        fs::metadata(g_out.join("plain.txt")).unwrap().ino(),
+        fs::metadata(g_out.join("sub/hardlink.txt")).unwrap().ino()
+    );
+    assert_eq!(
+        fs::read_link(g_out.join("sub/symlink_raw"))
+            .unwrap()
+            .as_os_str()
+            .as_bytes(),
+        b"../raw_\x82\xa0_cp932.bin"
+    );
+    assert!(
+        fs::symlink_metadata(g_out.join("sub/pipe"))
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+
+    let neg_out = dir.path().join("neg_out");
+    let neg_bytes = fs::read(golden_dir().join("pax_neg_subsec.tar")).unwrap();
+    let mut neg_ext = PaxExtractor::open(&neg_out, ExtractOptions::default()).unwrap();
+    neg_ext.write_all(&neg_bytes).unwrap();
+    neg_ext.finish(false).unwrap();
+    assert_eq!(fs::metadata(neg_out.join("neg_075.txt")).unwrap().mtime(), -1);
+    assert_eq!(
+        fs::metadata(neg_out.join("neg_075.txt"))
+            .unwrap()
+            .mtime_nsec(),
+        250_000_000
+    );
+    assert_eq!(fs::metadata(neg_out.join("neg_125.txt")).unwrap().mtime(), -2);
+    assert_eq!(
+        fs::metadata(neg_out.join("neg_125.txt"))
+            .unwrap()
+            .mtime_nsec(),
+        750_000_000
+    );
+}
+
+#[test]
+fn rust_pax_extractor_extracts_gnu_tar_and_bsdtar_archives() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    use neotape_pax::extract::{ExtractOptions, PaxExtractor};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("third_party_src");
+    fs::create_dir_all(src.join("sticky_dir")).unwrap();
+    fs::write(src.join("sticky_dir/hello.txt"), b"from-third-party-tar").unwrap();
+    fs::hard_link(
+        src.join("sticky_dir/hello.txt"),
+        src.join("sticky_dir/hello_link.txt"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("hello.txt", src.join("sticky_dir/sym")).unwrap();
+    fs::set_permissions(
+        src.join("sticky_dir/hello.txt"),
+        fs::Permissions::from_mode(0o4640),
+    )
+    .unwrap();
+    fs::set_permissions(
+        src.join("sticky_dir"),
+        fs::Permissions::from_mode(0o1755),
+    )
+    .unwrap();
+
+    for (tool, args) in [
+        ("tar", vec!["--format=posix", "-cf"]),
+        ("bsdtar", vec!["--format", "pax", "-cf"]),
+    ] {
+        let tar_file = dir.path().join(format!("{tool}.pax"));
+        let status = Command::new(tool)
+            .env("LC_ALL", "C.UTF-8")
+            .args(&args)
+            .arg(&tar_file)
+            .args(["-C"])
+            .arg(&src)
+            .arg("sticky_dir")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{tool} archive creation failed");
+
+        let dst = dir.path().join(format!("out_{tool}"));
+        let bytes = fs::read(&tar_file).unwrap();
+        let mut ext = PaxExtractor::open(&dst, ExtractOptions::default()).unwrap();
+        ext.write_all(&bytes).unwrap();
+        let sum = ext.finish(false).unwrap();
+        assert!(sum.saw_eoa);
+        assert_eq!(
+            fs::read(dst.join("sticky_dir/hello.txt")).unwrap(),
+            b"from-third-party-tar"
+        );
+        // Setuid 04000 stripped -> 0640; sticky 01000 preserved -> 01755.
+        assert_eq!(
+            fs::symlink_metadata(dst.join("sticky_dir/hello.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o0640
+        );
+        assert_eq!(
+            fs::symlink_metadata(dst.join("sticky_dir"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1755
+        );
+        assert_eq!(
+            fs::metadata(dst.join("sticky_dir/hello.txt")).unwrap().ino(),
+            fs::metadata(dst.join("sticky_dir/hello_link.txt"))
+                .unwrap()
+                .ino()
+        );
+        assert_eq!(
+            fs::read_link(dst.join("sticky_dir/sym"))
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"hello.txt"
+        );
+    }
+}

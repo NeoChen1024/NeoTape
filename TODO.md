@@ -28,7 +28,9 @@ implemented. Normative format and protocol rules remain in
   [docs/spec/11-future-extensions.md](docs/spec/11-future-extensions.md#partial-restore-tooling).
 - [ ] **File-level incremental backup (Plan v2)**
   Design and implement `/base_archive_uid/`, `/delete/`, `/meta/`, external
-  plan diffing, and incremental restore application. See
+  plan diffing, and staged incremental restore application on top of the native
+  `O_NOFOLLOW` PAX extractor (`neotape-extractor --extract-dir` and
+  `mt-pax --extract`). See
   [docs/spec/11-future-extensions.md](docs/spec/11-future-extensions.md).
 - [ ] **High-level multi-volume orchestrator**
   Provide a thin wrapper CLI or script over the composable low-level binaries

@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use neotape_core::format::{ArchiveEndSideband, ChannelType, FIXED_HEADER_SIZE};
+use neotape_core::format::{ArchiveEndSideband, ChannelType, FIXED_HEADER_SIZE, PayloadKind};
 use neotape_core::protocol::{Message, MessageType};
 use neotape_core::validate::{
     FrameDecision, FrameValidator, SignaturePolicy, SignatureStatus, ValidationMode,
@@ -124,6 +124,7 @@ pub struct ExtractorOptions {
     pub listen_address: EndpointAddress,
     pub listen_display: String,
     pub sig_policy: SignaturePolicy,
+    pub require_payload_kind: Option<PayloadKind>,
     pub salvage: bool,
     pub progress_mode: ProgressMode,
     pub stdout_streams_text: bool,
@@ -151,6 +152,7 @@ struct ExtractorState {
     validator: FrameValidator,
     mode: ValidationMode,
     sig_warning: SigWarningPolicy,
+    require_payload_kind: Option<PayloadKind>,
     debug: bool,
     saw_archive_end: bool,
     warned_sig_notice: bool,
@@ -207,6 +209,21 @@ impl ExtractorState {
         output: &mut dyn Write,
         catalog_output: &mut Option<Box<dyn Write>>,
     ) -> Result<(), String> {
+        if let Some(required) = self.require_payload_kind
+            && header.payload_kind != required
+        {
+            let got = match header.payload_kind {
+                PayloadKind::Raw => "payload_raw",
+                PayloadKind::Pax => "payload_pax",
+            };
+            let want = match required {
+                PayloadKind::Raw => "payload_raw",
+                PayloadKind::Pax => "payload_pax",
+            };
+            return Err(format!(
+                "archive payload_kind is {got}, but extraction into a directory requires {want} (use -o instead)"
+            ));
+        }
         match header.channel_type {
             ChannelType::Catalog => {
                 if let Some(cat_out) = catalog_output.as_deref_mut() {
@@ -447,7 +464,8 @@ fn handle_reader_frame(
         }
         RecordOutcome::LocalIoError(err) => {
             write_diagnostic(&format!("neotape-extractor: {err}"));
-            let _ = client.send_error("extractor output write failed");
+            let _ = client.send_error(&err);
+            let _ = client.shutdown_write();
             state.fatal_error = Some(err);
             return FrameStep::Disconnect;
         }
@@ -616,7 +634,7 @@ fn start_extractor_progress(
 /// `SIGINT`/`SIGTERM` in salvage mode), returning an [`ExtractorSummary`].
 pub fn run_tcp_extractor(
     opts: ExtractorOptions,
-    mut output: Box<dyn Write>,
+    output: &mut dyn Write,
     mut catalog_output: Option<Box<dyn Write>>,
 ) -> Result<ExtractorSummary, ExtractorError> {
     let listener = SocketListener::bind(&opts.listen_address)?;
@@ -645,6 +663,7 @@ pub fn run_tcp_extractor(
         validator,
         mode,
         sig_warning,
+        require_payload_kind: opts.require_payload_kind,
         debug: opts.debug,
         saw_archive_end: false,
         warned_sig_notice: false,
@@ -681,7 +700,7 @@ pub fn run_tcp_extractor(
         let complete = serve_reader_client(
             &mut client,
             &mut state,
-            &mut *output,
+            output,
             &mut catalog_output,
             salvage_wake_fd,
         );
