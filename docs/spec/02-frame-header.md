@@ -118,6 +118,12 @@ Value `0` uniformly indicates "unspecified" or "not applicable":
   each `ch_content` slice; MUST be `0` for `archive_end`. Readers MUST reject
   `0` on `ch_catalog` or `ch_content`, and non-zero values on `archive_end`.
 
+There is no slice `0`. On `ch_catalog` and `archive_end`, `slice_seq_num = 0`
+means "archive-level (not a content slice)". Content slices always start at
+`slice_seq_num = 1` whether or not a leading `ch_catalog` stream is present.
+This rule keeps every `ch_content` frame self-describing on later volumes and
+keeps `slice_seq_num` equal to Plan v1 `<slice>` one-to-one.
+
 ### `created_utc`
 
 `created_utc` records creation time in whole UTC seconds since

@@ -36,23 +36,24 @@ and the final `archive_end` frame occupies its own filemark-delimited tape file
 
 ### Leading Archive Catalog (`ch_catalog`)
 
-An archive MAY contain at most one `ch_catalog` stream. If present,
-`ch_catalog` MUST appear before the first `ch_content` slice (or before
-`archive_end` in a catalog-only archive). Writers MUST NOT emit `ch_catalog`
-after `ch_content` has started.
+An archive MAY contain at most one `ch_catalog` stream. `ch_catalog` is an
+archive-level stream, not a slice. If present, `ch_catalog` MUST appear before
+the first `ch_content` slice (or before `archive_end` in a catalog-only
+archive). Writers MUST NOT emit `ch_catalog` after `ch_content` has started.
 
-- `slice_seq_num` MUST be `0`.
+- `slice_seq_num` MUST be `0` (archive-level; there is no slice `0`).
 - `channel_frame_seq_num` starts at `1` and increments by `1` per frame.
 - The final `ch_catalog` frame sets `END = 1` and ends with a tape filemark.
 
 ### Content Slices (`ch_content`)
 
 A slice is a writer-declared content grouping identified by 1-based
-`slice_seq_num` (`1`, `2`, ..., `K`). Each slice carries one `ch_content`
-stream of one or more frames:
+`slice_seq_num` (`1`, `2`, ..., `K`). The presence or absence of a leading
+`ch_catalog` stream never changes content slice numbers. Each slice carries one
+`ch_content` stream of one or more frames:
 
-- `slice_seq_num` starts at `1` for the first content slice and increments by
-  `1` for each new slice.
+- `slice_seq_num` always starts at `1` for the first content slice and
+  increments by `1` for each new slice, matching Plan v1 `<slice>` one-to-one.
 - `channel_frame_seq_num` starts at `1` on the first frame of each slice and
   increments by `1` within that slice.
 - The final frame of the slice sets `END = 1` and ends with a tape filemark.
