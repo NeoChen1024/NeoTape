@@ -1,0 +1,429 @@
+//! End-to-end integration tests for Phase 2 read-only CLIs (`neotape-inspect`,
+//! `neotape-scan`, `neotape-catalog`, `neotape-dump`) driven by independent Python
+//! golden vectors and multi-volume spool fixtures.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use neotape_core::format::{
+    ArchiveEndSideband, ChannelType, FLAG_END, FLAG_SIDEBAND, PayloadKind, build_record,
+    chain_archive_digest_step, default_header_template, rebind_record_volume,
+};
+use neotape_core::resume::read_resume_file;
+use neotape_media::spool::SpoolWriter;
+use neotape_media::tape::MediaDevice;
+use tempfile::TempDir;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn golden_dir() -> PathBuf {
+    repo_root().join("tests/vectors/golden")
+}
+
+fn keys_dir() -> PathBuf {
+    repo_root().join("tests/vectors/keys")
+}
+
+#[test]
+fn inspect_verifies_golden_unsigned_signed_dependent_and_rejects_negative_frames() {
+    // 1. Unsigned 3-frame golden archive with BOT RECOVERY.TAR + replayed frame 2 on vol 2.
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("RECOVERY.TAR"), b"ignored-recovery-bundle").unwrap();
+    fs::write(
+        dir.path().join("NT000000.NTS"),
+        fs::read(golden_dir().join("unsigned_f1_catalog.bin")).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("NT000001.NTS"),
+        [
+            fs::read(golden_dir().join("unsigned_f2_content.bin")).unwrap(),
+            fs::read(golden_dir().join("unsigned_f2_replay_vol2.bin")).unwrap(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("NT000002.NTS"),
+        fs::read(golden_dir().join("unsigned_f3_end.bin")).unwrap(),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Compliance: PASS"), "stdout:\n{stdout}");
+    assert!(stdout.contains("Archive completeness: verified"), "stdout:\n{stdout}");
+    assert!(stdout.contains("Replayed frames:   1"), "stdout:\n{stdout}");
+
+    // 2. Signed golden archive with --verify-key --require-signed (pass) and wrong key (fail).
+    let signed_dir = TempDir::new().unwrap();
+    fs::write(
+        signed_dir.path().join("NT000000.NTS"),
+        fs::read(golden_dir().join("signed_f1_content.bin")).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        signed_dir.path().join("NT000001.NTS"),
+        fs::read(golden_dir().join("signed_f2_end.bin")).unwrap(),
+    )
+    .unwrap();
+
+    let ok_signed = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(signed_dir.path())
+        .args(["--verify-key"])
+        .arg(keys_dir().join("test_nopass.pub"))
+        .arg("--require-signed")
+        .output()
+        .unwrap();
+    assert_eq!(ok_signed.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&ok_signed.stdout).contains("Signatures valid:  2"));
+
+    let bad_key = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(signed_dir.path())
+        .args(["--verify-key"])
+        .arg(keys_dir().join("test_second.pub"))
+        .arg("--require-signed")
+        .output()
+        .unwrap();
+    assert_eq!(bad_key.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_key.stdout).contains("Compliance: FAIL"));
+
+    // Usage error: --require-signed without --verify-key exits 2.
+    let usage_err = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(signed_dir.path())
+        .arg("--require-signed")
+        .output()
+        .unwrap();
+    assert_eq!(usage_err.status.code(), Some(2));
+}
+
+#[test]
+fn inspect_warns_on_dependent_archive_and_fails_on_negative_frame() {
+    // Dependent raw archive emits prominent stderr warning on non-zero base_archive_uid.
+    let dep_dir = TempDir::new().unwrap();
+    fs::write(
+        dep_dir.path().join("NT000000.NTS"),
+        fs::read(golden_dir().join("dep_raw_f1_content.bin")).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dep_dir.path().join("NT000001.NTS"),
+        fs::read(golden_dir().join("dep_raw_f2_end.bin")).unwrap(),
+    )
+    .unwrap();
+    let dep_out = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(dep_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(dep_out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&dep_out.stderr).contains("base_archive_uid"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&dep_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dep_out.stdout).contains("Base archive UID:"));
+
+    // 4. Negative golden frame fails compliance with exit 1.
+    let neg_dir = TempDir::new().unwrap();
+    fs::write(
+        neg_dir.path().join("NT000000.NTS"),
+        fs::read(golden_dir().join("neg_bad_frame_hash.bin")).unwrap(),
+    )
+    .unwrap();
+    let neg_out = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(neg_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(neg_out.status.code(), Some(1));
+    let neg_stdout = String::from_utf8_lossy(&neg_out.stdout);
+    assert!(neg_stdout.contains("MISMATCH"), "stdout:\n{neg_stdout}");
+    assert!(neg_stdout.contains("Compliance: FAIL"), "stdout:\n{neg_stdout}");
+}
+
+#[test]
+fn catalog_extracts_and_formats_golden_spool_and_local_plan() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("NT000000.NTS"),
+        fs::read(golden_dir().join("unsigned_f1_catalog.bin")).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("NT000001.NTS"),
+        fs::read(golden_dir().join("unsigned_f2_content.bin")).unwrap(),
+    )
+    .unwrap();
+
+    // --format raw extracts exact Plan v1 bytes to file.
+    let plan_out = dir.path().join("extracted.plan");
+    let raw = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+        .args(["--spool"])
+        .arg(dir.path())
+        .args(["--format", "raw", "-o"])
+        .arg(&plan_out)
+        .output()
+        .unwrap();
+    assert_eq!(raw.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&raw.stderr));
+    let plan_bytes = fs::read(&plan_out).unwrap();
+    assert!(plan_bytes.starts_with(b"/neotape-plan/1\0\n"));
+
+    // --format list on spool prints slice 1 hello.txt.
+    let list = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+        .args(["--spool"])
+        .arg(dir.path())
+        .args(["--format", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(list.status.code(), Some(0));
+    let list_str = String::from_utf8_lossy(&list.stdout);
+    assert!(list_str.contains("hello.txt"), "stdout:\n{list_str}");
+    assert!(list_str.contains("alice/staff"), "stdout:\n{list_str}");
+    assert!(list_str.contains("2024-06-14T21:20:00Z"), "stdout:\n{list_str}");
+
+    // --format summary on local --plan file prints 1-based slice 1 totals.
+    let summary = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+        .args(["--plan"])
+        .arg(&plan_out)
+        .args(["--format", "summary"])
+        .output()
+        .unwrap();
+    assert_eq!(summary.status.code(), Some(0));
+    let sum_str = String::from_utf8_lossy(&summary.stdout);
+    assert!(
+        sum_str.contains("total: slices=1 entries=1 bytes=40"),
+        "stdout:\n{sum_str}"
+    );
+
+    // Usage error: --verify-key with --plan exits 2.
+    let bad_usage = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+        .args(["--plan"])
+        .arg(&plan_out)
+        .args(["--verify-key"])
+        .arg(keys_dir().join("test_nopass.pub"))
+        .output()
+        .unwrap();
+    assert_eq!(bad_usage.status.code(), Some(2));
+}
+
+fn build_two_volume_resume_fixture(
+    v1: &Path,
+    v2: &Path,
+) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let uid = [0x42u8; 32];
+    let mut h_cat = default_header_template(
+        PayloadKind::Pax,
+        4,
+        "resume-demo".to_owned(),
+        uid,
+        [0u8; 32],
+        1_718_400_000,
+    );
+    h_cat.channel_type = ChannelType::Catalog;
+    h_cat.slice_seq_num = 0;
+    h_cat.global_frame_seq_num = 1;
+    h_cat.channel_frame_seq_num = 1;
+    h_cat.volume_seq_num = 1;
+    h_cat.flags = FLAG_END;
+    let (f1, lh1, _) =
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h_cat, b"/neotape-plan/1\0\n", None).unwrap();
+
+    let mut h_s1 = default_header_template(
+        PayloadKind::Pax,
+        4,
+        "resume-demo".to_owned(),
+        uid,
+        [0u8; 32],
+        1_718_400_000,
+    );
+    h_s1.slice_seq_num = 1;
+    h_s1.global_frame_seq_num = 2;
+    h_s1.channel_frame_seq_num = 1;
+    h_s1.volume_seq_num = 1;
+    h_s1.flags = FLAG_END;
+    let (f2, lh2, _) =
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h_s1, b"slice-one-data", None).unwrap();
+
+    let mut h_s2 = h_s1;
+    h_s2.slice_seq_num = 2;
+    h_s2.global_frame_seq_num = 3;
+    h_s2.channel_frame_seq_num = 1;
+    h_s2.volume_seq_num = 1;
+    h_s2.flags = FLAG_END;
+    let (f3_v1, lh3, _) =
+        build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h_s2, b"slice-two-data", None).unwrap();
+
+    let mut f3_v2 = f3_v1.clone();
+    rebind_record_volume::<fn(&[u8; 32]) -> [u8; 72]>(&mut f3_v2, 2, &lh3, None).unwrap();
+
+    let c1 = chain_archive_digest_step(&[0u8; 32], &lh1);
+    let c2 = chain_archive_digest_step(&c1, &lh2);
+    let c3 = chain_archive_digest_step(&c2, &lh3);
+
+    let mut h_end = h_s2;
+    h_end.channel_type = ChannelType::ArchiveEnd;
+    h_end.slice_seq_num = 0;
+    h_end.global_frame_seq_num = 4;
+    h_end.channel_frame_seq_num = 0;
+    h_end.volume_seq_num = 2;
+    h_end.flags = FLAG_END | FLAG_SIDEBAND;
+    h_end.sideband_data = ArchiveEndSideband {
+        total_slices: 2,
+        total_content_bytes: 28,
+        archive_digest: c3,
+    }
+    .encode();
+    let (f4, _, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h_end, &[], None).unwrap();
+
+    fs::write(v1.join("NT000000.NTS"), b"BOT TAR PREFIX").unwrap();
+    {
+        let mut w1 = SpoolWriter::open(v1).unwrap();
+        w1.write_record(&f1).unwrap();
+        w1.write_filemark(1).unwrap();
+        w1.write_record(&f2).unwrap();
+        w1.write_filemark(1).unwrap();
+        w1.write_record(&f3_v1).unwrap();
+        w1.write_filemark(1).unwrap();
+    }
+    {
+        let mut w2 = SpoolWriter::open(v2).unwrap();
+        w2.write_record(&f3_v2).unwrap();
+        w2.write_filemark(1).unwrap();
+        w2.write_record(&f4).unwrap();
+        w2.write_filemark(1).unwrap();
+    }
+    (uid, c1, c2)
+}
+
+#[test]
+fn scan_deduplicates_archives_and_rebuilds_multi_volume_resume_file() {
+    let v1 = TempDir::new().unwrap();
+    let v2 = TempDir::new().unwrap();
+    let out_dir = TempDir::new().unwrap();
+    let (uid, c1, c2) = build_two_volume_resume_fixture(v1.path(), v2.path());
+
+    // Fast scan on v1 alone skips BOT prefix and finds 1 archive across 3 tapefiles.
+    let fast = Command::new(env!("CARGO_BIN_EXE_neotape-scan"))
+        .args(["--spool"])
+        .arg(v1.path())
+        .arg("-v")
+        .output()
+        .unwrap();
+    assert_eq!(fast.status.code(), Some(0));
+    let fast_out = String::from_utf8_lossy(&fast.stdout);
+    assert!(fast_out.contains("non-NeoTape prefix"), "stdout:\n{fast_out}");
+    assert!(fast_out.contains("Unique archives found: 1"), "stdout:\n{fast_out}");
+    assert!(fast_out.contains("Tapefiles scanned: 3"), "stdout:\n{fast_out}");
+
+    // Multiple volumes without --resume-output exits 2.
+    let multi_err = Command::new(env!("CARGO_BIN_EXE_neotape-scan"))
+        .args(["--spool"])
+        .arg(v1.path())
+        .args(["--spool"])
+        .arg(v2.path())
+        .output()
+        .unwrap();
+    assert_eq!(multi_err.status.code(), Some(2));
+
+    // Rebuild resume file across v1 + v2.
+    let resume_path = out_dir.path().join("rebuilt.resume");
+    let rebuilt = Command::new(env!("CARGO_BIN_EXE_neotape-scan"))
+        .args(["--spool"])
+        .arg(v1.path())
+        .args(["--spool"])
+        .arg(v2.path())
+        .args(["--resume-output"])
+        .arg(&resume_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        rebuilt.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
+    let state = read_resume_file(&resume_path).unwrap();
+    assert_eq!(state.header.archive_uid, uid);
+    assert_eq!(state.header.plan_blake3, None);
+    assert_eq!(state.points.len(), 2);
+    assert_eq!(state.points[0].slice, 1);
+    assert_eq!(state.points[0].global_seq, 2);
+    assert_eq!(state.points[0].volume, 1);
+    assert_eq!(state.points[0].content_bytes, 0);
+    assert_eq!(state.points[0].archive_digest, c1);
+    // Slice 2's first frame was replayed on volume 2, so its checkpoint volume must be 2.
+    assert_eq!(state.points[1].slice, 2);
+    assert_eq!(state.points[1].global_seq, 3);
+    assert_eq!(state.points[1].volume, 2);
+    assert_eq!(state.points[1].content_bytes, 14);
+    assert_eq!(state.points[1].archive_digest, c2);
+    assert_eq!(state.archive_end, Some(4));
+
+    // Passing only v2 (starts at global frame 3 != 1) must fail and write no resume file.
+    let bad_resume = out_dir.path().join("should_not_exist.resume");
+    let v2_only = Command::new(env!("CARGO_BIN_EXE_neotape-scan"))
+        .args(["--spool"])
+        .arg(v2.path())
+        .args(["--resume-output"])
+        .arg(&bad_resume)
+        .output()
+        .unwrap();
+    assert_eq!(v2_only.status.code(), Some(1));
+    assert!(!bad_resume.exists());
+}
+
+#[test]
+fn dump_rejects_non_char_device_and_non_empty_target() {
+    let dir = TempDir::new().unwrap();
+    let fake_tape = dir.path().join("not_a_tape");
+    fs::write(&fake_tape, b"regular-file").unwrap();
+    let empty_target = dir.path().join("empty_out");
+
+    let not_chr = Command::new(env!("CARGO_BIN_EXE_neotape-dump"))
+        .args(["--tape"])
+        .arg(&fake_tape)
+        .args(["--spool"])
+        .arg(&empty_target)
+        .output()
+        .unwrap();
+    assert_eq!(not_chr.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&not_chr.stderr).contains("not a character device"),
+        "stderr: {}",
+        String::from_utf8_lossy(&not_chr.stderr)
+    );
+
+    let non_empty = dir.path().join("non_empty");
+    fs::create_dir(&non_empty).unwrap();
+    fs::write(non_empty.join("existing"), b"x").unwrap();
+    let non_empty_out = Command::new(env!("CARGO_BIN_EXE_neotape-dump"))
+        .args(["--tape"])
+        .arg(&fake_tape)
+        .args(["--spool"])
+        .arg(&non_empty)
+        .output()
+        .unwrap();
+    assert_eq!(non_empty_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&non_empty_out.stderr).contains("not empty"),
+        "stderr: {}",
+        String::from_utf8_lossy(&non_empty_out.stderr)
+    );
+}

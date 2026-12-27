@@ -17,6 +17,10 @@ pub const ARCHIVE_PREFIX_SIZE: usize = 160;
 pub const MIN_BLOCK_SIZE_KIB: u16 = 4;
 /// Maximum allowed `volume_block_size_kib` (8 MiB).
 pub const MAX_BLOCK_SIZE_KIB: u16 = 8192;
+/// Minimum allowed NeoTape record size in bytes (4 KiB).
+pub const MIN_BLOCK_SIZE: usize = (MIN_BLOCK_SIZE_KIB as usize) * 1024;
+/// Maximum allowed NeoTape record size in bytes (8 MiB).
+pub const MAX_BLOCK_SIZE: usize = (MAX_BLOCK_SIZE_KIB as usize) * 1024;
 
 pub const ARCHIVE_NAME_SIZE: usize = 64;
 pub const ARCHIVE_UID_SIZE: usize = 32;
@@ -502,6 +506,12 @@ fn encode_header_raw(header: &FrameHeader) -> Result<HeaderBytes, FormatError> {
     out[OFF_SIGNATURE..OFF_SIGNATURE + SIGNATURE_SIZE].copy_from_slice(&header.signature);
     out[OFF_FRAME_HASH..OFF_FRAME_HASH + HASH_SIZE].copy_from_slice(&header.frame_hash);
     Ok(out)
+}
+
+/// Return `true` if `bytes` begins with the 8-byte NeoTape frame magic (`NeoTape\0`).
+#[must_use]
+pub fn has_frame_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= MAGIC.len() && bytes[..MAGIC.len()] == MAGIC
 }
 
 /// Inspect the 12-byte common prefix (`magic`, `header_version`, `payload_kind`,

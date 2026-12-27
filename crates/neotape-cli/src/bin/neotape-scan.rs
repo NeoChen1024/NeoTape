@@ -1,5 +1,444 @@
+//! `neotape-scan`: scan archive identities per tape file and optionally rebuild `.resume`.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use clap::{CommandFactory, FromArgMatches, Parser};
+use neotape_cli::{
+    CliError, EXIT_ERROR, EXIT_OK, channel_type_name, collect_ordered_media_sources,
+    payload_kind_name, run_cli,
+};
+use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode};
+use neotape_core::format::{ArchiveUid, ChannelType, FrameHeader, decode_header, has_frame_magic};
+use neotape_core::resume::{
+    ResumeHeader, ResumePoint, encode_resume_archive_end, encode_resume_header, encode_resume_point,
+};
+use neotape_core::signature::signature_key_id;
+use neotape_core::validate::{FrameDecision, FrameValidator, SignaturePolicy, ValidationMode};
+use neotape_media::spool::{read_spool_file_prefix, scan_spool_files};
+use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "neotape-scan",
+    version,
+    about = "Scan first frames per tape file for archive identities or rebuild a resume file"
+)]
+struct Cli {
+    /// Linux tape device path (repeatable in volume order with --resume-output).
+    #[arg(long = "tape", id = "tape", value_name = "DEV")]
+    tape: Vec<PathBuf>,
+
+    /// Spool directory path (repeatable in volume order with --resume-output).
+    #[arg(long = "spool", id = "spool", value_name = "DIR")]
+    spool: Vec<PathBuf>,
+
+    /// Rebuild a `.resume` file by scanning all frames from global frame 1 across volumes.
+    #[arg(long, value_name = "FILE")]
+    resume_output: Option<PathBuf>,
+
+    /// Print every tape file's first frame and whether it starts a new archive.
+    #[arg(short = 'v', long)]
+    verbose: bool,
+}
+
+struct ScanAccumulator {
+    seen_uids: HashSet<ArchiveUid>,
+    tapefiles_scanned: u64,
+    verbose: bool,
+}
+
+impl ScanAccumulator {
+    fn new(verbose: bool) -> Self {
+        Self {
+            seen_uids: HashSet::new(),
+            tapefiles_scanned: 0,
+            verbose,
+        }
+    }
+
+    fn record_first_frame(&mut self, tapefile_num: u64, header: &FrameHeader) {
+        self.tapefiles_scanned += 1;
+        let is_new = self.seen_uids.insert(header.archive_uid);
+        if is_new && header.has_base_archive() {
+            eprintln!(
+                "neotape-scan: warning: archive {} depends on parent base_archive_uid={}",
+                hex_encode(&header.archive_uid),
+                hex_encode(&header.base_archive_uid)
+            );
+        }
+
+        let uid_hex = hex_encode(&header.archive_uid);
+        let name_esc = escape_bytes_for_diagnostic(header.archive_name.as_bytes());
+        let created = format_utc_iso8601(header.created_utc);
+        let pkind = payload_kind_name(header.payload_kind);
+        let base_suffix = if header.has_base_archive() {
+            format!(" base_archive_uid={}", hex_encode(&header.base_archive_uid))
+        } else {
+            String::new()
+        };
+
+        if self.verbose {
+            println!(
+                "Tapefile #{tapefile_num}: channel={} global_frame_seq_num={} slice_seq_num={} channel_frame_seq_num={} archive_uid={uid_hex}{base_suffix} archive_name=\"{name_esc}\" payload_kind={pkind} created_utc={created} new_archive={}",
+                channel_type_name(header.channel_type),
+                header.global_frame_seq_num,
+                header.slice_seq_num,
+                header.channel_frame_seq_num,
+                if is_new { "yes" } else { "no" }
+            );
+        } else if is_new {
+            println!(
+                "Archive first seen at tapefile #{tapefile_num}: archive_uid={uid_hex}{base_suffix} archive_name=\"{name_esc}\" payload_kind={pkind} created_utc={created}"
+            );
+        }
+    }
+}
+
+fn scan_spool_fast(
+    root: &Path,
+    acc: &mut ScanAccumulator,
+    verbose: bool,
+) -> Result<Vec<String>, CliError> {
+    let scan = scan_spool_files(root).map_err(|e| CliError::runtime(e.to_string()))?;
+    for w in scan.warnings {
+        eprintln!("neotape-scan: warning: {w}");
+    }
+    let mut issues = Vec::new();
+    let mut saw_frame = false;
+    for (file_num, path) in scan.files {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let prefix = match read_spool_file_prefix(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                issues.push(format!("tapefile #{file_num} ({name}): {e}"));
+                continue;
+            }
+        };
+        if prefix.is_empty() {
+            continue;
+        }
+        if !saw_frame && !has_frame_magic(&prefix) {
+            if verbose {
+                println!("Tapefile #{file_num}: non-NeoTape prefix");
+            }
+            continue;
+        }
+        saw_frame = true;
+        match decode_header(&prefix) {
+            Ok(hdr) => acc.record_first_frame(file_num, &hdr),
+            Err(e) => issues.push(format!("tapefile #{file_num} ({name}): {e}")),
+        }
+    }
+    Ok(issues)
+}
+
+fn scan_tape_fast(
+    dev: &Path,
+    acc: &mut ScanAccumulator,
+    verbose: bool,
+) -> Result<Vec<String>, CliError> {
+    let mut reader = RecordReader::open(&MediaSource::Tape(dev.to_path_buf()))
+        .map_err(|e| CliError::runtime(e.to_string()))?;
+    let mut issues = Vec::new();
+    let mut saw_frame = false;
+    loop {
+        match reader
+            .next_record()
+            .map_err(|e| CliError::runtime(e.to_string()))?
+        {
+            RecordEvent::End => break,
+            RecordEvent::Filemark { .. } => {}
+            RecordEvent::Record {
+                data,
+                file_num,
+                source_name,
+            } => {
+                if !saw_frame && !has_frame_magic(&data) {
+                    if verbose {
+                        println!("Tapefile #{file_num}: non-NeoTape prefix");
+                    }
+                    reader
+                        .skip_file()
+                        .map_err(|e| CliError::runtime(e.to_string()))?;
+                    continue;
+                }
+                saw_frame = true;
+                match decode_header(&data) {
+                    Ok(hdr) => acc.record_first_frame(file_num, &hdr),
+                    Err(e) => issues.push(format!("tapefile #{file_num} ({source_name}): {e}")),
+                }
+                reader
+                    .skip_file()
+                    .map_err(|e| CliError::runtime(e.to_string()))?;
+            }
+        }
+    }
+    Ok(issues)
+}
+
+struct ResumeScanState {
+    first_header: Option<FrameHeader>,
+    points: Vec<ResumePoint>,
+    archive_end: Option<u64>,
+    issues: Vec<String>,
+    seeded: bool,
+}
+
+impl ResumeScanState {
+    fn new() -> Self {
+        Self {
+            first_header: None,
+            points: Vec::new(),
+            archive_end: None,
+            issues: Vec::new(),
+            seeded: false,
+        }
+    }
+
+    fn process_validated_frame(
+        &mut self,
+        header: &FrameHeader,
+        is_replay: bool,
+        content_before: u64,
+        digest_before: [u8; 32],
+    ) {
+        if is_replay {
+            if let Some(last) = self.points.last_mut()
+                && last.global_seq == header.global_frame_seq_num
+            {
+                last.volume = header.volume_seq_num;
+            }
+            return;
+        }
+        if self.first_header.is_none() {
+            self.first_header = Some(header.clone());
+        }
+        match header.channel_type {
+            ChannelType::ArchiveEnd => {
+                self.archive_end = Some(header.global_frame_seq_num);
+            }
+            ChannelType::Content if header.channel_frame_seq_num == 1 => {
+                self.points.push(ResumePoint {
+                    slice: header.slice_seq_num,
+                    global_seq: header.global_frame_seq_num,
+                    volume: header.volume_seq_num,
+                    content_bytes: content_before,
+                    archive_digest: digest_before,
+                });
+            }
+            ChannelType::Catalog | ChannelType::Content => {}
+        }
+    }
+}
+
+fn scan_volume_for_resume(
+    source: &MediaSource,
+    validator: &mut FrameValidator,
+    state: &mut ResumeScanState,
+    acc: &mut ScanAccumulator,
+    verbose: bool,
+) -> Result<(), CliError> {
+    println!("Source: {}", source.display_label());
+    let mut reader = RecordReader::open(source).map_err(|e| CliError::runtime(e.to_string()))?;
+    let mut saw_frame_on_volume = false;
+    let mut first_in_file = true;
+
+    loop {
+        match reader
+            .next_record()
+            .map_err(|e| CliError::runtime(e.to_string()))?
+        {
+            RecordEvent::End => break,
+            RecordEvent::Filemark { .. } => {
+                first_in_file = true;
+            }
+            RecordEvent::Record {
+                data,
+                file_num,
+                source_name,
+            } => {
+                if !saw_frame_on_volume && !has_frame_magic(&data) {
+                    if verbose && first_in_file {
+                        println!("Tapefile #{file_num}: non-NeoTape prefix");
+                    }
+                    reader
+                        .skip_file()
+                        .map_err(|e| CliError::runtime(e.to_string()))?;
+                    first_in_file = true;
+                    continue;
+                }
+                saw_frame_on_volume = true;
+
+                if !state.seeded {
+                    let hdr = decode_header(&data).map_err(|e| {
+                        CliError::runtime(format!("tapefile #{file_num} ({source_name}): {e}"))
+                    })?;
+                    if hdr.global_frame_seq_num != 1 {
+                        return Err(CliError::runtime(format!(
+                            "--resume-output needs the archive from global frame 1, but {} starts at global frame {}; pass the volumes in order",
+                            source.display_label(),
+                            hdr.global_frame_seq_num
+                        )));
+                    }
+                    state.seeded = true;
+                }
+
+                let content_before = validator.total_content_bytes();
+                let digest_before = validator.archive_digest();
+
+                match validator.validate_record(&data) {
+                    Ok(FrameDecision::Accepted {
+                        header,
+                        is_replay,
+                        warnings,
+                        ..
+                    }) => {
+                        for w in warnings {
+                            eprintln!("neotape-scan: warning: {w}");
+                        }
+                        if first_in_file {
+                            acc.record_first_frame(file_num, &header);
+                            first_in_file = false;
+                        }
+                        state.process_validated_frame(
+                            &header,
+                            is_replay,
+                            content_before,
+                            digest_before,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        state
+                            .issues
+                            .push(format!("tapefile #{file_num} ({source_name}): {e}"));
+                        first_in_file = false;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_for_resume(
+    sources: &[MediaSource],
+    acc: &mut ScanAccumulator,
+    verbose: bool,
+) -> Result<ResumeScanState, CliError> {
+    let mut validator = FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly)
+        .map_err(|e| CliError::runtime(e.to_string()))?;
+    let mut state = ResumeScanState::new();
+    for source in sources {
+        scan_volume_for_resume(source, &mut validator, &mut state, acc, verbose)?;
+    }
+    Ok(state)
+}
+
+fn write_resume_output(
+    path: &Path,
+    state: &ResumeScanState,
+    archive_count: usize,
+) -> Result<(), CliError> {
+    let Some(ref first) = state.first_header else {
+        return Err(CliError::runtime(format!(
+            "--resume-output needs exactly one archive on the sources; found {archive_count}"
+        )));
+    };
+    if archive_count != 1 {
+        return Err(CliError::runtime(format!(
+            "--resume-output needs exactly one archive on the sources; found {archive_count}"
+        )));
+    }
+    let header = ResumeHeader {
+        archive_uid: first.archive_uid,
+        base_archive_uid: first.base_archive_uid,
+        payload_kind: first.payload_kind,
+        block_size_kib: first.volume_block_size_kib,
+        created_utc: first.created_utc,
+        sign_key_id: first
+            .is_signed()
+            .then(|| signature_key_id(&first.signature)),
+        plan_blake3: None,
+        archive_name: first.archive_name.clone(),
+    };
+    let mut bytes =
+        encode_resume_header(&header).map_err(|e| CliError::runtime(e.to_string()))?;
+    for point in &state.points {
+        bytes.extend_from_slice(&encode_resume_point(point));
+    }
+    if let Some(end_seq) = state.archive_end {
+        bytes.extend_from_slice(&encode_resume_archive_end(end_seq));
+    }
+    let mut file = File::create(path)
+        .map_err(|e| CliError::runtime(format!("open {}: {e}", path.display())))?;
+    file.write_all(&bytes)
+        .map_err(|e| CliError::runtime(format!("write {}: {e}", path.display())))?;
+    file.flush()
+        .map_err(|e| CliError::runtime(format!("flush {}: {e}", path.display())))?;
+    Ok(())
+}
+
+fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
+    if sources.is_empty() {
+        return Err(CliError::usage(
+            "at least one --tape or --spool source is required",
+        ));
+    }
+    if sources.len() > 1 && cli.resume_output.is_none() {
+        return Err(CliError::usage(
+            "multiple --tape/--spool volumes require --resume-output",
+        ));
+    }
+
+    let mut acc = ScanAccumulator::new(cli.verbose);
+    let issues = if let Some(ref resume_path) = cli.resume_output {
+        let state = scan_for_resume(sources, &mut acc, cli.verbose)?;
+        if state.issues.is_empty() {
+            write_resume_output(resume_path, &state, acc.seen_uids.len())?;
+        }
+        state.issues
+    } else {
+        let source = &sources[0];
+        println!("Source: {}", source.display_label());
+        match source {
+            MediaSource::Spool(root) => scan_spool_fast(root, &mut acc, cli.verbose)?,
+            MediaSource::Tape(dev) => scan_tape_fast(dev, &mut acc, cli.verbose)?,
+        }
+    };
+
+    println!("Unique archives found: {}", acc.seen_uids.len());
+    println!("Tapefiles scanned: {}", acc.tapefiles_scanned);
+
+    if issues.is_empty() {
+        Ok(EXIT_OK)
+    } else {
+        eprintln!(
+            "neotape-scan: {} issue{}",
+            issues.len(),
+            if issues.len() == 1 { "" } else { "s" }
+        );
+        for issue in &issues {
+            eprintln!("  - {issue}");
+        }
+        Ok(EXIT_ERROR)
+    }
+}
+
 fn main() -> ExitCode {
-    neotape_cli::unimplemented_bin("neotape-scan")
+    let matches = Cli::command().get_matches();
+    let sources = collect_ordered_media_sources(&matches);
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(e) => e.exit(),
+    };
+    run_cli("neotape-scan", || run(&cli, &sources))
 }
