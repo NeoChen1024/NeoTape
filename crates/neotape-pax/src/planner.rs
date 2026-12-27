@@ -423,27 +423,7 @@ impl<W: Write, R: PlanReporter> Scanner<'_, W, R> {
         entry.gname = self.name_cache.resolve_group(entry.gid);
     }
 
-    fn enqueue_dir(
-        &mut self,
-        path: PathBuf,
-        spec: Arc<SourceSpec>,
-        root_device: Option<u64>,
-    ) -> Result<(), PlannerError> {
-        while self.frontier.len() >= DIRECTORY_FRONTIER_CAPACITY {
-            self.process_one_dir()?;
-        }
-        self.frontier.push_back(DirWork {
-            path,
-            spec,
-            root_device,
-        });
-        Ok(())
-    }
-
-    fn process_one_dir(&mut self) -> Result<(), PlannerError> {
-        let Some(dir) = self.frontier.pop_front() else {
-            return Ok(());
-        };
+    fn process_dir(&mut self, dir: &DirWork) -> Result<(), PlannerError> {
         let children = match sorted_children(&dir.path) {
             Ok(c) => c,
             Err(err) => {
@@ -480,6 +460,7 @@ impl<W: Write, R: PlanReporter> Scanner<'_, W, R> {
                 .collect()
         };
 
+        let mut child_dirs = Vec::new();
         for outcome in outcomes {
             if let Some(w) = outcome.warning {
                 self.packer.reporter.warn(&w);
@@ -488,15 +469,31 @@ impl<W: Write, R: PlanReporter> Scanner<'_, W, R> {
                 continue;
             };
             self.resolve_names(&mut entry);
-            let is_dir = entry.kind == PlanKind::Directory;
-            let child_dir = if is_dir {
-                Some(entry.source_path.clone())
-            } else {
-                None
-            };
+            if entry.kind == PlanKind::Directory {
+                child_dirs.push(entry.source_path.clone());
+            }
             self.packer.add(entry)?;
-            if let Some(path) = child_dir {
-                self.enqueue_dir(path, Arc::clone(&dir.spec), dir.root_device)?;
+        }
+
+        // Push child directories iteratively (no mutual recursion -> O(1) call stack on
+        // arbitrarily wide trees, fixing B5). When the frontier is at or above the soft
+        // BFS cap, the main loop switches to DFS (`pop_back`), so push in reverse order to
+        // preserve deterministic lexicographical traversal.
+        if self.frontier.len().saturating_add(child_dirs.len()) >= DIRECTORY_FRONTIER_CAPACITY {
+            for path in child_dirs.into_iter().rev() {
+                self.frontier.push_back(DirWork {
+                    path,
+                    spec: Arc::clone(&dir.spec),
+                    root_device: dir.root_device,
+                });
+            }
+        } else {
+            for path in child_dirs {
+                self.frontier.push_back(DirWork {
+                    path,
+                    spec: Arc::clone(&dir.spec),
+                    root_device: dir.root_device,
+                });
             }
         }
         Ok(())
@@ -521,9 +518,19 @@ impl<W: Write, R: PlanReporter> Scanner<'_, W, R> {
         let is_dir = entry.kind == PlanKind::Directory;
         self.packer.add(entry)?;
         if is_dir {
-            self.enqueue_dir(spec.open_path.clone(), spec, root_device)?;
+            self.frontier.push_back(DirWork {
+                path: spec.open_path.clone(),
+                spec,
+                root_device,
+            });
             while !self.frontier.is_empty() {
-                self.process_one_dir()?;
+                let dir = if self.frontier.len() >= DIRECTORY_FRONTIER_CAPACITY {
+                    self.frontier.pop_back()
+                } else {
+                    self.frontier.pop_front()
+                }
+                .expect("frontier non-empty");
+                self.process_dir(&dir)?;
             }
         }
         Ok(())
@@ -669,5 +676,37 @@ mod tests {
         assert_eq!(first_slice, Some(1));
         assert!(saw_hardlink);
         assert!(saw_hash);
+    }
+
+    #[test]
+    fn wide_directory_tree_exceeding_frontier_cap_does_not_overflow_small_stack() {
+        // B5: create 4,300 sibling directories (> DIRECTORY_FRONTIER_CAPACITY = 4096)
+        // and run generate_plan inside a 512 KiB stack thread to prove O(1) call-stack usage.
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("wide");
+        fs::create_dir(&root).unwrap();
+        for i in 0..4_300u32 {
+            fs::create_dir(root.join(format!("d{i:04}"))).unwrap();
+        }
+
+        let base = dir.path().to_path_buf();
+        let handle = std::thread::Builder::new()
+            .name("b5-small-stack".to_owned())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let cfg = PlannerConfig {
+                    chdir: Some(base.as_os_str().as_encoded_bytes().to_vec()),
+                    sources: vec![OsString::from("wide")],
+                    io_threads: 1,
+                    ..PlannerConfig::default()
+                };
+                let mut out = Vec::new();
+                let mut rep = SilentReporter;
+                generate_plan(&cfg, &base, &mut out, &mut rep).unwrap()
+            })
+            .unwrap();
+        let summary = handle.join().unwrap();
+        // Root + 4,300 child directories = 4,301 entries.
+        assert_eq!(summary.total_entries, 4_301);
     }
 }

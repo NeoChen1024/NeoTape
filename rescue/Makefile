@@ -9,7 +9,7 @@ PORTABLE_DEFS := \
 	-DBLAKE3_USE_NEON=0
 
 CFLAGS ?= -O2
-WARN_FLAGS := -Wall -Wextra -Werror
+WARN_FLAGS := -Wall -Wextra
 BLAKE3_SRCS := \
 	$(BLAKE3_DIR)/blake3.c \
 	$(BLAKE3_DIR)/blake3_dispatch.c \

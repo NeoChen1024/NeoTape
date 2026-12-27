@@ -102,6 +102,12 @@ pub enum ValidationError {
     Configuration(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayRecord {
+    Hash(Hash),
+    AdvisoryDroppedCatalog,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveReplay {
     next_expected_global_seq: u64,
@@ -148,8 +154,10 @@ pub struct FrameValidator {
     digest_chain: Hash,
     had_advisory_catalog_failure: bool,
 
-    replay_window: VecDeque<(u64, Hash)>,
+    replay_window: VecDeque<(u64, ReplayRecord)>,
     active_replay: Option<ActiveReplay>,
+    salvage_archive_uid: Option<[u8; 32]>,
+    salvage_max_global_seq: u64,
 }
 
 impl FrameValidator {
@@ -180,6 +188,8 @@ impl FrameValidator {
                 usize::try_from(MAX_REPLAY_WINDOW).expect("1024 fits in usize"),
             ),
             active_replay: None,
+            salvage_archive_uid: None,
+            salvage_max_global_seq: 0,
         })
     }
 
@@ -236,6 +246,12 @@ impl FrameValidator {
     /// verification) so any frame belonging to another archive is rejected immediately.
     pub fn pin_archive_uid(&mut self, uid: [u8; 32]) {
         self.pinned_uid = Some(uid);
+    }
+
+    /// Clear any in-progress replay suffix state when a reader connection is rejected or
+    /// disconnected mid-replay so a subsequent connection starts cleanly.
+    pub fn abort_pending_replay(&mut self) {
+        self.active_replay = None;
     }
 
     /// Confirm that any active `ch_catalog` stream or `ch_content` slice reached `END = 1`.
@@ -298,15 +314,15 @@ impl FrameValidator {
         Ok(SignatureStatus::Verified)
     }
 
-    fn record_replay_hash(&mut self, global_seq: u64, logical_hash: Hash) {
+    fn record_replay_hash(&mut self, global_seq: u64, entry: ReplayRecord) {
         let cap = usize::try_from(MAX_REPLAY_WINDOW).expect("1024 fits in usize");
         if self.replay_window.len() == cap {
             self.replay_window.pop_front();
         }
-        self.replay_window.push_back((global_seq, logical_hash));
+        self.replay_window.push_back((global_seq, entry));
     }
 
-    fn lookup_replay_hash(&self, global_seq: u64) -> Option<Hash> {
+    fn lookup_replay_hash(&self, global_seq: u64) -> Option<ReplayRecord> {
         self.replay_window
             .iter()
             .find(|(seq, _)| *seq == global_seq)
@@ -438,12 +454,47 @@ impl FrameValidator {
                 };
             }
         };
+        // Lock salvage output onto one archive_uid (preferring pinned_uid if configured)
+        // so unrelated archives on the same volume are never concatenated.
+        let target_uid = if let Some(pinned) = self.pinned_uid {
+            pinned
+        } else if let Some(selected) = self.salvage_archive_uid {
+            selected
+        } else {
+            self.salvage_archive_uid = Some(header.archive_uid);
+            header.archive_uid
+        };
+        if header.archive_uid != target_uid {
+            return FrameDecision::SalvageSkipped {
+                warning: format!(
+                    "salvage skipped frame from different archive_uid={}",
+                    hex_encode(&header.archive_uid)
+                ),
+            };
+        }
+
         let mut warnings = Vec::new();
         if header.has_base_archive() {
             warnings.push(format!(
                 "archive depends on parent base_archive_uid={}; salvage extracts only this archive's ch_content",
                 hex_encode(&header.base_archive_uid)
             ));
+        }
+
+        // Suppress already-emitted frames (replays across volume boundaries) so salvage
+        // never duplicates payload bytes (`04-validation.md#replayed-records`).
+        if header.global_frame_seq_num <= self.salvage_max_global_seq {
+            return FrameDecision::Accepted {
+                header,
+                logical_hash,
+                is_replay: true,
+                signature_status,
+                warnings,
+            };
+        }
+        self.salvage_max_global_seq = header.global_frame_seq_num;
+        if header.channel_type == ChannelType::ArchiveEnd {
+            self.phase = ArchivePhase::Closed;
         }
         FrameDecision::Accepted {
             header,
@@ -496,7 +547,21 @@ impl FrameValidator {
         let mut dummy_warnings = Vec::new();
         self.check_or_init_identity(header, prefix, &mut dummy_warnings)?;
         self.had_advisory_catalog_failure = true;
-        self.advance_logical_frame(header, logical_hash, &mut dummy_warnings)
+        if header.global_frame_seq_num != self.next_global_seq {
+            return Err(ValidationError::Sequence(format!(
+                "global_frame_seq_num gap: expected {}, got {}",
+                self.next_global_seq, header.global_frame_seq_num
+            )));
+        }
+        self.validate_catalog_frame(header, logical_hash)?;
+        // Store `AdvisoryDroppedCatalog` rather than the corrupted hash so a clean replay
+        // on a later volume is suppressed without falsely colliding against the damaged frame.
+        self.record_replay_hash(
+            header.global_frame_seq_num,
+            ReplayRecord::AdvisoryDroppedCatalog,
+        );
+        self.next_global_seq += 1;
+        Ok(())
     }
 
     fn check_or_init_identity(
@@ -605,10 +670,20 @@ impl FrameValidator {
                         "cannot verify replay at global_seq={gseq}: outside retained window"
                     )));
                 };
-                if prior != logical_hash {
-                    return Err(ValidationError::Replay(format!(
-                        "conflicting replay payload at global_seq={gseq}"
-                    )));
+                match prior {
+                    ReplayRecord::Hash(expected_hash) if expected_hash != logical_hash => {
+                        return Err(ValidationError::Replay(format!(
+                            "conflicting replay payload at global_seq={gseq}"
+                        )));
+                    }
+                    ReplayRecord::AdvisoryDroppedCatalog
+                        if header.channel_type != ChannelType::Catalog =>
+                    {
+                        return Err(ValidationError::Replay(format!(
+                            "conflicting replay channel for advisory-dropped catalog at global_seq={gseq}"
+                        )));
+                    }
+                    _ => {}
                 }
                 let next_expected = expected_gseq + 1;
                 if next_expected == self.next_global_seq {
@@ -636,10 +711,20 @@ impl FrameValidator {
                     "cannot verify replay at global_seq={gseq}: outside retained {MAX_REPLAY_WINDOW}-frame window"
                 )));
             };
-            if prior != logical_hash {
-                return Err(ValidationError::Replay(format!(
-                    "conflicting replay payload at global_seq={gseq}"
-                )));
+            match prior {
+                ReplayRecord::Hash(expected_hash) if expected_hash != logical_hash => {
+                    return Err(ValidationError::Replay(format!(
+                        "conflicting replay payload at global_seq={gseq}"
+                    )));
+                }
+                ReplayRecord::AdvisoryDroppedCatalog
+                    if header.channel_type != ChannelType::Catalog =>
+                {
+                    return Err(ValidationError::Replay(format!(
+                        "conflicting replay channel for advisory-dropped catalog at global_seq={gseq}"
+                    )));
+                }
+                _ => {}
             }
             if gseq + 1 < self.next_global_seq {
                 self.active_replay = Some(ActiveReplay {
@@ -871,7 +956,7 @@ impl FrameValidator {
             ChannelType::Content => self.validate_content_frame(header, logical_hash)?,
             ChannelType::ArchiveEnd => self.validate_archive_end_frame(header, warnings)?,
         }
-        self.record_replay_hash(header.global_frame_seq_num, logical_hash);
+        self.record_replay_hash(header.global_frame_seq_num, ReplayRecord::Hash(logical_hash));
         self.next_global_seq += 1;
         Ok(())
     }

@@ -77,6 +77,13 @@ Use `-o FILE` to write the verified stream to a regular file instead of stdout.
   and the `"NeoTape-chain\0"` `archive_digest`.
 
 If the input ends before `archive_end`, `neotape_rescue` exits with status `1`.
+By default, `neotape_rescue` applies the Advisory Catalog Exception from
+`04-validation.md`: if a `ch_catalog` frame fails payload padding or
+`frame_hash` verification, the tool prints a warning, drops the catalog
+payload, and downgrades a cascading `archive_digest` mismatch while enforcing
+all `ch_content` frames, `total_slices`, and `total_content_bytes`. Pass
+`--strict` to reject damaged `ch_catalog` frames instead.
+
 If `base_archive_uid` is non-zero, `neotape_rescue` prints a warning to stderr
 that only this archive's `ch_content` stream is emitted without applying parent
 deltas. `neotape_rescue` checks BLAKE3 integrity only and does not verify

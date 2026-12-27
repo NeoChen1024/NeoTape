@@ -78,12 +78,20 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         debug: cli.debug,
     };
 
-    let frames = run_tcp_extractor(opts, output, catalog_output)
+    let summary = run_tcp_extractor(opts, output, catalog_output)
         .map_err(|e| CliError::runtime(e.to_string()))?;
 
-    write_diagnostic(&format!(
-        "neotape-extractor: restore finished at archive_end: processed_frames={frames}"
-    ));
+    if summary.reached_archive_end {
+        write_diagnostic(&format!(
+            "neotape-extractor: restore finished at archive_end: processed_frames={}",
+            summary.processed_frames
+        ));
+    } else {
+        write_diagnostic(&format!(
+            "neotape-extractor: salvage stopped before archive_end: processed_frames={}",
+            summary.processed_frames
+        ));
+    }
     Ok(EXIT_OK)
 }
 

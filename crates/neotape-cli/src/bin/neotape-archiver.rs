@@ -3,7 +3,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -22,12 +22,10 @@ use neotape_core::common::{
 use neotape_core::format::{
     ARCHIVE_UID_SIZE, ArchiveUid, ChannelType, Hash, PayloadKind, encode_archive_name,
 };
-use neotape_core::plan::{
-    DEFAULT_METADATA_BUFFER_BYTES, HardlinkBudgetPolicy, PlanHeader, PlanReader,
-};
+use neotape_core::plan::{DEFAULT_METADATA_BUFFER_BYTES, PlanHeader, validate_and_hash_plan};
 use neotape_core::protocol::MAX_REPLAY_WINDOW;
 use neotape_core::resume::{
-    ResumeHeader, ResumePoint, blake3_file, encode_resume_archive_end, encode_resume_header,
+    ResumeHeader, ResumePoint, encode_resume_archive_end, encode_resume_header,
     encode_resume_point, read_resume_file,
 };
 use neotape_core::signature::SignifySecretKey;
@@ -238,18 +236,6 @@ fn validate_cli_flags(cli: &Cli) -> Result<(), CliError> {
     Ok(())
 }
 
-fn read_plan_header(path: &Path, metadata_buffer_size: usize) -> Result<PlanHeader, CliError> {
-    let file =
-        File::open(path).map_err(|e| CliError::runtime(format!("open {}: {e}", path.display())))?;
-    let reader = PlanReader::open(
-        BufReader::with_capacity(64 * 1024, file),
-        metadata_buffer_size,
-        HardlinkBudgetPolicy::Reject,
-    )
-    .map_err(|e| CliError::runtime(format!("read plan {}: {e}", path.display())))?;
-    Ok(reader.header().clone())
-}
-
 fn resolve_plan_identity(
     cli: &Cli,
     plan_header: Option<&PlanHeader>,
@@ -316,11 +302,13 @@ fn make_resume_ack_callback(mut file: File) -> AckCallback {
 
 fn resolve_execution_state(
     cli: &Cli,
-    plan_header: Option<&PlanHeader>,
+    plan_info: Option<&(PlanHeader, Hash)>,
     signer: Option<&SignifySecretKey>,
 ) -> Result<ResolvedArchiverPlan, CliError> {
+    let plan_header = plan_info.map(|(h, _)| h);
     let (archive_name, created_utc) = resolve_plan_identity(cli, plan_header)?;
-    let default_catalog = cli.plan.is_some() && cli.catalog.unwrap_or(CatalogMode::Leading) == CatalogMode::Leading;
+    let default_catalog = cli.plan.is_some()
+        && cli.catalog.unwrap_or(CatalogMode::Leading) == CatalogMode::Leading;
 
     let Some(ref resume_path) = cli.resume_file else {
         let block_size_kib = cli.block_size.unwrap_or(DEFAULT_BLOCK_SIZE_KIB);
@@ -349,9 +337,7 @@ fn resolve_execution_state(
         });
     };
 
-    let plan_path = cli.plan.as_deref().expect("--resume-file requires --plan");
-    let plan_hash = blake3_file(plan_path)
-        .map_err(|e| CliError::runtime(format!("hash plan {}: {e}", plan_path.display())))?;
+    let plan_hash = plan_info.expect("--resume-file requires --plan").1;
     let sign_key_id = signer.map(|s| s.key_id);
 
     if !resume_path.exists() {
@@ -667,13 +653,20 @@ fn start_archiver_progress(stats: Arc<PaxProgressState>) -> PeriodicProgress {
     })
 }
 
+#[derive(Default)]
+struct PaxRunSummary {
+    blake3_hex: String,
+    warnings: u64,
+    skipped: u64,
+}
+
 struct ArchiveProducerTask {
     fb_cfg: FrameBuilderConfig,
     pax_opts: PaxWriterOptions,
     cwd: PathBuf,
     write_leading_catalog: bool,
     verbose: u8,
-    pax_hash_out: Arc<Mutex<String>>,
+    pax_summary_out: Arc<Mutex<PaxRunSummary>>,
 }
 
 fn produce_pax_archive(
@@ -710,7 +703,11 @@ fn produce_pax_archive(
         finish_progress_line();
     }
     let pax_res = pax_res.map_err(|e| e.to_string())?;
-    *task.pax_hash_out.lock().expect("hash lock") = pax_res.blake3_hex;
+    *task.pax_summary_out.lock().expect("summary lock") = PaxRunSummary {
+        blake3_hex: pax_res.blake3_hex,
+        warnings: pax_res.warning_count,
+        skipped: pax_res.skipped_entries,
+    };
 
     let end_frame = builder
         .lock()
@@ -729,12 +726,15 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         cli.sign_passphrase_file.as_deref(),
     )?;
 
-    let plan_header = match cli.plan.as_deref() {
-        Some(p) => Some(read_plan_header(p, cli.metadata_buffer_size)?),
+    let plan_info = match cli.plan.as_deref() {
+        Some(p) => Some(
+            validate_and_hash_plan(p, cli.metadata_buffer_size)
+                .map_err(|e| CliError::runtime(format!("validate plan {}: {e}", p.display())))?,
+        ),
         None => None,
     };
 
-    let resolved = resolve_execution_state(cli, plan_header.as_ref(), signer.as_ref())?;
+    let resolved = resolve_execution_state(cli, plan_info.as_ref(), signer.as_ref())?;
     let is_signed = signer.is_some();
 
     let fb_cfg = FrameBuilderConfig {
@@ -787,27 +787,30 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         debug: cli.debug,
     };
 
-    let pax_hash_out = Arc::new(Mutex::new(String::new()));
+    let pax_summary_out = Arc::new(Mutex::new(PaxRunSummary::default()));
     let task = ArchiveProducerTask {
         fb_cfg,
         pax_opts,
         cwd,
         write_leading_catalog: resolved.write_leading_catalog,
         verbose: cli.verbose,
-        pax_hash_out: Arc::clone(&pax_hash_out),
+        pax_summary_out: Arc::clone(&pax_summary_out),
     };
 
     let summary = run_volume_server(server_opts, move |queue| produce_pax_archive(task, queue))
         .map_err(|e| CliError::runtime(e.to_string()))?;
 
-    let pax_blake3 = pax_hash_out.lock().expect("hash lock").clone();
+    let pax = pax_summary_out.lock().expect("summary lock");
     write_diagnostic(&format!(
-        "neotape-archiver: archive complete: volumes={} committed_frames={} frame_transmissions={} connections={} uncommitted_disconnects={} pax_blake3={pax_blake3}",
+        "neotape-archiver: archive complete: volumes={} committed_frames={} frame_transmissions={} connections={} uncommitted_disconnects={} warnings={} skipped={} pax_blake3={}",
         summary.committed_volumes,
         summary.committed_frames,
         summary.frame_transmissions,
         summary.connections,
-        summary.uncommitted_disconnects
+        summary.uncommitted_disconnects,
+        pax.warnings,
+        pax.skipped,
+        pax.blake3_hex
     ));
     Ok(EXIT_OK)
 }

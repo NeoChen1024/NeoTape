@@ -172,6 +172,10 @@ impl RecordSink {
     pub fn filemark(&mut self) -> Result<(), MediaError> {
         self.device.write_filemark(1)
     }
+
+    pub fn sync_pending(&mut self) -> Result<(), MediaError> {
+        self.device.sync_pending()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +436,26 @@ pub fn verify_tape_resume_position(
             ));
         }
         return Ok(());
+    }
+
+    // M10: starting a new archive mid-tape requires EOD at `fileno` so subsequent archives
+    // on the same tape are never silently overwritten.
+    if starts_archive && !st.eod() {
+        let at_curr = device.read_record();
+        return_to_file_start(device, fileno)?;
+        match at_curr {
+            Ok(RecordEvent::End) => {}
+            Ok(_) => {
+                return Err(WriterError::ResumePosition(format!(
+                    "tape at file {fileno} is not at EOD and contains subsequent data; use --append to space to EOD or --skip-position-check to override"
+                )));
+            }
+            Err(e) => {
+                return Err(WriterError::ResumePosition(format!(
+                    "cannot verify EOD at file {fileno}: {e} (use --skip-position-check to override)"
+                )));
+            }
+        }
     }
 
     if !starts_archive && fileno <= 2 {
@@ -709,7 +733,17 @@ fn commit_frame_item(
         }
     }
 
-    let at_eot = sink.write(bytes)?;
+    let at_eot = match sink.write(bytes) {
+        Ok(eot) => eot,
+        Err(err) if err.is_enospc() => {
+            // This record was not written or ACKed. Durably flush any earlier ACKed
+            // records in the current spool file; if THAT fsync fails (even with ENOSPC),
+            // propagate a fatal error rather than silently losing ACKed frames (B2).
+            sink.sync_pending()?;
+            return Ok(Some(SessionStatus::VolumeFull));
+        }
+        Err(err) => return Err(WriterError::Media(err)),
+    };
     let is_archive_end = header.channel_type == ChannelType::ArchiveEnd;
     let stop_after = at_eot || is_archive_end;
 
@@ -750,6 +784,7 @@ fn commit_frame_item(
         return Ok(Some(SessionStatus::Complete));
     }
     if at_eot {
+        sink.sync_pending()?;
         return Ok(Some(SessionStatus::VolumeFull));
     }
     Ok(None)
@@ -807,18 +842,6 @@ fn output_thread_main(
 
     match res {
         Ok(status) => final_status = status,
-        Err(WriterError::Media(ref m)) if m.is_enospc() => {
-            let ended = shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .last_was_archive_end;
-            if ended {
-                final_error = Some(res.unwrap_err());
-            } else {
-                final_status = SessionStatus::VolumeFull;
-            }
-        }
         Err(err) => final_error = Some(err),
     }
 
@@ -1183,5 +1206,508 @@ pub fn write_volume(
         SessionStatus::Running | SessionStatus::Failed => Err(WriterError::Protocol(
             "archive ended without archive_end".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use neotape_core::format::{
+        ArchiveEndSideband, FLAG_END, FLAG_SIDEBAND, PayloadKind, build_record,
+        chain_archive_digest_step, default_header_template,
+    };
+    use neotape_media::ioctl::{GMT_BOT, GMT_EOD, GMT_ONLINE, TapeStatus};
+    use neotape_media::socket::{EndpointAddress, SocketListener};
+    use tempfile::TempDir;
+
+    fn make_frame(
+        uid: [u8; 32],
+        ch: ChannelType,
+        slice: u64,
+        gseq: u64,
+        flags: u64,
+        payload: &[u8],
+        sideband: [u8; 128],
+    ) -> (Vec<u8>, FrameHeader, [u8; 32]) {
+        let mut h = default_header_template(
+            PayloadKind::Pax,
+            4,
+            "writer-test".to_owned(),
+            uid,
+            [0u8; 32],
+            1_718_400_000,
+        );
+        h.channel_type = ch;
+        h.slice_seq_num = slice;
+        h.global_frame_seq_num = gseq;
+        h.channel_frame_seq_num = u64::from(ch != ChannelType::ArchiveEnd);
+        h.flags = flags;
+        h.sideband_data = sideband;
+        let (rec, lh, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h, payload, None).unwrap();
+        let (decoded, _) = verify_record_integrity(&rec).unwrap();
+        (rec, decoded, lh)
+    }
+
+    #[derive(Debug)]
+    struct FaultySinkDevice {
+        label: String,
+        fail_write_at: Option<usize>,
+        fail_filemark_enospc: bool,
+        fail_sync_enospc: bool,
+        writes: usize,
+        synced: Arc<AtomicBool>,
+    }
+
+    impl MediaDevice for FaultySinkDevice {
+        fn device_label(&self) -> &str {
+            &self.label
+        }
+
+        fn read_record(&mut self) -> Result<RecordEvent, MediaError> {
+            Ok(RecordEvent::End)
+        }
+
+        fn write_record(&mut self, _data: &[u8]) -> Result<(), MediaError> {
+            self.writes += 1;
+            if self.fail_write_at == Some(self.writes) {
+                return Err(MediaError::io(
+                    "mock-faulty-sink",
+                    "write_record",
+                    io::Error::from_raw_os_error(libc::ENOSPC),
+                ));
+            }
+            Ok(())
+        }
+
+        fn write_filemark(&mut self, _count: i32) -> Result<(), MediaError> {
+            if self.fail_filemark_enospc {
+                return Err(MediaError::io(
+                    "mock-faulty-sink",
+                    "write_filemark",
+                    io::Error::from_raw_os_error(libc::ENOSPC),
+                ));
+            }
+            Ok(())
+        }
+
+        fn sync_pending(&mut self) -> Result<(), MediaError> {
+            self.synced.store(true, Ordering::SeqCst);
+            if self.fail_sync_enospc {
+                return Err(MediaError::io(
+                    "mock-faulty-sink",
+                    "fsync",
+                    io::Error::from_raw_os_error(libc::ENOSPC),
+                ));
+            }
+            Ok(())
+        }
+
+        fn rewind(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_to_eod(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_fwd_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn set_variable_block_mode(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn status(&self) -> Result<TapeStatus, MediaError> {
+            Ok(TapeStatus {
+                gstat: GMT_ONLINE,
+                ..TapeStatus::default()
+            })
+        }
+    }
+
+    fn run_writer_against_frames(
+        items: Vec<Message>,
+        device: FaultySinkDevice,
+    ) -> Result<WriteResult, WriterError> {
+        let dir = TempDir::new().unwrap();
+        let addr = EndpointAddress::Unix(dir.path().join("w.sock"));
+        let listener = SocketListener::bind(&addr).unwrap();
+        let client_addr = addr.clone();
+
+        let srv = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            let mut idx = 0usize;
+            while let Ok(Some(msg)) = stream.read_message() {
+                if msg.msg_type == MessageType::NextFrame {
+                    let credits = neotape_core::protocol::decode_next_frame(&msg.payload).unwrap();
+                    for _ in 0..credits {
+                        if idx < items.len() {
+                            if stream.write_message(&items[idx]).is_err() {
+                                return;
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        });
+
+        let stream = SocketStream::connect(&client_addr).unwrap();
+        let sink = RecordSink::new(Box::new(device), false, None, 0).unwrap();
+        let res = write_volume(
+            stream,
+            sink,
+            WriteVolumeOptions {
+                buffer_capacity: 64 * 1024,
+                sig_policy: SignaturePolicy::IntegrityOnly,
+                pinned_uid: None,
+                resume_mode: false,
+                debug: false,
+                before_first_write: None,
+            },
+        )
+        .map(|(_, r)| r);
+        let _ = srv.join();
+        res
+    }
+
+    #[test]
+    fn writer_enospc_on_filemark_or_sync_is_fatal_while_record_enospc_is_volume_full() {
+        let uid = [0x77u8; 32];
+        let (f1, _, lh1) = make_frame(
+            uid,
+            ChannelType::Content,
+            1,
+            1,
+            FLAG_END,
+            b"payload-1",
+            [0u8; 128],
+        );
+        let sb = ArchiveEndSideband {
+            total_slices: 1,
+            total_content_bytes: 9,
+            archive_digest: chain_archive_digest_step(&[0u8; 32], &lh1),
+        }
+        .encode();
+        let (f2, _, _) = make_frame(
+            uid,
+            ChannelType::ArchiveEnd,
+            0,
+            2,
+            FLAG_END | FLAG_SIDEBAND,
+            &[],
+            sb,
+        );
+        let msgs = vec![
+            Message::frame_record(f1),
+            Message::tape_eof(),
+            Message::frame_record(f2),
+        ];
+
+        // B2 case 1: ENOSPC on write_filemark AFTER frame 1 was ACKed MUST be fatal (Err),
+        // never VolumeFull!
+        let err_fm = run_writer_against_frames(
+            msgs.clone(),
+            FaultySinkDevice {
+                label: "mock-faulty-sink".to_owned(),
+                fail_write_at: None,
+                fail_filemark_enospc: true,
+                fail_sync_enospc: false,
+                writes: 0,
+                synced: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(
+            err_fm.is_err(),
+            "filemark ENOSPC after ACK must be fatal, got {err_fm:?}"
+        );
+
+        // B2 case 2: ENOSPC on write_record #2 with clean sync_pending -> VolumeFull!
+        let synced_ok = Arc::new(AtomicBool::new(false));
+        let ok_full = run_writer_against_frames(
+            msgs.clone(),
+            FaultySinkDevice {
+                label: "mock-faulty-sink".to_owned(),
+                fail_write_at: Some(2),
+                fail_filemark_enospc: false,
+                fail_sync_enospc: false,
+                writes: 0,
+                synced: Arc::clone(&synced_ok),
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_full.status, WriteStatus::VolumeFull);
+        assert_eq!(ok_full.frames, 1);
+        assert!(synced_ok.load(Ordering::SeqCst));
+
+        // B2 case 3: ENOSPC on write_record #2 where sync_pending fails -> fatal Err!
+        let err_sync = run_writer_against_frames(
+            msgs,
+            FaultySinkDevice {
+                label: "mock-faulty-sink".to_owned(),
+                fail_write_at: Some(2),
+                fail_filemark_enospc: false,
+                fail_sync_enospc: true,
+                writes: 0,
+                synced: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(
+            err_sync.is_err(),
+            "sync_pending ENOSPC after ACKed frames must be fatal, got {err_sync:?}"
+        );
+    }
+
+    /// Stateful tape simulator modelling files (each a list of records) and a `(fileno, blkno)` head.
+    #[derive(Debug)]
+    struct VirtualTape {
+        label: String,
+        files: Vec<Vec<Vec<u8>>>,
+        fileno: i32,
+        blkno: i32,
+        override_unknown_pos: bool,
+    }
+
+    impl VirtualTape {
+        fn new(files: Vec<Vec<Vec<u8>>>, fileno: i32, blkno: i32) -> Self {
+            Self {
+                label: "virtual-tape".to_owned(),
+                files,
+                fileno,
+                blkno,
+                override_unknown_pos: false,
+            }
+        }
+
+        fn is_eod(&self) -> bool {
+            self.fileno >= i32::try_from(self.files.len()).expect("fits")
+        }
+    }
+
+    impl MediaDevice for VirtualTape {
+        fn device_label(&self) -> &str {
+            &self.label
+        }
+
+        fn read_record(&mut self) -> Result<RecordEvent, MediaError> {
+            if self.is_eod() {
+                return Ok(RecordEvent::End);
+            }
+            let fidx = usize::try_from(self.fileno).expect("non-negative");
+            let bidx = usize::try_from(self.blkno).expect("non-negative");
+            if bidx < self.files[fidx].len() {
+                let data = self.files[fidx][bidx].clone();
+                self.blkno += 1;
+                Ok(RecordEvent::Record {
+                    data,
+                    file_num: u64::try_from(fidx).unwrap(),
+                    source_name: "virtual-tape".to_owned(),
+                })
+            } else {
+                let fnum = u64::try_from(fidx).unwrap();
+                self.fileno += 1;
+                self.blkno = 0;
+                Ok(RecordEvent::Filemark {
+                    file_num: fnum,
+                    source_name: "virtual-tape".to_owned(),
+                })
+            }
+        }
+
+        fn write_record(&mut self, _data: &[u8]) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn write_filemark(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+
+        fn rewind(&mut self) -> Result<(), MediaError> {
+            self.fileno = 0;
+            self.blkno = 0;
+            Ok(())
+        }
+
+        fn space_to_eod(&mut self) -> Result<(), MediaError> {
+            self.fileno = i32::try_from(self.files.len()).expect("fits");
+            self.blkno = 0;
+            Ok(())
+        }
+
+        fn space_fwd_filemarks(&mut self, count: i32) -> Result<(), MediaError> {
+            let max_f = i32::try_from(self.files.len()).expect("fits");
+            self.fileno = (self.fileno + count).min(max_f);
+            self.blkno = 0;
+            Ok(())
+        }
+
+        fn space_back_filemarks(&mut self, count: i32) -> Result<(), MediaError> {
+            self.fileno -= count;
+            if self.fileno < 0 {
+                self.fileno = 0;
+                self.blkno = 0;
+            } else {
+                let fidx = usize::try_from(self.fileno).expect("non-negative");
+                self.blkno = i32::try_from(self.files[fidx].len()).expect("fits");
+            }
+            Ok(())
+        }
+
+        fn space_fwd_records(&mut self, count: i32) -> Result<(), MediaError> {
+            self.blkno += count;
+            Ok(())
+        }
+
+        fn space_back_records(&mut self, count: i32) -> Result<(), MediaError> {
+            self.blkno = (self.blkno - count).max(0);
+            Ok(())
+        }
+
+        fn set_variable_block_mode(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+
+        fn status(&self) -> Result<TapeStatus, MediaError> {
+            if self.override_unknown_pos {
+                return Ok(TapeStatus {
+                    gstat: GMT_ONLINE,
+                    fileno: -1,
+                    blkno: -1,
+                    ..TapeStatus::default()
+                });
+            }
+            let mut gstat = GMT_ONLINE;
+            if self.fileno == 0 && self.blkno == 0 {
+                gstat |= GMT_BOT;
+            }
+            if self.is_eod() {
+                gstat |= GMT_EOD;
+            }
+            Ok(TapeStatus {
+                gstat,
+                fileno: self.fileno,
+                blkno: self.blkno,
+                ..TapeStatus::default()
+            })
+        }
+    }
+
+    #[test]
+    fn verify_tape_resume_position_covers_bot_mid_tape_catalog_slices_and_guards() {
+        let uid = [0x91u8; 32];
+        let other_uid = [0x92u8; 32];
+
+        let (cat_rec, cat_hdr, _) = make_frame(
+            uid,
+            ChannelType::Catalog,
+            0,
+            1,
+            FLAG_END,
+            b"/neotape-plan/1\0\n",
+            [0u8; 128],
+        );
+        let (slice1_rec, slice1_hdr, _) = make_frame(
+            uid,
+            ChannelType::Content,
+            1,
+            2,
+            FLAG_END,
+            b"slice-1-bytes",
+            [0u8; 128],
+        );
+        let (_slice2_rec, slice2_hdr, _) = make_frame(
+            uid,
+            ChannelType::Content,
+            2,
+            3,
+            FLAG_END,
+            b"slice-2-bytes",
+            [0u8; 128],
+        );
+        let (s1_no_end, _, _) = make_frame(
+            uid,
+            ChannelType::Content,
+            1,
+            2,
+            0,
+            &vec![0xAAu8; 4096 - 512],
+            [0u8; 128],
+        );
+        let sb_other = ArchiveEndSideband {
+            total_slices: 0,
+            total_content_bytes: 0,
+            archive_digest: [0u8; 32],
+        }
+        .encode();
+        let (other_end, _, _) = make_frame(
+            other_uid,
+            ChannelType::ArchiveEnd,
+            0,
+            1,
+            FLAG_END | FLAG_SIDEBAND,
+            &[],
+            sb_other,
+        );
+
+        // 1. BOT blank tape -> accepted for global_seq=1.
+        let mut blank_bot = VirtualTape::new(vec![], 0, 0);
+        verify_tape_resume_position(&mut blank_bot, &cat_hdr).unwrap();
+        assert_eq!((blank_bot.fileno, blank_bot.blkno), (0, 0));
+
+        // 2. BOT non-blank tape -> rejected for global_seq=1.
+        let mut occupied_bot = VirtualTape::new(vec![vec![other_end.clone()]], 0, 0);
+        assert!(verify_tape_resume_position(&mut occupied_bot, &cat_hdr).is_err());
+
+        // 3. M10: Mid-tape [A][B] positioned at file 1 (not EOD!) -> MUST reject starting
+        //    new archive at file 1 because file 1 already contains data!
+        let mut mid_occupied =
+            VirtualTape::new(vec![vec![other_end.clone()], vec![cat_rec.clone()]], 1, 0);
+        assert!(verify_tape_resume_position(&mut mid_occupied, &cat_hdr).is_err());
+        assert_eq!((mid_occupied.fileno, mid_occupied.blkno), (1, 0));
+
+        // 4. Mid-tape [A]<EOD> positioned at file 1 (EOD) -> accepted for new archive!
+        let mut mid_eod = VirtualTape::new(vec![vec![other_end]], 1, 0);
+        verify_tape_resume_position(&mut mid_eod, &cat_hdr).unwrap();
+        assert_eq!((mid_eod.fileno, mid_eod.blkno), (1, 0));
+
+        // 5. Resume after leading ch_catalog (file 0) -> positioned at file 1 (EOD) -> accepted for slice 1 (global_seq=2)!
+        let mut after_cat = VirtualTape::new(vec![vec![cat_rec.clone()]], 1, 0);
+        verify_tape_resume_position(&mut after_cat, &slice1_hdr).unwrap();
+        assert_eq!((after_cat.fileno, after_cat.blkno), (1, 0));
+
+        // 6. Resume after slice 1 (file 1) -> positioned at file 2 (EOD) -> accepted for slice 2 (global_seq=3)!
+        let mut after_s1 = VirtualTape::new(vec![vec![cat_rec.clone()], vec![slice1_rec]], 2, 0);
+        verify_tape_resume_position(&mut after_s1, &slice2_hdr).unwrap();
+        assert_eq!((after_s1.fileno, after_s1.blkno), (2, 0));
+
+        // 7. Preceding stream missing END flag -> rejected!
+        let mut incomplete = VirtualTape::new(vec![vec![cat_rec], vec![s1_no_end]], 2, 0);
+        assert!(verify_tape_resume_position(&mut incomplete, &slice2_hdr).is_err());
+
+        // 8. Non-zero blkno or unknown fileno (< 0) -> rejected!
+        let mut mid_block = VirtualTape::new(vec![], 0, 3);
+        assert!(verify_tape_resume_position(&mut mid_block, &cat_hdr).is_err());
+        let mut unknown = VirtualTape::new(vec![], 0, 0);
+        unknown.override_unknown_pos = true;
+        assert!(verify_tape_resume_position(&mut unknown, &cat_hdr).is_err());
+
+        // 9. Blank cartridge at BOT: rejected for volume 1 (previous slices must precede),
+        //    accepted for continuation volume >= 2!
+        let mut cont_blank = VirtualTape::new(vec![], 0, 0);
+        assert!(verify_tape_resume_position(&mut cont_blank, &slice2_hdr).is_err());
+        let mut slice2_vol2 = slice2_hdr;
+        slice2_vol2.volume_seq_num = 2;
+        verify_tape_resume_position(&mut cont_blank, &slice2_vol2).unwrap();
+        assert_eq!((cont_blank.fileno, cont_blank.blkno), (0, 0));
     }
 }

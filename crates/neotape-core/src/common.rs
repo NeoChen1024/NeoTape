@@ -188,15 +188,14 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+fn days_from_civil(y: i64, m: u32, d: u32) -> i128 {
     let y = i128::from(y) - i128::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = u64::try_from(y - era * 400).expect("year-of-era is in 0..400");
     let mp = u64::from(if m > 2 { m - 3 } else { m + 9 });
     let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + i128::from(doe) - 719_468;
-    i64::try_from(days).expect("days fit in i64")
+    era * 146_097 + i128::from(doe) - 719_468
 }
 
 /// Format a Unix UTC timestamp as locale-independent ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`,
@@ -280,8 +279,11 @@ pub fn parse_utc_iso8601(text: &str) -> Result<i64, CommonError> {
         return Err(err());
     }
 
-    let days = i128::from(days_from_civil(year, month, day));
-    let total = days * 86_400 + i128::from(hour) * 3600 + i128::from(minute) * 60 + i128::from(second);
+    let days = days_from_civil(year, month, day);
+    let total = days
+        .checked_mul(86_400)
+        .and_then(|s| s.checked_add(i128::from(hour) * 3600 + i128::from(minute) * 60 + i128::from(second)))
+        .ok_or_else(err)?;
     let sec = i64::try_from(total).map_err(|_| err())?;
     if sec == CREATED_UTC_UNSPECIFIED {
         return Err(err());
@@ -428,6 +430,10 @@ mod tests {
         assert!(parse_created_utc_arg("-9223372036854775808").is_err());
         assert!(parse_utc_iso8601("2023-02-29T00:00:00Z").is_err());
         assert!(parse_utc_iso8601("2024-02-29T00:00:00Z").is_ok());
+        // Regression: extreme years must return Err rather than panicking on i64 overflow.
+        assert!(parse_utc_iso8601("9223372036854775807-01-01T00:00:00Z").is_err());
+        assert!(parse_utc_iso8601("-9223372036854775808-01-01T00:00:00Z").is_err());
+        assert!(parse_utc_iso8601("292277026596-12-04T15:30:08Z").is_err());
     }
 
     #[test]

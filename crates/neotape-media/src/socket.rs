@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
@@ -88,7 +89,33 @@ impl SocketListener {
                 Ok(Self::Tcp(listener))
             }
             EndpointAddress::Unix(path) => {
-                let _ = fs::remove_file(path);
+                match fs::symlink_metadata(path) {
+                    Ok(meta) => {
+                        if !meta.file_type().is_socket() {
+                            return Err(SocketError::Io {
+                                op: "bind",
+                                source: io::Error::new(
+                                    io::ErrorKind::AlreadyExists,
+                                    format!(
+                                        "refusing to remove non-socket path {}",
+                                        path.display()
+                                    ),
+                                ),
+                            });
+                        }
+                        fs::remove_file(path).map_err(|e| SocketError::Io {
+                            op: "remove stale socket",
+                            source: e,
+                        })?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(SocketError::Io {
+                            op: "lstat socket path",
+                            source: e,
+                        });
+                    }
+                }
                 let listener = UnixListener::bind(path)
                     .map_err(|e| SocketError::Io { op: "bind", source: e })?;
                 Ok(Self::Unix {
@@ -96,6 +123,15 @@ impl SocketListener {
                     path: path.clone(),
                 })
             }
+        }
+    }
+
+    /// Raw file descriptor of the underlying listening socket (for `poll` wakeups).
+    #[must_use]
+    pub fn raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(l) => l.as_raw_fd(),
+            Self::Unix { listener, .. } => listener.as_raw_fd(),
         }
     }
 
@@ -118,6 +154,7 @@ impl SocketListener {
                             op: "setsockopt TCP_NODELAY",
                             source: e,
                         })?;
+                        configure_tcp_keepalive(stream.as_raw_fd());
                         return Ok(SocketStream::Tcp(stream));
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -147,8 +184,10 @@ impl SocketListener {
 
 impl Drop for SocketListener {
     fn drop(&mut self) {
-        if let Self::Unix { path, .. } = self {
-            let _ = fs::remove_file(path);
+        if let Self::Unix { path, .. } = self
+            && fs::symlink_metadata(&*path).is_ok_and(|m| m.file_type().is_socket())
+        {
+            let _ = fs::remove_file(&*path);
         }
     }
 }
@@ -175,6 +214,7 @@ impl SocketStream {
                     op: "setsockopt TCP_NODELAY",
                     source: e,
                 })?;
+                configure_tcp_keepalive(stream.as_raw_fd());
                 Ok(Self::Tcp(stream))
             }
             EndpointAddress::Unix(path) => {
@@ -261,6 +301,54 @@ impl Write for SocketStream {
         match self {
             Self::Tcp(s) => s.flush(),
             Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// Enable TCP keepalive probes (`30s` idle, `10s` interval, `6` retries) so half-open
+/// connections from a powered-off peer are detected rather than hanging indefinitely.
+#[expect(unsafe_code)]
+fn configure_tcp_keepalive(fd: RawFd) {
+    let enable: libc::c_int = 1;
+    // SAFETY: `enable` is a valid `c_int` matching `SO_KEEPALIVE` option length.
+    let _ = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&raw const enable).cast::<libc::c_void>(),
+            libc::socklen_t::try_from(size_of::<libc::c_int>()).expect("fits"),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let idle: libc::c_int = 30;
+        let intvl: libc::c_int = 10;
+        let cnt: libc::c_int = 6;
+        let len = libc::socklen_t::try_from(size_of::<libc::c_int>()).expect("fits");
+        // SAFETY: each option value is a valid `c_int` matching its `socklen_t`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                (&raw const idle).cast::<libc::c_void>(),
+                len,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&raw const intvl).cast::<libc::c_void>(),
+                len,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&raw const cnt).cast::<libc::c_void>(),
+                len,
+            );
         }
     }
 }
@@ -389,5 +477,18 @@ mod tests {
         assert_eq!(srv.read_message().unwrap(), Some(Message::tape_eof()));
         assert_eq!(srv.read_message().unwrap(), None);
         tcp_client.join().unwrap();
+    }
+
+    #[test]
+    fn unix_listener_refuses_to_unlink_existing_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let regular = dir.path().join("important.dat");
+        fs::write(&regular, b"do-not-delete").unwrap();
+
+        let err = SocketListener::bind(&EndpointAddress::Unix(regular.clone())).unwrap_err();
+        assert!(
+            matches!(err, SocketError::Io { ref source, .. } if source.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(&regular).unwrap(), b"do-not-delete");
     }
 }

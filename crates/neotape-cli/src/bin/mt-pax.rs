@@ -279,11 +279,13 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
 
     let result = result?;
     write_diagnostic(&format!(
-        "mt-pax: complete: slices={} entries={} input={} output={} blake3={}",
+        "mt-pax: complete: slices={} entries={} input={} output={} warnings={} skipped={} blake3={}",
         result.slices_emitted,
         result.walked_entries,
         humanize_bytes(result.input_bytes),
         humanize_bytes(result.output_bytes),
+        result.warning_count,
+        result.skipped_entries,
         result.blake3_hex
     ));
     Ok(EXIT_OK)

@@ -320,101 +320,150 @@ fn dependent_raw_archive_accepts_zero_volume_seq_and_warns_base_uid() {
     assert!(validator.archive_closed());
 }
 
-#[test]
-fn all_28_single_violation_negative_golden_frames_fail_for_exact_reason() {
-    type ErrorPredicate = fn(&FormatError) -> bool;
-    let cases: &[(&str, ErrorPredicate)] = &[
-        ("bad_magic", |e| matches!(e, FormatError::InvalidMagic)),
-        ("bad_header_version", |e| {
-            matches!(e, FormatError::UnsupportedHeaderVersion(2))
-        }),
-        ("bad_payload_kind", |e| {
-            matches!(e, FormatError::InvalidPayloadKind(3))
-        }),
-        ("bad_block_size_low", |e| {
-            matches!(e, FormatError::InvalidBlockSizeKib(3))
-        }),
-        ("bad_archive_reserved0", |e| {
-            matches!(e, FormatError::NonZeroReserved("_archive_reserved0"))
-        }),
-        ("bad_archive_name_no_nul", |e| {
-            matches!(e, FormatError::ArchiveNameMissingNul)
-        }),
-        ("bad_archive_name_nonzero_after_nul", |e| {
-            matches!(e, FormatError::ArchiveNameNonZeroPadding)
-        }),
-        ("bad_archive_name_invalid_utf8", |e| {
-            matches!(e, FormatError::ArchiveNameInvalidUtf8)
-        }),
-        ("bad_archive_uid_zero", |e| {
-            matches!(e, FormatError::ZeroArchiveUid)
-        }),
-        ("bad_base_equals_uid", |e| {
-            matches!(e, FormatError::BaseEqualsArchiveUid)
-        }),
-        ("bad_archive_reserved1", |e| {
-            matches!(e, FormatError::NonZeroReserved("_archive_reserved1"))
-        }),
-        ("bad_channel_type", |e| {
-            matches!(e, FormatError::InvalidChannelType(3))
-        }),
-        ("bad_frame_reserved0", |e| {
-            matches!(e, FormatError::NonZeroReserved("_frame_reserved0"))
-        }),
-        ("bad_payload_size_overflow", |e| {
-            matches!(e, FormatError::PayloadSizeOverflow { .. })
-        }),
-        ("bad_short_non_end", |e| {
-            matches!(e, FormatError::ShortNonEndFrame { .. })
-        }),
-        ("bad_flags_reserved_bit63", |e| {
-            matches!(e, FormatError::ReservedFlagsSet(_))
-        }),
-        ("bad_global_seq_zero", |e| {
-            matches!(e, FormatError::ZeroGlobalFrameSeqNum)
-        }),
-        ("bad_content_slice_zero", |e| {
-            matches!(e, FormatError::InvalidSequenceForChannel(_))
-        }),
-        ("bad_content_ch_seq_zero", |e| {
-            matches!(e, FormatError::InvalidSequenceForChannel(_))
-        }),
-        ("bad_catalog_slice_nonzero", |e| {
-            matches!(e, FormatError::InvalidSequenceForChannel(_))
-        }),
-        ("bad_reserved_208", |e| {
-            matches!(e, FormatError::NonZeroReserved("_reserved"))
-        }),
-        ("bad_sideband_flag_on_content", |e| {
-            matches!(
-                e,
-                FormatError::InvalidSidebandForChannel(ChannelType::Content)
-            )
-        }),
-        ("bad_sideband_nonzero_no_flag", |e| {
-            matches!(
-                e,
-                FormatError::InvalidSidebandForChannel(ChannelType::Content)
-            )
-        }),
-        ("bad_archive_end_sideband_reserved", |e| {
-            matches!(e, FormatError::NonZeroSidebandReserved)
-        }),
-        ("bad_unsigned_nonzero_sig", |e| {
-            matches!(e, FormatError::SignatureWithoutFlag)
-        }),
-        ("bad_signed_zero_sig", |e| {
-            matches!(e, FormatError::SignedFlagWithZeroSignature)
-        }),
-        ("bad_payload_padding_nonzero", |e| {
-            matches!(e, FormatError::NonZeroPayloadPadding)
-        }),
-        ("bad_frame_hash", |e| {
-            matches!(e, FormatError::FrameHashMismatch)
-        }),
-    ];
+type ErrorPredicate = fn(&FormatError) -> bool;
 
-    for (name, check) in cases {
+const NEGATIVE_GOLDEN_CASES: &[(&str, ErrorPredicate)] = &[
+    ("bad_magic", |e| matches!(e, FormatError::InvalidMagic)),
+    ("bad_header_version", |e| {
+        matches!(e, FormatError::UnsupportedHeaderVersion(2))
+    }),
+    ("bad_payload_kind", |e| {
+        matches!(e, FormatError::InvalidPayloadKind(3))
+    }),
+    ("bad_block_size_low", |e| {
+        matches!(e, FormatError::InvalidBlockSizeKib(3))
+    }),
+    ("bad_block_size_high", |e| {
+        matches!(e, FormatError::InvalidBlockSizeKib(8193))
+    }),
+    ("bad_record_size_mismatch", |e| {
+        matches!(
+            e,
+            FormatError::RecordSizeMismatch {
+                actual: 4096,
+                expected: 8192
+            }
+        )
+    }),
+    ("bad_archive_reserved0", |e| {
+        matches!(e, FormatError::NonZeroReserved("_archive_reserved0"))
+    }),
+    ("bad_archive_name_no_nul", |e| {
+        matches!(e, FormatError::ArchiveNameMissingNul)
+    }),
+    ("bad_archive_name_nonzero_after_nul", |e| {
+        matches!(e, FormatError::ArchiveNameNonZeroPadding)
+    }),
+    ("bad_archive_name_invalid_utf8", |e| {
+        matches!(e, FormatError::ArchiveNameInvalidUtf8)
+    }),
+    ("bad_archive_uid_zero", |e| {
+        matches!(e, FormatError::ZeroArchiveUid)
+    }),
+    ("bad_base_equals_uid", |e| {
+        matches!(e, FormatError::BaseEqualsArchiveUid)
+    }),
+    ("bad_archive_reserved1", |e| {
+        matches!(e, FormatError::NonZeroReserved("_archive_reserved1"))
+    }),
+    ("bad_channel_type", |e| {
+        matches!(e, FormatError::InvalidChannelType(3))
+    }),
+    ("bad_frame_reserved0", |e| {
+        matches!(e, FormatError::NonZeroReserved("_frame_reserved0"))
+    }),
+    ("bad_payload_size_overflow", |e| {
+        matches!(e, FormatError::PayloadSizeOverflow { .. })
+    }),
+    ("bad_short_non_end", |e| {
+        matches!(e, FormatError::ShortNonEndFrame { .. })
+    }),
+    ("bad_flags_reserved_bit63", |e| {
+        matches!(e, FormatError::ReservedFlagsSet(_))
+    }),
+    ("bad_global_seq_zero", |e| {
+        matches!(e, FormatError::ZeroGlobalFrameSeqNum)
+    }),
+    ("bad_content_slice_zero", |e| {
+        matches!(e, FormatError::InvalidSequenceForChannel(_))
+    }),
+    ("bad_content_ch_seq_zero", |e| {
+        matches!(e, FormatError::InvalidSequenceForChannel(_))
+    }),
+    ("bad_catalog_slice_nonzero", |e| {
+        matches!(e, FormatError::InvalidSequenceForChannel(_))
+    }),
+    ("bad_catalog_ch_seq_zero", |e| {
+        matches!(e, FormatError::InvalidSequenceForChannel(_))
+    }),
+    ("bad_reserved_208", |e| {
+        matches!(e, FormatError::NonZeroReserved("_reserved"))
+    }),
+    ("bad_sideband_flag_on_content", |e| {
+        matches!(
+            e,
+            FormatError::InvalidSidebandForChannel(ChannelType::Content)
+        )
+    }),
+    ("bad_sideband_nonzero_no_flag", |e| {
+        matches!(
+            e,
+            FormatError::InvalidSidebandForChannel(ChannelType::Content)
+        )
+    }),
+    ("bad_archive_end_no_end_flag", |e| {
+        matches!(e, FormatError::InvalidArchiveEnd(_))
+    }),
+    ("bad_archive_end_no_sideband_flag", |e| {
+        matches!(
+            e,
+            FormatError::InvalidSidebandForChannel(ChannelType::ArchiveEnd)
+        )
+    }),
+    ("bad_archive_end_slice_nonzero", |e| {
+        matches!(e, FormatError::InvalidArchiveEnd(_))
+    }),
+    ("bad_archive_end_ch_seq_nonzero", |e| {
+        matches!(e, FormatError::InvalidArchiveEnd(_))
+    }),
+    ("bad_archive_end_payload_nonzero", |e| {
+        matches!(e, FormatError::InvalidArchiveEnd(_))
+    }),
+    ("bad_archive_end_sideband_reserved", |e| {
+        matches!(e, FormatError::NonZeroSidebandReserved)
+    }),
+    ("bad_unsigned_nonzero_sig", |e| {
+        matches!(e, FormatError::SignatureWithoutFlag)
+    }),
+    ("bad_signed_zero_sig", |e| {
+        matches!(e, FormatError::SignedFlagWithZeroSignature)
+    }),
+    ("bad_payload_padding_nonzero", |e| {
+        matches!(e, FormatError::NonZeroPayloadPadding)
+    }),
+    ("bad_frame_hash", |e| {
+        matches!(e, FormatError::FrameHashMismatch)
+    }),
+];
+
+#[test]
+fn all_36_single_violation_negative_golden_frames_fail_for_exact_reason() {
+    let disk_neg_count = fs::read_dir(golden_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("neg_")
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+        })
+        .count();
+    assert_eq!(NEGATIVE_GOLDEN_CASES.len(), 36);
+    assert_eq!(disk_neg_count, NEGATIVE_GOLDEN_CASES.len());
+
+    for (name, check) in NEGATIVE_GOLDEN_CASES {
         let data = fs::read(golden_dir().join(format!("neg_{name}.bin"))).unwrap();
         let err = verify_record_integrity(&data)
             .expect_err(&format!("expected negative vector {name} to fail"));
@@ -470,8 +519,10 @@ fn validator_enforces_catalog_ordering_replays_advisory_drop_and_empty_archives(
         Err(ValidationError::IdentityMismatch(_))
     ));
 
-    // Advisory Catalog Exception in Restore mode downgrades damaged unsigned ch_catalog
-    // and its cascading archive_digest mismatch, while keeping ch_content intact.
+    // Advisory Catalog Exception in Restore mode downgrades damaged unsigned ch_catalog,
+    // allows a subsequent clean replay of that catalog frame without colliding against the
+    // corrupt hash, and downgrades the cascading archive_digest mismatch while keeping
+    // ch_content intact.
     let mut damaged_f1 = f1.clone();
     damaged_f1[512] ^= 0xFF;
     let mut restore_v =
@@ -479,6 +530,13 @@ fn validator_enforces_catalog_ordering_replays_advisory_drop_and_empty_archives(
     assert!(matches!(
         restore_v.validate_record(&damaged_f1).unwrap(),
         FrameDecision::AdvisoryCatalogDropped { .. }
+    ));
+    assert!(matches!(
+        restore_v.validate_record(&f1).unwrap(),
+        FrameDecision::Accepted {
+            is_replay: true,
+            ..
+        }
     ));
     assert!(matches!(
         restore_v.validate_record(&f2).unwrap(),
@@ -496,6 +554,33 @@ fn validator_enforces_catalog_ordering_replays_advisory_drop_and_empty_archives(
         }
         other => panic!("unexpected {other:?}"),
     }
+
+    // Salvage mode (B3): pins to first archive_uid, suppresses replays across volumes,
+    // ignores foreign archive_uid frames, and marks archive_closed on valid archive_end.
+    let f2_rep = fs::read(golden_dir().join("unsigned_f2_replay_vol2.bin")).unwrap();
+    let foreign_d1 = fs::read(golden_dir().join("dep_raw_f1_content.bin")).unwrap();
+    let mut salvage_v =
+        FrameValidator::new(ValidationMode::Salvage, SignaturePolicy::IntegrityOnly).unwrap();
+    assert!(matches!(
+        salvage_v.validate_record(&f2).unwrap(),
+        FrameDecision::Accepted { .. }
+    ));
+    assert!(matches!(
+        salvage_v.validate_record(&f2_rep).unwrap(),
+        FrameDecision::Accepted {
+            is_replay: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        salvage_v.validate_record(&foreign_d1).unwrap(),
+        FrameDecision::SalvageSkipped { .. }
+    ));
+    assert!(matches!(
+        salvage_v.validate_record(&f3).unwrap(),
+        FrameDecision::Accepted { .. }
+    ));
+    assert!(salvage_v.archive_closed());
 }
 
 #[test]

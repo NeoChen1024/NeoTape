@@ -90,39 +90,100 @@ for directory, dirs, names in os.walk(snapshot):
             shutil.copystat(source / relative, Path(directory), follow_symlinks=False)
         manifest.append(dict(path=str(relative), kind="d"))
 (root / "source-manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=True))
-subprocess.run([str(planner), "-C", str(snapshot), "-o", str(root / "base.plan"),
-                "--slice-size", "8G", "."], check=True)
+subprocess.run(
+    [
+        str(planner),
+        "-C",
+        str(snapshot),
+        "--archive-name",
+        "lto5-hardware-v1",
+        "-o",
+        str(root / "base.plan"),
+        "--slice-size",
+        "8G",
+        ".",
+    ],
+    check=True,
+)
+
+# Parse Plan v1 records: leading header records (/neotape-plan/1, /archive_name/,
+# /created_utc/, /chdir/) followed by 14-field main records with optional /link/ and
+# /nlink/ sub-records.
 records = (root / "base.plan").read_bytes().split(b"\0\n")
-directives, entries = [], []
+directives = []
+entries = []
 for record in records:
     if not record:
         continue
-    if record.startswith(b"/chdir/"):
+    if (
+        record == b"/neotape-plan/1"
+        or record.startswith(b"/archive_name/")
+        or record.startswith(b"/created_utc/")
+        or record.startswith(b"/chdir/")
+    ):
         directives.append(record)
+    elif record.startswith(b"/link/") or record.startswith(b"/nlink/"):
+        if not entries:
+            raise RuntimeError("sub-record appeared before any main plan record")
+        entries[-1][1].append(record)
     else:
-        fields = record[1:].split(b"/", 9)
-        if len(fields) != 10:
-            raise RuntimeError("invalid planner record")
-        entries.append(fields)
+        fields = record[1:].split(b"/", 13)
+        if len(fields) != 14:
+            raise RuntimeError(f"invalid Plan v1 record (expected 14 fields, got {len(fields)})")
+        entries.append((fields, []))
+
+if not directives or directives[0] != b"/neotape-plan/1":
+    raise RuntimeError("base.plan missing /neotape-plan/1 version header")
+
 smoke_paths = {os.fsencode(str(p)) for p, _ in small}
-front = [e for e in entries if e[2] != b"f" or e[9].removeprefix(b"./") in smoke_paths]
-front_paths = {e[9] for e in front}
-back = [e for e in entries if e[9] not in front_paths]
+front, back = [], []
+front_paths = set()
+for fields, subs in entries:
+    kind = fields[2]
+    path_bytes = fields[13]
+    if kind == b"h":
+        target = next((s[len(b"/link/") :] for s in subs if s.startswith(b"/link/")), None)
+        if target in front_paths:
+            front.append((fields, subs))
+            front_paths.add(path_bytes)
+        else:
+            back.append((fields, subs))
+    elif kind != b"f" or path_bytes.removeprefix(b"./") in smoke_paths:
+        front.append((fields, subs))
+        front_paths.add(path_bytes)
+    else:
+        back.append((fields, subs))
+
 output = bytearray()
 for d in directives:
     output.extend(d + b"\0\n")
-slice_no, file_no, used = 0, 0, 0
-for e in front + back:
-    size = int(e[3])
-    limit = 64 * 1024**2 if slice_no == 0 else 8 * 1024**3
-    if file_no and size and used + size > limit:
-        slice_no, file_no, used = slice_no + 1, 0, 0
-    e[0], e[1] = str(slice_no).encode(), str(file_no).encode()
-    output.extend(b"/" + b"/".join(e) + b"\0\n")
+
+# Assign 1-based slice and file_num ordinals (Plan v1), keeping hardlink entries in
+# the same slice as their target.
+slice_no, file_no, used = 1, 1, 0
+target_slice = {}
+for fields, subs in front + back:
+    kind = fields[2]
+    size = int(fields[5])
+    limit = 64 * 1024**2 if slice_no == 1 else 8 * 1024**3
+    can_split = kind != b"h"
+    if can_split and file_no > 1 and size > 0 and used + size > limit:
+        slice_no, file_no, used = slice_no + 1, 1, 0
+    if kind == b"h":
+        target = next((s[len(b"/link/") :] for s in subs if s.startswith(b"/link/")), None)
+        if target in target_slice and target_slice[target] != slice_no:
+            raise RuntimeError(f"hardlink split across slices: {fields[13]!r}")
+    fields[0], fields[1] = str(slice_no).encode(), str(file_no).encode()
+    if any(s.startswith(b"/nlink/") for s in subs):
+        target_slice[fields[13]] = slice_no
+    output.extend(b"/" + b"/".join(fields) + b"\0\n")
+    for s in subs:
+        output.extend(s + b"\0\n")
     file_no += 1
     used += size
 (root / "source.plan").write_bytes(output)
-(root / "recovery-note.txt").write_text("NeoTape LTO-5 hardware regression. Test data only.\n")
-subprocess.run(["bsdtar", "-cf", str(root / "recovery.tar"), "-C", str(root),
-                "recovery-note.txt"], check=True)
-print(f"manifest_entries={len(manifest)} slices={slice_no+1}", flush=True)
+
+repo_root = Path(__file__).resolve().parents[2]
+bundle_builder = repo_root / "rescue" / "build_bundle.sh"
+subprocess.run([str(bundle_builder), str(root / "recovery.tar")], check=True)
+print(f"manifest_entries={len(manifest)} slices={slice_no}", flush=True)

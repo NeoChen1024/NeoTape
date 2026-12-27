@@ -1,9 +1,10 @@
 //! Shared CLI argument helpers, signature loading, and exit-code handling for NeoTape binaries.
 
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
@@ -113,6 +114,122 @@ pub fn load_signature_policy(
 /// `clap`-compatible value parser for positive byte-size strings (`K`/`M`/`G`/`T`).
 pub fn parse_size_arg(text: &str, name: &str, min: u64, max: u64) -> Result<u64, String> {
     parse_byte_size(text, name, min, max).map_err(|e| e.to_string())
+}
+
+/// Output writer that publishes regular files atomically via a sibling temp file + rename
+/// (preventing truncated outputs on error and avoiding in-place self-truncation such as `-p X -o X`).
+pub struct AtomicOutputWriter {
+    inner: Option<BufWriter<Box<dyn Write>>>,
+    temp_path: Option<PathBuf>,
+    final_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for AtomicOutputWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtomicOutputWriter")
+            .field("temp_path", &self.temp_path)
+            .field("final_path", &self.final_path)
+            .finish_non_exhaustive()
+    }
+}
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl AtomicOutputWriter {
+    /// Open stdout (`None` or `"-"`), a non-regular device directly, or a sibling temp file
+    /// that will be atomically renamed to `path` on [`Self::finish`].
+    pub fn open(path: Option<&Path>) -> io::Result<Self> {
+        let Some(dest) = path.filter(|p| p.as_os_str() != "-") else {
+            return Ok(Self {
+                inner: Some(BufWriter::with_capacity(
+                    256 * 1024,
+                    Box::new(io::stdout().lock()),
+                )),
+                temp_path: None,
+                final_path: None,
+            });
+        };
+
+        // Write directly to non-regular destinations (for example /dev/null or a FIFO).
+        if let Ok(meta) = fs::symlink_metadata(dest)
+            && !meta.is_file()
+        {
+            let file = OpenOptions::new().write(true).open(dest)?;
+            return Ok(Self {
+                inner: Some(BufWriter::with_capacity(256 * 1024, Box::new(file))),
+                temp_path: None,
+                final_path: None,
+            });
+        }
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("neotape");
+        let pid = std::process::id();
+        let mut attempt = 0u64;
+        loop {
+            let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => {
+                    return Ok(Self {
+                        inner: Some(BufWriter::with_capacity(256 * 1024, Box::new(file))),
+                        temp_path: Some(tmp),
+                        final_path: Some(dest.to_path_buf()),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Flush buffered bytes and atomically rename the temporary file to its destination.
+    pub fn finish(mut self) -> io::Result<()> {
+        if let Some(mut w) = self.inner.take() {
+            w.flush()?;
+        }
+        if let (Some(tmp), Some(dest)) = (self.temp_path.take(), self.final_path.take()) {
+            // Best-effort fsync before publish so power loss does not yield a 0-byte renamed file.
+            if let Ok(f) = File::open(&tmp) {
+                let _ = f.sync_all();
+            }
+            if let Err(err) = fs::rename(&tmp, &dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Write for AtomicOutputWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner
+            .as_mut()
+            .expect("writer open")
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.as_mut().expect("writer open").flush()
+    }
+}
+
+impl Drop for AtomicOutputWriter {
+    fn drop(&mut self) {
+        self.inner = None;
+        if let Some(tmp) = self.temp_path.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }
 
 /// Open an output file or stdout (`None` or `"-"`).

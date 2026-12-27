@@ -2,15 +2,14 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use neotape_cli::{
-    CliError, EXIT_OK, current_utc_seconds, parse_created_utc_cli, parse_size_arg, run_cli,
+    AtomicOutputWriter, CliError, EXIT_OK, current_utc_seconds, parse_created_utc_cli,
+    parse_size_arg, run_cli,
 };
 use neotape_core::common::{CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic};
 use neotape_core::format::encode_archive_name;
@@ -164,20 +163,15 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
     };
 
     let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;
-    let mut writer: Box<dyn Write> = if cli.output.as_os_str() == "-" {
-        Box::new(BufWriter::with_capacity(256 * 1024, io::stdout().lock()))
-    } else {
-        let file = File::create(&cli.output)
-            .map_err(|e| CliError::runtime(format!("create {}: {e}", cli.output.display())))?;
-        Box::new(BufWriter::with_capacity(256 * 1024, file))
-    };
+    let mut writer = AtomicOutputWriter::open(Some(&cli.output))
+        .map_err(|e| CliError::runtime(format!("create {}: {e}", cli.output.display())))?;
 
     let mut reporter = CliPlanReporter;
     let summary = generate_plan(&cfg, &cwd, &mut writer, &mut reporter)
         .map_err(|e| CliError::runtime(e.to_string()))?;
     writer
-        .flush()
-        .map_err(|e| CliError::runtime(format!("flush {}: {e}", cli.output.display())))?;
+        .finish()
+        .map_err(|e| CliError::runtime(format!("publish {}: {e}", cli.output.display())))?;
 
     write_diagnostic(&format!(
         "neotape-plan: scan complete: entries={} total_size={} target_slice={} buffer_size={}",

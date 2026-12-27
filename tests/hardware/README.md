@@ -1,78 +1,59 @@
 # Opt-in LTO regression
 
-These tools are excluded from the default build and CTest. `run_lto5.py`
-**overwrites Partition 0 of the explicitly named test tape**. Run it only
-after the operator has authorized destroying that partition's contents.
-It does not reformat the tape or change partition sizes.
+These scripts are excluded from default `cargo test` runs. `run_lto5.py`
+**overwrites Partition 0 of the named test tape**. Run it only after the
+operator authorizes destroying that partition. It does not reformat the tape or
+change partition sizes.
 
-The scripts require Python 3.11 or newer, mt and bsdtar.
+The scripts require Python 3.11 or newer, `mt`, and `bsdtar`.
 
-Use an optimized build for streaming. A Debug build can starve the drive:
+Build release binaries for streaming. A debug build can starve the drive:
 
 ```sh
-cmake -S . -B build/hardware -G Ninja \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
-cmake --build build/hardware -j 4 --target \
-  neotape_plan neotape_archiver neotape_write neotape_read neotape_extractor \
-  neotape_capture_volume neotape_make_replay_cases test_tape_io test_tape_reader
+cargo build --release --workspace
 ```
 
 `prepare_source.py SOURCE NEW_RUN_DIRECTORY PLANNER` copies a 36.5 GiB subset
-without modifying the source. It records independent SHA-256 digests, preserves
-file modes and symlink targets, and creates a six-slice plan (depending on the
-source sizes). The run directory needs space for the snapshot, captured records,
-restored pax stream, and extracted files: allow approximately 160 GiB.
-With `--in-place` it hashes every file of SOURCE where it is and plans SOURCE
-itself instead of a copy; the operator must keep SOURCE unmodified until the
-source comparison finishes.
+without modifying the source. It records independent SHA-256 digests, builds a
+Plan v1 file (`source.plan`), and generates `recovery.tar` with
+`rescue/build_bundle.sh`. Allow approximately 160 GiB in the run directory.
+With `--in-place`, it hashes and plans `SOURCE` directly; keep `SOURCE`
+unmodified until comparison finishes.
 
 `run_lto5.py --device DEVICE --root RUN_DIRECTORY --repo REPOSITORY
---bin-dir OPTIMIZED_BIN_DIRECTORY` performs:
+[--bin-dir target/release]` performs these steps:
 
-1. `mt compression 0`, followed by a 257 MiB software-capacity volume including
-   a recovery bundle; the proxy withholds ACK 255. The drive is first put in
-   fixed 512-byte block mode, and both the writer and the reader must restore
-   variable block mode themselves.
-2. One readback/capture of that volume into a persistent extractor, then
-   `neotape-inspect` and `neotape-scan` of the tape, which must pass while
-   skipping the BOT recovery bundle as a non-NeoTape prefix.
-3. Repeated overwrites of the same partition with the archive continuation,
-   each until real EOT, with a readback/capture before every overwrite.
-4. The final archive tail, its readback, inspect and scan, external bsdtar
-   extraction, and comparison with the source manifest.
-5. `mt compression 1` in `finally`, including failure and handled termination.
+1. Disables hardware compression (`mt compression 0`), sets fixed 512-byte
+   blocks, and writes a 257 MiB volume with `recovery.tar` while a proxy
+   withholds ACK 255.
+2. Reads the volume back into a persistent `neotape-extractor`, then runs
+   `neotape-inspect` and `neotape-scan` to verify BOT prefix skipping.
+3. Repeats partition overwrites until the archive completes, reading each
+   volume back before the next overwrite.
+4. Extracts the restored PAX archive with `LC_ALL=C.UTF-8 bsdtar -xpf` and
+   compares every entry against `source-manifest.json`.
+5. Restores `mt compression 1` in `finally`, including on failure or signal.
 
-The controller checks Partition 0 and ONLINE before starting. Do not run other
-tape commands concurrently. SIGKILL or machine failure bypasses Python cleanup;
-in that case the operator must restore compression explicitly after stopping
-all tape processes.
+The controller checks Partition 0 and `ONLINE` before starting. Do not run
+other tape commands concurrently. If `SIGKILL` or host failure bypasses
+cleanup, restore compression manually after stopping all tape processes.
 
-`capture_volume` shares the production `RecordReader`. It preserves physical
-record/filemark observations and forwards each frame to the real extractor.
-Do not run a second full tape scan just to produce an inspection report.
+Run `audit_run.py RUN_DIRECTORY` after `run_lto5.py` finishes. It cross-checks
+producer ACKs (`archiver.log`), 1-based readback sequences (`v*-read.log` or
+captured `records.tsv`), suppressed replays (`extractor.log`), and the source
+comparison result.
 
-`make_replay_cases CAPTURED_SLICE_ZERO NEW_CASE_DIRECTORY TEST_SECRET_KEY`
-builds five SSD-only fault cases from a complete first slice. It adds a signed
-test end marker without altering the captured originals. `replay_cases.py
-REPOSITORY CASE_DIRECTORY` verifies that the baseline restores and that the
-missing, damaged, forged, and conflicting records are rejected by the
-production reader/extractor. The keys under `3rdparty/signify/regress` are
-public test fixtures, not keys for real backups.
+`replay_cases.py REPOSITORY CASE_DIRECTORY [--bin-dir DIR] [--verify-key PUB]`
+verifies that the baseline case restores cleanly and that fault cases
+(`missing-content`, `damaged-header`, `bad-signature`, `conflicting-replay`)
+are rejected by `neotape-read` and `neotape-extractor --require-signed`.
 
-Finally run `audit_run.py RUN_DIRECTORY` to compare producer ACKs, readback
-record counts, normalized retry equality, and the source-comparison result.
-Besides ACK 255, a record whose post-write status failed at real EOT is
-retried on the next volume; every retry must match after normalization.
-Keep controller logs and raw captures when any check fails.
+`spool_enospc.sh BIN_DIRECTORY` requires `sudo` for three small tmpfs mounts
+whose capacities are not multiples of 1 MiB. It writes across them, verifies
+exit status `3` on full volumes, restores and compares against source, then
+appends a partial tail record and verifies identical recovery.
 
-`spool_enospc.sh BIN_DIRECTORY` needs sudo for three small tmpfs mounts whose
-capacities are not multiples of the 1 MiB block size. It archives across them,
-expecting status 3 on the full ones, restores through the extractor, compares
-with the source, then appends a partial record to the first spool file and
-checks that the reader ignores it with a warning and restores the same bytes.
-
-`spool_fat_iso.sh BIN_DIRECTORY` needs sudo, `mkfs.fat` and `xorriso`. It
-writes an archive across two FAT12 images mounted with the short-name-only
-`msdos` driver (the first fills up), restores from them, then images both
-spools as ISO 9660 Level 1 without Rock Ridge or Joliet and reads the archive
-back from the mounted image.
+`spool_fat_iso.sh BIN_DIRECTORY` requires `sudo`, `mkfs.fat`, and `xorriso`. It
+writes across two short-name-only `msdos` FAT12 mounts, restores them, then
+images both spools as ISO 9660 Level 1 without Rock Ridge or Joliet and
+verifies identical readback.

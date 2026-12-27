@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser};
 use neotape_cli::{CliError, EXIT_OK, run_cli};
-use neotape_core::format::{ChannelType, FrameHeader, decode_header, has_frame_magic};
+use neotape_core::format::{ChannelType, has_frame_magic, verify_record_integrity};
 use neotape_core::protocol::{
     MAX_REPLAY_WINDOW, Message, MessageType, decode_ack_frame, decode_next_frame,
 };
@@ -54,11 +54,30 @@ struct Cli {
     debug: bool,
 }
 
+const OFF_GLOBAL_FRAME_SEQ_NUM: usize = 192;
+
+fn raw_global_seq(data: &[u8]) -> u64 {
+    if data.len() >= OFF_GLOBAL_FRAME_SEQ_NUM + 8 {
+        let bytes: [u8; 8] = data[OFF_GLOBAL_FRAME_SEQ_NUM..OFF_GLOBAL_FRAME_SEQ_NUM + 8]
+            .try_into()
+            .expect("8 bytes");
+        u64::from_le_bytes(bytes)
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaReadState {
+    Reading { ignore_archive_end_stop: bool },
+    AwaitingArchiveEndClose,
+    DrainingAfterEof,
+}
+
 struct ReadSession {
     credits: u64,
     pending_acks: VecDeque<u64>,
-    stop_reading_media: bool,
-    sent_archive_end: bool,
+    state: MediaReadState,
     debug: bool,
 }
 
@@ -78,7 +97,16 @@ impl ReadSession {
                 let Ok(credit) = decode_next_frame(&msg.payload) else {
                     return Err(Self::reject(stream, "invalid next_frame credit payload"));
                 };
-                if !self.stop_reading_media {
+                if self.state == MediaReadState::AwaitingArchiveEndClose
+                    && self.pending_acks.is_empty()
+                {
+                    // Extractor granted another credit after acking archive_end (for example
+                    // salvage mode skipped an untrusted archive_end): resume reading media.
+                    self.state = MediaReadState::Reading {
+                        ignore_archive_end_stop: true,
+                    };
+                }
+                if matches!(self.state, MediaReadState::Reading { .. }) {
                     self.credits = self
                         .credits
                         .checked_add(u64::from(credit))
@@ -135,7 +163,7 @@ impl ReadSession {
                 .read_message()
                 .map_err(|e| CliError::runtime(e.to_string()))?;
             let Some(msg) = msg else {
-                if (self.sent_archive_end || self.stop_reading_media)
+                if !matches!(self.state, MediaReadState::Reading { .. })
                     && self.pending_acks.is_empty()
                 {
                     return Ok(true);
@@ -143,7 +171,7 @@ impl ReadSession {
                 return Err(self.fail_on_disconnect());
             };
             self.handle_message(stream, &msg)?;
-            if self.stop_reading_media && !self.sent_archive_end && self.pending_acks.is_empty() {
+            if self.state == MediaReadState::DrainingAfterEof && self.pending_acks.is_empty() {
                 return Ok(true);
             }
         }
@@ -151,12 +179,18 @@ impl ReadSession {
     }
 }
 
-fn read_next_valid_header(
+struct ForwardedRecord {
+    data: Vec<u8>,
+    ack_seq: u64,
+    verified_archive_end: bool,
+}
+
+fn read_next_media_record(
     reader: &mut RecordReader,
     saw_neotape_frame: &mut bool,
     filemarks: &mut u64,
     skipped_prefix_records: &mut u64,
-) -> Result<Option<(Vec<u8>, FrameHeader)>, CliError> {
+) -> Result<Option<ForwardedRecord>, CliError> {
     loop {
         match reader
             .next_record()
@@ -171,18 +205,23 @@ fn read_next_valid_header(
                     *skipped_prefix_records += 1;
                     continue;
                 }
-                match decode_header(&data) {
-                    Ok(hdr) => {
-                        *saw_neotape_frame = true;
-                        return Ok(Some((data, hdr)));
-                    }
-                    Err(err) => {
-                        if !*saw_neotape_frame {
-                            return Err(CliError::runtime(err.to_string()));
-                        }
-                        write_diagnostic(&format!("neotape-read: unavailable record: {err}"));
-                    }
-                }
+                *saw_neotape_frame = true;
+                // Forward even structurally damaged records to `neotape-extractor` so
+                // normal mode fails with exact diagnostics and `--salvage` skips them
+                // instead of aborting on a damaged first frame or deadlocking on a bad
+                // `archive_end`. Only stop reading media on a hash-verified `archive_end`.
+                let (ack_seq, verified_archive_end) = match verify_record_integrity(&data) {
+                    Ok((hdr, _)) => (
+                        hdr.global_frame_seq_num,
+                        hdr.channel_type == ChannelType::ArchiveEnd,
+                    ),
+                    Err(_) => (raw_global_seq(&data), false),
+                };
+                return Ok(Some(ForwardedRecord {
+                    data,
+                    ack_seq,
+                    verified_archive_end,
+                }));
             }
         }
     }
@@ -198,8 +237,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     let mut session = ReadSession {
         credits: 0,
         pending_acks: VecDeque::new(),
-        stop_reading_media: false,
-        sent_archive_end: false,
+        state: MediaReadState::Reading {
+            ignore_archive_end_stop: false,
+        },
         debug: cli.debug,
     };
     let mut record_count = 0u64;
@@ -213,15 +253,18 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             break;
         }
 
-        if session.stop_reading_media {
-            if !session.sent_archive_end && session.pending_acks.is_empty() {
+        if !matches!(session.state, MediaReadState::Reading { .. }) {
+            if session.state == MediaReadState::DrainingAfterEof && session.pending_acks.is_empty()
+            {
                 break;
             }
             let msg = stream
                 .read_message()
                 .map_err(|e| CliError::runtime(e.to_string()))?;
             let Some(msg) = msg else {
-                if session.sent_archive_end && session.pending_acks.is_empty() {
+                if session.state == MediaReadState::AwaitingArchiveEndClose
+                    && session.pending_acks.is_empty()
+                {
                     break;
                 }
                 return Err(session.fail_on_disconnect());
@@ -241,14 +284,14 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             continue;
         }
 
-        let next = read_next_valid_header(
+        let next = read_next_media_record(
             &mut reader,
             &mut saw_neotape_frame,
             &mut filemark_count,
             &mut skipped_prefix_records,
         )?;
-        let Some((record, header)) = next else {
-            session.stop_reading_media = true;
+        let Some(fwd) = next else {
+            session.state = MediaReadState::DrainingAfterEof;
             session.credits = 0;
             stream
                 .write_message(&Message::tape_eof())
@@ -263,15 +306,19 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         }
 
         session.credits -= 1;
-        session.pending_acks.push_back(header.global_frame_seq_num);
-        // Stop-on-archive_end rule: never read past archive_end into a subsequent archive.
-        if header.channel_type == ChannelType::ArchiveEnd {
-            session.sent_archive_end = true;
-            session.stop_reading_media = true;
+        session.pending_acks.push_back(fwd.ack_seq);
+        // Stop-on-archive_end rule: never read past a verified archive_end into a later archive.
+        if fwd.verified_archive_end
+            && session.state
+                == (MediaReadState::Reading {
+                    ignore_archive_end_stop: false,
+                })
+        {
+            session.state = MediaReadState::AwaitingArchiveEndClose;
             session.credits = 0;
         }
         stream
-            .write_message(&Message::frame_record(record))
+            .write_message(&Message::frame_record(fwd.data))
             .map_err(|e| CliError::runtime(e.to_string()))?;
         record_count += 1;
     }

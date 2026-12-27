@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -72,18 +73,24 @@ impl NameCache {
         if let Some(cached) = self.users.get(&uid) {
             return cached.clone();
         }
-        let name = lookup_user_name(uid);
-        self.users.insert(uid, name.clone());
-        name
+        if let Some(name) = lookup_user_name(uid) {
+            self.users.insert(uid, name.clone());
+            name
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn resolve_group(&mut self, gid: u32) -> Vec<u8> {
         if let Some(cached) = self.groups.get(&gid) {
             return cached.clone();
         }
-        let name = lookup_group_name(gid);
-        self.groups.insert(gid, name.clone());
-        name
+        if let Some(name) = lookup_group_name(gid) {
+            self.groups.insert(gid, name.clone());
+            name
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -95,8 +102,10 @@ fn sanitize_account_name(raw: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Returns `Some(name)` when lookup succeeded or definitively found no entry; returns
+/// `None` on transient OS errors so callers avoid caching stale empty names.
 #[expect(unsafe_code)]
-fn lookup_user_name(uid: u32) -> Vec<u8> {
+fn lookup_user_name(uid: u32) -> Option<Vec<u8>> {
     let mut buf_len = 16384usize;
     loop {
         let mut buf = vec![0u8; buf_len];
@@ -116,22 +125,29 @@ fn lookup_user_name(uid: u32) -> Vec<u8> {
             buf_len *= 2;
             continue;
         }
-        if rc != 0 || result.is_null() {
-            return Vec::new();
+        if rc != 0 {
+            return if matches!(rc, libc::ENOENT | libc::ESRCH) {
+                Some(Vec::new())
+            } else {
+                None
+            };
+        }
+        if result.is_null() {
+            return Some(Vec::new());
         }
         // SAFETY: `result` points to initialized `pwd` whose `pw_name` lies inside `buf`.
         let name_ptr = unsafe { (*result).pw_name };
         if name_ptr.is_null() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         // SAFETY: `pw_name` is a valid NUL-terminated C string populated by `getpwuid_r`.
         let bytes = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
-        return sanitize_account_name(bytes);
+        return Some(sanitize_account_name(bytes));
     }
 }
 
 #[expect(unsafe_code)]
-fn lookup_group_name(gid: u32) -> Vec<u8> {
+fn lookup_group_name(gid: u32) -> Option<Vec<u8>> {
     let mut buf_len = 16384usize;
     loop {
         let mut buf = vec![0u8; buf_len];
@@ -151,31 +167,56 @@ fn lookup_group_name(gid: u32) -> Vec<u8> {
             buf_len *= 2;
             continue;
         }
-        if rc != 0 || result.is_null() {
-            return Vec::new();
+        if rc != 0 {
+            return if matches!(rc, libc::ENOENT | libc::ESRCH) {
+                Some(Vec::new())
+            } else {
+                None
+            };
+        }
+        if result.is_null() {
+            return Some(Vec::new());
         }
         // SAFETY: `result` points to initialized `grp` whose `gr_name` lies inside `buf`.
         let name_ptr = unsafe { (*result).gr_name };
         if name_ptr.is_null() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         // SAFETY: `gr_name` is a valid NUL-terminated C string populated by `getgrgid_r`.
         let bytes = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
-        return sanitize_account_name(bytes);
+        return Some(sanitize_account_name(bytes));
     }
 }
 
-/// Open a regular file safely with `O_NOFOLLOW | O_CLOEXEC` and verify via `fstat`
-/// that the opened descriptor refers to a regular file.
+#[expect(unsafe_code)]
+fn clear_nonblock_fd(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `F_GETFL` / `F_SETFL` operate on a valid open file descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (flags & libc::O_NONBLOCK) != 0 {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Open a regular file safely with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY`
+/// (preventing a FIFO or tty substituted after planning from blocking `open`), verify
+/// via `fstat` that the opened descriptor refers to a regular file, and clear `O_NONBLOCK`.
 pub fn open_regular_nofollow(path: &Path) -> io::Result<(File, Metadata)> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
+    clear_nonblock_fd(file.as_raw_fd())?;
     Ok((file, meta))
 }
 

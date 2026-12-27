@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use neotape_cli::{
-    CliError, EXIT_OK, collect_ordered_media_sources, load_signature_policy, open_output_writer,
+    AtomicOutputWriter, CliError, EXIT_OK, collect_ordered_media_sources, load_signature_policy,
     parse_size_arg, run_cli,
 };
 use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601};
@@ -233,21 +233,24 @@ fn run(cli: Cli, sources: Vec<MediaSource>) -> Result<u8, CliError> {
         ));
     }
 
-    let mut output = open_output_writer(cli.output.as_deref())
+    let mut output = AtomicOutputWriter::open(cli.output.as_deref())
         .map_err(|e| CliError::runtime(format!("open output failed: {e}")))?;
 
     if let Some(plan_path) = cli.plan {
         let file = File::open(&plan_path)
             .map_err(|e| CliError::runtime(format!("open {}: {e}", plan_path.display())))?;
-        process_stream(cli.format, cli.metadata_buffer_size, file, &mut *output)?;
+        process_stream(cli.format, cli.metadata_buffer_size, file, &mut output)?;
     } else {
         let sig_policy = load_signature_policy(&cli.verify_keys, cli.require_signed)?;
         let cat = CatalogReader::from_sources(sources, sig_policy)
             .map_err(|e| CliError::runtime(e.to_string()))?;
         let wrapped = WarningDrainingCatalog { inner: cat };
-        process_stream(cli.format, cli.metadata_buffer_size, wrapped, &mut *output)?;
+        process_stream(cli.format, cli.metadata_buffer_size, wrapped, &mut output)?;
     }
 
+    output
+        .finish()
+        .map_err(|e| CliError::runtime(format!("publish output failed: {e}")))?;
     Ok(EXIT_OK)
 }
 

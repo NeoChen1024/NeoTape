@@ -849,7 +849,7 @@ fn c99_rescue_verifies_golden_archives_and_rejects_truncated_and_negative_frames
         String::from_utf8_lossy(&out_trunc.stderr)
     );
 
-    // 3. Every single one of the 28 independent negative golden vectors MUST be rejected.
+    // 3. Every single one of the 36 independent negative golden vectors MUST be rejected.
     let mut neg_count = 0usize;
     for entry in fs::read_dir(golden_dir()).unwrap() {
         let path = entry.unwrap().path();
@@ -864,8 +864,10 @@ fn c99_rescue_verifies_golden_archives_and_rejects_truncated_and_negative_frames
         neg_count += 1;
         let case_dir = tmp.path().join(&name);
         fs::create_dir_all(&case_dir).unwrap();
-        if name == "neg_bad_magic.bin" {
-            // Place valid frame first so bad magic isn't skipped as a BOT prefix.
+        if name == "neg_bad_magic.bin" || name == "neg_bad_record_size_mismatch.bin" {
+            // Place a valid 4 KiB frame first so bad magic isn't skipped as a BOT prefix
+            // and bad_record_size_mismatch (declaring 8 KiB inside a 4 KiB record) is read
+            // as a 4 KiB record and hits record_size mismatch directly.
             fs::copy(
                 golden_dir().join("unsigned_f1_catalog.bin"),
                 case_dir.join("NT000000.NTS"),
@@ -891,5 +893,5 @@ fn c99_rescue_verifies_golden_archives_and_rejects_truncated_and_negative_frames
             "neotape_rescue did not reject {name} at frame validation; stderr:\n{err_text}"
         );
     }
-    assert_eq!(neg_count, 28, "expected all 28 negative golden vectors");
+    assert_eq!(neg_count, 36, "expected all 36 negative golden vectors");
 }

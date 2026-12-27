@@ -13,6 +13,9 @@ use neotape_core::format::{
 use crate::ioctl::{GMT_BOT, GMT_EOD, GMT_ONLINE, TapeStatus};
 use crate::tape::{MediaDevice, MediaError, RecordEvent};
 
+/// Maximum numeric tape-file ordinal representable in 8.3 `NT<1..6 digits>.NTS`.
+pub const MAX_SPOOL_FILE_NUM: u64 = 999_999;
+
 /// Format the canonical uppercase 8.3 spool filename `NTnnnnnn.NTS`.
 #[must_use]
 pub fn spool_final_path(root: &Path, file_num: u64) -> PathBuf {
@@ -394,7 +397,10 @@ impl MediaDevice for SpoolReader {
     }
 }
 
-/// Virtual tape writer backed by a spool directory (`NTnnnnnn.TMP` -> `NTnnnnnn.NTS`).
+/// Virtual tape writer backed by a spool directory writing directly to `NTnnnnnn.NTS`.
+///
+/// Direct `.NTS` writes keep acknowledged records visible to readers even after an abrupt
+/// process crash (`06-spool-dir.md#partial-records` allows readers to ignore partial tails).
 #[derive(Debug)]
 pub struct SpoolWriter {
     root: PathBuf,
@@ -414,7 +420,12 @@ impl SpoolWriter {
             .map_err(|e| MediaError::io(root.display().to_string(), "create_dir_all", e))?;
         let scan = scan_spool_files(root)?;
         let next_num = scan.files.last().map_or(0, |(n, _)| n + 1);
-        let mut writer = Self {
+        if next_num > MAX_SPOOL_FILE_NUM {
+            return Err(MediaError::InvalidSpool(format!(
+                "spool file number {next_num} exceeds 6-digit maximum ({MAX_SPOOL_FILE_NUM})"
+            )));
+        }
+        Ok(Self {
             root: root.to_path_buf(),
             label: root.display().to_string(),
             existing_final_files: scan.files.len(),
@@ -423,58 +434,57 @@ impl SpoolWriter {
             file: None,
             current_records: 0,
             current_bytes: 0,
-        };
-        writer.open_next_file()?;
-        Ok(writer)
+        })
     }
 
-    fn open_next_file(&mut self) -> Result<(), MediaError> {
-        let path = spool_temp_path(&self.root, self.current_file_num);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|e| MediaError::io(path.display().to_string(), "open", e))?;
-        self.current_path = Some(path);
-        self.file = Some(file);
-        self.current_records = 0;
-        self.current_bytes = 0;
-        Ok(())
+    fn ensure_current_file(&mut self) -> Result<&mut File, MediaError> {
+        if self.file.is_none() {
+            if self.current_file_num > MAX_SPOOL_FILE_NUM {
+                return Err(MediaError::InvalidSpool(format!(
+                    "spool file number {} exceeds 6-digit maximum ({MAX_SPOOL_FILE_NUM})",
+                    self.current_file_num
+                )));
+            }
+            let path = spool_final_path(&self.root, self.current_file_num);
+            // `create_new(true)` guarantees we never silently truncate an existing `.NTS` file.
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| MediaError::io(path.display().to_string(), "open", e))?;
+            self.current_path = Some(path);
+            self.file = Some(file);
+            self.current_records = 0;
+            self.current_bytes = 0;
+        }
+        Ok(self.file.as_mut().expect("opened above"))
     }
 
-    fn commit_current_file(&mut self) -> Result<(), MediaError> {
-        let Some(tmp_path) = self.current_path.take() else {
+    fn sync_current_file(&mut self) -> Result<(), MediaError> {
+        let Some(ref file) = self.file else {
             return Ok(());
         };
-        if let Some(file) = self.file.take() {
-            file.sync_all()
-                .map_err(|e| MediaError::io(tmp_path.display().to_string(), "fsync", e))?;
-            drop(file);
-        }
-        let final_path = spool_final_path(&self.root, self.current_file_num);
-        fs::rename(&tmp_path, &final_path)
-            .map_err(|e| MediaError::io(tmp_path.display().to_string(), "rename", e))?;
-        self.existing_final_files += 1;
-        Ok(())
+        let label = self
+            .current_path
+            .as_ref()
+            .map_or_else(|| self.label.clone(), |p| p.display().to_string());
+        file.sync_all()
+            .map_err(|e| MediaError::io(label, "fsync", e))
     }
 }
 
 impl Drop for SpoolWriter {
     fn drop(&mut self) {
-        if self.current_path.is_none() {
-            return;
-        }
         if self.current_records > 0 {
-            if let Err(err) = self.commit_current_file() {
-                eprintln!("neotape: warning: failed to commit trailing spool file: {err}");
+            if let Err(err) = self.sync_current_file() {
+                eprintln!("neotape: warning: failed to fsync trailing spool file: {err}");
             }
             return;
         }
         self.file = None;
-        if let Some(tmp_path) = self.current_path.take() {
-            let _ = fs::remove_file(tmp_path);
+        if let Some(empty_path) = self.current_path.take() {
+            let _ = fs::remove_file(empty_path);
         }
     }
 }
@@ -493,21 +503,17 @@ impl MediaDevice for SpoolWriter {
     }
 
     fn write_record(&mut self, data: &[u8]) -> Result<(), MediaError> {
-        let Some(ref mut file) = self.file else {
-            return Err(MediaError::io(
-                &self.label,
-                "write_record",
-                io::Error::from_raw_os_error(libc::EBADF),
-            ));
-        };
+        let prev_bytes = self.current_bytes;
+        let label = self.label.clone();
+        let file = self.ensure_current_file()?;
         let mut written = 0usize;
         while written < data.len() {
             match file.write(&data[written..]) {
                 Ok(0) => {
-                    let _ = file.set_len(self.current_bytes);
-                    let _ = file.seek(SeekFrom::Start(self.current_bytes));
+                    let _ = file.set_len(prev_bytes);
+                    let _ = file.seek(SeekFrom::Start(prev_bytes));
                     return Err(MediaError::io(
-                        &self.label,
+                        label,
                         "write_record",
                         io::Error::from_raw_os_error(libc::EIO),
                     ));
@@ -516,9 +522,9 @@ impl MediaDevice for SpoolWriter {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     // Roll back any partial record bytes so the uncommitted record is never visible.
-                    let _ = file.set_len(self.current_bytes);
-                    let _ = file.seek(SeekFrom::Start(self.current_bytes));
-                    return Err(MediaError::io(&self.label, "write_record", e));
+                    let _ = file.set_len(prev_bytes);
+                    let _ = file.seek(SeekFrom::Start(prev_bytes));
+                    return Err(MediaError::io(label, "write_record", e));
                 }
             }
         }
@@ -538,23 +544,28 @@ impl MediaDevice for SpoolWriter {
                 io::Error::from_raw_os_error(libc::ENOTSUP),
             ));
         }
-        if self.file.is_none() {
-            return Err(MediaError::io(
-                &self.label,
-                "write_filemark",
-                io::Error::from_raw_os_error(libc::EBADF),
-            ));
-        }
-        self.commit_current_file()?;
+        // Create the tape file even when empty (preserving explicit empty tape filemarks).
+        let _ = self.ensure_current_file()?;
+        self.sync_current_file()?;
+        self.file = None;
+        self.current_path = None;
+        self.current_records = 0;
+        self.current_bytes = 0;
+        self.existing_final_files += 1;
         self.current_file_num += 1;
-        self.open_next_file()
+        Ok(())
+    }
+
+    fn sync_pending(&mut self) -> Result<(), MediaError> {
+        if self.current_records > 0 {
+            self.sync_current_file()?;
+        }
+        Ok(())
     }
 
     fn rewind(&mut self) -> Result<(), MediaError> {
         self.file = None;
-        if let Some(tmp_path) = self.current_path.take() {
-            let _ = fs::remove_file(tmp_path);
-        }
+        self.current_path = None;
         if let Ok(entries) = fs::read_dir(&self.root) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -567,19 +578,16 @@ impl MediaDevice for SpoolWriter {
         }
         self.existing_final_files = 0;
         self.current_file_num = 0;
-        self.open_next_file()
+        self.current_records = 0;
+        self.current_bytes = 0;
+        Ok(())
     }
 
     fn space_to_eod(&mut self) -> Result<(), MediaError> {
-        let Some(ref mut file) = self.file else {
-            return Err(MediaError::io(
-                &self.label,
-                "space_to_eod",
-                io::Error::from_raw_os_error(libc::EBADF),
-            ));
-        };
-        file.seek(SeekFrom::End(0))
-            .map_err(|e| MediaError::io(&self.label, "lseek", e))?;
+        if let Some(ref mut file) = self.file {
+            file.seek(SeekFrom::End(0))
+                .map_err(|e| MediaError::io(&self.label, "lseek", e))?;
+        }
         Ok(())
     }
 
@@ -621,14 +629,8 @@ impl MediaDevice for SpoolWriter {
 
     fn status(&self) -> Result<TapeStatus, MediaError> {
         let mut gstat = GMT_ONLINE;
-        if self.file.is_some() {
-            gstat |= GMT_EOD;
-            if self.current_bytes == 0 {
-                gstat |= GMT_BOT;
-            }
-        }
-        if self.existing_final_files > 0 {
-            gstat &= !GMT_EOD;
+        if self.existing_final_files == 0 && self.current_bytes == 0 {
+            gstat |= GMT_BOT | GMT_EOD;
         }
         Ok(TapeStatus {
             gstat,
@@ -752,5 +754,38 @@ mod tests {
         assert!(matches!(second, RecordEvent::Record { ref data, file_num: 2, .. } if data == &r1));
         let third = reader.read_record().unwrap();
         assert!(matches!(third, RecordEvent::Record { ref data, file_num: 2, .. } if data == &r2));
+    }
+
+    #[test]
+    fn spool_writer_writes_directly_to_nts_and_enforces_max_file_number() {
+        // B1 (A1): records are written directly to NTnnnnnn.NTS without .TMP staging so
+        // records already ACKed before a crash remain immediately visible and readable.
+        let dir = TempDir::new().unwrap();
+        let (r1, r2) = make_archive_records(4, 0x44, b"direct-nts-durability");
+        {
+            let mut writer = SpoolWriter::open(dir.path()).unwrap();
+            writer.write_record(&r1).unwrap();
+            writer.sync_pending().unwrap();
+            assert!(dir.path().join("NT000000.NTS").exists());
+            assert!(!dir.path().join("NT000000.TMP").exists());
+            assert_eq!(fs::read(dir.path().join("NT000000.NTS")).unwrap(), r1);
+            // Simulate abrupt exit without filemark: drop flushes without removing NT000000.NTS.
+        }
+        // Re-opening appends NT000001.NTS without truncating NT000000.NTS.
+        {
+            let mut writer = SpoolWriter::open(dir.path()).unwrap();
+            writer.write_record(&r2).unwrap();
+            writer.write_filemark(1).unwrap();
+        }
+        assert_eq!(fs::read(dir.path().join("NT000000.NTS")).unwrap(), r1);
+        assert_eq!(fs::read(dir.path().join("NT000001.NTS")).unwrap(), r2);
+
+        // Minor: reject spool file numbers beyond NT999999.NTS (8.3 limit).
+        let full_dir = TempDir::new().unwrap();
+        fs::write(full_dir.path().join("NT999999.NTS"), b"").unwrap();
+        assert!(matches!(
+            SpoolWriter::open(full_dir.path()),
+            Err(MediaError::InvalidSpool(_))
+        ));
     }
 }

@@ -27,10 +27,10 @@ ARCHIVER=$!
 for i in $(seq 50); do [ -S "$W/a.sock" ] && break; sleep 0.1; done
 
 for v in 1 2 3; do
-    "$BIN/neotape-write" -s "unix://$W/a.sock" -t "spool:$W/vol$v" \
+    "$BIN/neotape-write" --connect "unix://$W/a.sock" --spool "$W/vol$v" \
         2> "$W/write$v.err"
     echo "write vol$v exit=$?"
-    grep -h "volume capacity\|archive complete\|warning" "$W/write$v.err"
+    grep -h "volume full\|archive complete\|warning" "$W/write$v.err"
 done
 wait $ARCHIVER; echo "archiver exit=$?"
 grep -h "volume committed\|archive complete\|warning" "$W/archiver.err"
@@ -50,14 +50,14 @@ restore() {
     local EXTRACTOR=$!
     for i in $(seq 50); do [ -S "$W/e.sock" ] && break; sleep 0.1; done
     for v in 1 2 3; do
-        "$BIN/neotape-read" -s "spool:$W/vol$v" -c "unix://$W/e.sock" 2> "$W/read$v.err"
+        "$BIN/neotape-read" --spool "$W/vol$v" --connect "unix://$W/e.sock" 2> "$W/read$v.err"
         echo "read vol$v exit=$?"
         grep -h "warning\|partial" "$W/read$v.err"
     done
     wait $EXTRACTOR; echo "extractor exit=$?"
     grep -h "warning\|restore finished" "$W/extract.err"
     rm -rf "$W/restore"; mkdir "$W/restore"
-    bsdtar -xf "$out" -C "$W/restore" && diff -r "$W/src" "$W/restore" && echo "restore matches source"
+    LC_ALL=C.UTF-8 bsdtar -xf "$out" -C "$W/restore" && diff -r "$W/src" "$W/restore" && echo "restore matches source"
 }
 restore "$W/out1.pax"
 

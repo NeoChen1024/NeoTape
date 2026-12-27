@@ -80,6 +80,8 @@ pub struct PaxProgressState {
     pub current_slice: AtomicU64,
     pub buffer_used: AtomicUsize,
     pub buffer_capacity: AtomicUsize,
+    pub warning_count: AtomicU64,
+    pub skipped_entries: AtomicU64,
 }
 
 /// Completion statistics returned by [`write_pax`].
@@ -89,6 +91,8 @@ pub struct PaxWriteResult {
     pub output_bytes: u64,
     pub walked_entries: u64,
     pub slices_emitted: u64,
+    pub warning_count: u64,
+    pub skipped_entries: u64,
     pub blake3_hex: String,
 }
 
@@ -313,6 +317,7 @@ struct FileJob {
 #[derive(Debug)]
 struct SkippedTarget {
     meta: PaxEntryMeta,
+    use_planned_size: bool,
     expected_blake3_hex: String,
 }
 
@@ -320,6 +325,7 @@ struct SkippedTarget {
 struct WorkerOutput {
     bytes: Vec<u8>,
     warnings: Vec<String>,
+    skipped: bool,
     left_out: Option<SkippedTarget>,
 }
 
@@ -418,9 +424,10 @@ fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
                 return Err(msg);
             }
             warnings.push(format!("{msg} (skipping entry)"));
-            let left_out = if job.policy.planned && job.policy.has_other_links {
+            let left_out = if job.policy.has_other_links {
                 Some(SkippedTarget {
                     meta: job.meta.clone(),
+                    use_planned_size: job.policy.planned,
                     expected_blake3_hex: job.policy.expected_blake3_hex.clone(),
                 })
             } else {
@@ -429,6 +436,7 @@ fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
             return Ok(WorkerOutput {
                 bytes: Vec::new(),
                 warnings,
+                skipped: true,
                 left_out,
             });
         }
@@ -506,8 +514,14 @@ fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
     Ok(WorkerOutput {
         bytes: out,
         warnings,
+        skipped: false,
         left_out: None,
     })
+}
+
+enum StreamFileOutcome {
+    Emitted,
+    Skipped(Option<SkippedTarget>),
 }
 
 /// Stream a large regular file (or serial-mode file) directly into `bb1` without buffering
@@ -517,7 +531,7 @@ fn stream_large_file(
     bb: &BoundedBuffer,
     stats: &PaxProgressState,
     warnings_out: &mut Vec<String>,
-) -> Result<Option<SkippedTarget>, String> {
+) -> Result<StreamFileOutcome, String> {
     let (mut file, opened_meta) = match open_regular_nofollow(&job.open_path) {
         Ok(pair) => pair,
         Err(err) => {
@@ -526,15 +540,16 @@ fn stream_large_file(
                 return Err(msg);
             }
             warnings_out.push(format!("{msg} (skipping entry)"));
-            let left_out = if job.policy.planned && job.policy.has_other_links {
+            let left_out = if job.policy.has_other_links {
                 Some(SkippedTarget {
                     meta: job.meta.clone(),
+                    use_planned_size: job.policy.planned,
                     expected_blake3_hex: job.policy.expected_blake3_hex.clone(),
                 })
             } else {
                 None
             };
-            return Ok(left_out);
+            return Ok(StreamFileOutcome::Skipped(left_out));
         }
     };
 
@@ -619,7 +634,7 @@ fn stream_large_file(
     if !read_short_or_err {
         check_oversized_and_hash(&mut file, job, hasher, warnings_out)?;
     }
-    Ok(None)
+    Ok(StreamFileOutcome::Emitted)
 }
 
 fn zero_pad_into_bb<F>(
@@ -861,14 +876,21 @@ impl ActiveSlicePipeline {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
-        if let Some(s) = self.serializer.take() {
-            let _ = s.join();
-        }
-        self.output
+        let warnings = self
+            .serializer
+            .take()
+            .map_or_default(|h| h.join().unwrap_or_default());
+        let (mut sink, hasher) = self
+            .output
             .take()
             .expect("output thread exists")
             .join()
-            .expect("output thread join")
+            .expect("output thread join");
+        // Emit any warnings collected before cancellation rather than dropping them (M4).
+        for w in warnings {
+            sink.warn(&w);
+        }
+        (sink, hasher)
     }
 }
 
@@ -911,7 +933,16 @@ fn run_serializer_loop(
                 let Some(out) = result_store.take(seq) else {
                     break;
                 };
-                warnings.extend(out.warnings);
+                if !out.warnings.is_empty() {
+                    stats.warning_count.fetch_add(
+                        u64::try_from(out.warnings.len()).expect("fits"),
+                        Ordering::Relaxed,
+                    );
+                    warnings.extend(out.warnings);
+                }
+                if out.skipped {
+                    stats.skipped_entries.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(skipped) = out.left_out {
                     left_out.insert(skipped.meta.path.clone(), skipped);
                 }
@@ -920,11 +951,23 @@ fn run_serializer_loop(
                 }
             }
             OrderItem::LargeEntry { job } => {
-                match stream_large_file(&job, bb, stats, &mut warnings) {
-                    Ok(Some(skipped)) => {
-                        left_out.insert(skipped.meta.path.clone(), skipped);
+                let warn_before = warnings.len();
+                let outcome = stream_large_file(&job, bb, stats, &mut warnings);
+                let warn_added = warnings.len().saturating_sub(warn_before);
+                if warn_added > 0 {
+                    stats.warning_count.fetch_add(
+                        u64::try_from(warn_added).expect("fits"),
+                        Ordering::Relaxed,
+                    );
+                }
+                match outcome {
+                    Ok(StreamFileOutcome::Emitted) => {}
+                    Ok(StreamFileOutcome::Skipped(maybe_left_out)) => {
+                        stats.skipped_entries.fetch_add(1, Ordering::Relaxed);
+                        if let Some(skipped) = maybe_left_out {
+                            left_out.insert(skipped.meta.path.clone(), skipped);
+                        }
                     }
-                    Ok(None) => {}
                     Err(err) => {
                         failure.record(err);
                         result_store.close();
@@ -1005,26 +1048,35 @@ fn handle_planned_hardlink(
             open_path: open_path.to_path_buf(),
             meta: promoted_meta,
             policy: FileReadPolicy {
-                planned: true,
+                planned: skipped.use_planned_size,
                 strict,
                 expected_blake3_hex: skipped.expected_blake3_hex.clone(),
-                // Signal open failure via `Ok(Some(_))` so an unopenable link does not
-                // claim promotion and leaves `left_out` intact for later links.
                 has_other_links: true,
             },
         };
-        match stream_large_file(&job, bb, stats, warnings) {
-            Ok(None) => {
+        let warn_before = warnings.len();
+        let outcome = stream_large_file(&job, bb, stats, warnings);
+        let warn_added = warnings.len().saturating_sub(warn_before);
+        if warn_added > 0 {
+            stats.warning_count.fetch_add(
+                u64::try_from(warn_added).expect("fits"),
+                Ordering::Relaxed,
+            );
+        }
+        match outcome {
+            Ok(StreamFileOutcome::Emitted) => {
                 warnings.push(format!(
                     "promoted hardlink {} to regular file because skipped target {} could not be opened",
                     escape_bytes_for_diagnostic(&meta.path),
                     escape_bytes_for_diagnostic(&orig_target),
                 ));
+                stats.warning_count.fetch_add(1, Ordering::Relaxed);
                 left_out.remove(&orig_target);
                 promoted.insert(orig_target, meta.path.clone());
                 return true;
             }
-            Ok(Some(_)) => {
+            Ok(StreamFileOutcome::Skipped(_)) => {
+                stats.skipped_entries.fetch_add(1, Ordering::Relaxed);
                 // This hardlink could not be opened either; leave `left_out` intact so a
                 // later hardlink in the same slice may still be promoted.
                 return true;
@@ -1155,28 +1207,32 @@ impl<'a> SliceDriver<'a> {
         &mut self,
         open_path: PathBuf,
         meta: PaxEntryMeta,
+        has_other_links: bool,
     ) -> Result<(), PaxPipelineError> {
         self.ensure_slice(1)?;
         self.stats.walked_entries.fetch_add(1, Ordering::Relaxed);
         let pipe = self.active.as_mut().expect("active slice");
-        if meta.kind == PlanKind::Regular {
-            pipe.enqueue_regular(FileJob {
+        match meta.kind {
+            PlanKind::Hardlink => pipe.enqueue_planned_hardlink(open_path, meta, false),
+            PlanKind::Regular => pipe.enqueue_regular(FileJob {
                 open_path,
                 meta,
                 policy: FileReadPolicy {
                     planned: false,
                     strict: false,
                     expected_blake3_hex: String::new(),
-                    has_other_links: false,
+                    has_other_links,
                 },
-            })
-        } else {
-            let header = encode_entry_header(&meta)?;
-            pipe.enqueue_inline(header, true)
+            }),
+            _ => {
+                let header = encode_entry_header(&meta)?;
+                pipe.enqueue_inline(header, true)
+            }
         }
     }
 
     fn warn(&mut self, msg: &str) {
+        self.stats.warning_count.fetch_add(1, Ordering::Relaxed);
         if let Some((ref mut sink, _)) = self.idle {
             sink.warn(msg);
         } else {
@@ -1196,6 +1252,8 @@ impl<'a> SliceDriver<'a> {
             output_bytes: self.stats.output_bytes.load(Ordering::Relaxed),
             walked_entries: self.stats.walked_entries.load(Ordering::Relaxed),
             slices_emitted: self.slices_emitted,
+            warning_count: self.stats.warning_count.load(Ordering::Relaxed),
+            skipped_entries: self.stats.skipped_entries.load(Ordering::Relaxed),
             blake3_hex: hex_encode(hasher.finalize().as_bytes()),
         })
     }
@@ -1299,10 +1357,14 @@ fn walk_unplanned_source(
         let mut subdirs = Vec::new();
         for child in children {
             let outcome = stat_entry(&child, spec, one_fs, false, root_dev);
+            let had_warning = outcome.warning.is_some();
             if let Some(w) = outcome.warning {
                 driver.warn(&w);
             }
             let Some(entry) = outcome.entry else {
+                if had_warning {
+                    driver.stats.skipped_entries.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             };
             if entry.kind == PlanKind::Directory {
@@ -1347,6 +1409,8 @@ fn emit_scanned_unplanned(
         }
     }
 
+    let has_other_links =
+        kind != PlanKind::Directory && kind != PlanKind::Hardlink && entry.nlink > 1;
     let meta = PaxEntryMeta {
         path: entry.archive_path,
         kind,
@@ -1360,7 +1424,7 @@ fn emit_scanned_unplanned(
         link_target,
         rdev,
     };
-    driver.emit_unplanned_entry(entry.source_path, meta)
+    driver.emit_unplanned_entry(entry.source_path, meta, has_other_links)
 }
 
 /// Run the multi-threaded PAX writer in either planned (`opts.plan_path`) or unplanned
@@ -1551,5 +1615,212 @@ mod tests {
             Arc::new(PaxProgressState::default()),
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn planned_regular_swapped_with_fifo_does_not_hang_and_counts_warnings() {
+        // B6 + M4: replacing a planned regular file with a POSIX FIFO must NOT block
+        // open_regular_nofollow, stat_entry(--hash), or write_pax (warning or strict).
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let victim = src.join("victim.bin");
+        fs::write(&victim, b"original-regular-file").unwrap();
+
+        let plan_path = dir.path().join("fifo.plan");
+        let cfg = PlannerConfig {
+            chdir: Some(dir.path().as_os_str().as_encoded_bytes().to_vec()),
+            sources: vec![OsString::from("src")],
+            hash_files: true,
+            ..PlannerConfig::default()
+        };
+        let mut pf = File::create(&plan_path).unwrap();
+        generate_plan(&cfg, dir.path(), &mut pf, &mut NullReporter).unwrap();
+        drop(pf);
+
+        // Swap the regular file with a FIFO that has NO writer!
+        fs::remove_file(&victim).unwrap();
+        let st = std::process::Command::new("mkfifo")
+            .arg(&victim)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let res = write_pax(
+            &PaxWriterOptions {
+                plan_path: Some(plan_path.clone()),
+                io_threads: 2,
+                ..PaxWriterOptions::default()
+            },
+            dir.path(),
+            Box::new(CaptureSink {
+                buf: Arc::new(Mutex::new(Vec::new())),
+                warnings: Arc::clone(&warnings),
+            }),
+            Arc::new(PaxProgressState::default()),
+        )
+        .unwrap();
+        assert_eq!(res.warning_count, 1);
+        assert_eq!(res.skipped_entries, 1);
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+
+        // Strict mode must fail promptly without hanging.
+        let strict_err = write_pax(
+            &PaxWriterOptions {
+                plan_path: Some(plan_path),
+                strict: true,
+                io_threads: 2,
+                ..PaxWriterOptions::default()
+            },
+            dir.path(),
+            Box::new(CaptureSink {
+                buf: Arc::new(Mutex::new(Vec::new())),
+                warnings: Arc::new(Mutex::new(Vec::new())),
+            }),
+            Arc::new(PaxProgressState::default()),
+        );
+        assert!(strict_err.is_err());
+    }
+
+    #[test]
+    fn unplanned_hardlink_promotes_second_link_and_repoints_third() {
+        // M9: unplanned mode promotes second hardlink and repoints third link when
+        // first hardlink disappears between lstat and open.
+        let dir = TempDir::new().unwrap();
+        let payload = b"unplanned-promoted-data";
+        let f2 = dir.path().join("link2.txt");
+        fs::write(&f2, payload).unwrap();
+        let f3 = dir.path().join("link3.txt");
+        fs::hard_link(&f2, &f3).unwrap();
+
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let opts = PaxWriterOptions {
+            sources: vec![OsString::from(".")],
+            io_threads: 2,
+            ..PaxWriterOptions::default()
+        };
+        let mut driver = SliceDriver::new(
+            &opts,
+            Box::new(CaptureSink {
+                buf: Arc::clone(&buf),
+                warnings: Arc::clone(&warnings),
+            }),
+            Arc::new(PaxProgressState::default()),
+        );
+        let entry_meta = |path: &[u8], kind, size, target: Option<&[u8]>| PaxEntryMeta {
+            path: path.to_vec(),
+            kind,
+            mode: 0o644,
+            size,
+            mtime: None,
+            uid: None,
+            uname: Vec::new(),
+            gid: None,
+            gname: Vec::new(),
+            link_target: target.map(<[u8]>::to_vec),
+            rdev: None,
+        };
+        driver
+            .emit_unplanned_entry(
+                dir.path().join("missing_link1.txt"),
+                entry_meta(b"link1.txt", PlanKind::Regular, payload.len() as u64, None),
+                true,
+            )
+            .unwrap();
+        driver
+            .emit_unplanned_entry(
+                f2,
+                entry_meta(b"link2.txt", PlanKind::Hardlink, 0, Some(b"link1.txt")),
+                false,
+            )
+            .unwrap();
+        driver
+            .emit_unplanned_entry(
+                f3,
+                entry_meta(b"link3.txt", PlanKind::Hardlink, 0, Some(b"link1.txt")),
+                false,
+            )
+            .unwrap();
+        let res = driver.finish_all().unwrap();
+        assert_eq!(res.skipped_entries, 1);
+        assert!(res.warning_count >= 2);
+
+        let tar_path = dir.path().join("unplanned.pax");
+        fs::write(&tar_path, buf.lock().unwrap().as_slice()).unwrap();
+        let out_dir = dir.path().join("out");
+        fs::create_dir(&out_dir).unwrap();
+        let st = std::process::Command::new("bsdtar")
+            .env("LC_ALL", "C.UTF-8")
+            .args(["-xpf"])
+            .arg(&tar_path)
+            .args(["-C"])
+            .arg(&out_dir)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(fs::read(out_dir.join("link2.txt")).unwrap(), payload);
+        assert_eq!(fs::read(out_dir.join("link3.txt")).unwrap(), payload);
+        assert_eq!(
+            fs::symlink_metadata(out_dir.join("link2.txt")).unwrap().ino(),
+            fs::symlink_metadata(out_dir.join("link3.txt")).unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn abort_active_slice_preserves_collected_warnings() {
+        struct FailOnWriteSink {
+            warnings: Arc<Mutex<Vec<String>>>,
+        }
+        impl PaxSink for FailOnWriteSink {
+            fn write_chunk(&mut self, _bytes: &[u8]) -> Result<(), String> {
+                Err("forced sink failure".to_owned())
+            }
+            fn warn(&mut self, msg: &str) {
+                self.warnings.lock().unwrap().push(msg.to_owned());
+            }
+        }
+
+        // M4: aborting an active slice must flush collected warnings rather than dropping them.
+        let dir = TempDir::new().unwrap();
+        let opts = PaxWriterOptions {
+            sources: vec![OsString::from(".")],
+            io_threads: 2,
+            ..PaxWriterOptions::default()
+        };
+        let abort_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut abort_driver = SliceDriver::new(
+            &opts,
+            Box::new(FailOnWriteSink {
+                warnings: Arc::clone(&abort_warnings),
+            }),
+            Arc::new(PaxProgressState::default()),
+        );
+        abort_driver
+            .emit_unplanned_entry(
+                dir.path().join("does_not_exist.bin"),
+                PaxEntryMeta {
+                    path: b"does_not_exist.bin".to_vec(),
+                    kind: PlanKind::Regular,
+                    mode: 0o644,
+                    size: 10,
+                    mtime: None,
+                    uid: None,
+                    uname: Vec::new(),
+                    gid: None,
+                    gname: Vec::new(),
+                    link_target: None,
+                    rdev: None,
+                },
+                false,
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        abort_driver.abort();
+        assert!(
+            !abort_warnings.lock().unwrap().is_empty(),
+            "abort() must drain collected warnings to sink"
+        );
     }
 }

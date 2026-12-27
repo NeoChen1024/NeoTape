@@ -38,6 +38,9 @@ easy to verify:
 - Requires a valid `archive_end` frame before reporting success, verifies
   `total_slices`, `total_content_bytes`, and the `"NeoTape-chain\0"`
   `archive_digest`, and exits non-zero if input ends before `archive_end`.
+- Applies the Advisory Catalog Exception by default so a damaged `ch_catalog`
+  frame does not block disaster recovery of intact `ch_content` data; passing
+  `--strict` rejects damaged `ch_catalog` frames instead.
 - Emits verified `ch_content` payload bytes to stdout so an operator pipes the
   stream directly to `bsdtar -xf -` or `tar -xf -` (using a UTF-8 locale such
   as `LC_ALL=C.UTF-8` when extracting with `bsdtar`).

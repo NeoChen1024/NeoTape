@@ -25,8 +25,8 @@ df -k "$W/fat1" "$W/fat2" | tail -2
 ARCHIVER=$!
 for i in $(seq 50); do [ -S "$W/a.sock" ] && break; sleep 0.1; done
 for n in 1 2; do
-    "$BIN/neotape-write" -s "unix://$W/a.sock" -t "spool:$W/fat$n" 2> "$W/write$n.err"
-    echo "write fat$n exit=$?"; grep -h "capacity\|complete\|warning" "$W/write$n.err"
+    "$BIN/neotape-write" --connect "unix://$W/a.sock" --spool "$W/fat$n" 2> "$W/write$n.err"
+    echo "write fat$n exit=$?"; grep -h "volume full\|archive complete\|warning" "$W/write$n.err"
 done
 wait $ARCHIVER; echo "archiver exit=$?"
 echo "--- files on msdos mounts"; ls -l "$W/fat1" "$W/fat2" | grep -v total
@@ -36,14 +36,14 @@ echo "--- restore from the msdos mounts"
 EXTRACTOR=$!
 for i in $(seq 50); do [ -S "$W/e.sock" ] && break; sleep 0.1; done
 for n in 1 2; do
-    "$BIN/neotape-read" -s "spool:$W/fat$n" -c "unix://$W/e.sock" 2> "$W/read$n.err"
+    "$BIN/neotape-read" --spool "$W/fat$n" --connect "unix://$W/e.sock" 2> "$W/read$n.err"
     echo "read fat$n exit=$?"; grep -h "warning" "$W/read$n.err"
 done
 wait $EXTRACTOR; echo "extractor exit=$?"
-mkdir "$W/restore"; bsdtar -xf "$W/out.pax" -C "$W/restore" && diff -r "$W/src" "$W/restore" && echo "restore matches source"
+mkdir "$W/restore"; LC_ALL=C.UTF-8 bsdtar -xf "$W/out.pax" -C "$W/restore" && diff -r "$W/src" "$W/restore" && echo "restore matches source"
 
 echo "--- ISO 9660 Level 1: image of both spools, read back"
-"$BIN/neotape-inspect" -s "spool:$W/fat1" > /dev/null 2>&1; echo "inspect fat1 exit=$?"
+"$BIN/neotape-inspect" --spool "$W/fat1" > /dev/null 2>&1; echo "inspect fat1 exit=$?"
 xorriso -as mkisofs -iso-level 1 -o "$W/spool.iso" -graft-points "V1=$W/fat1" "V2=$W/fat2" > "$W/iso.log" 2>&1 || { cat "$W/iso.log"; exit 1; }
 sudo mount -t iso9660 -o loop,norock,nojoliet "$W/spool.iso" "$W/iso"
 echo "--- files on the ISO (norock, nojoliet)"; ls -l "$W/iso"/v1 "$W/iso"/v2 | grep -v total
@@ -51,7 +51,7 @@ echo "--- files on the ISO (norock, nojoliet)"; ls -l "$W/iso"/v1 "$W/iso"/v2 | 
 EXTRACTOR=$!
 for i in $(seq 50); do [ -S "$W/e2.sock" ] && break; sleep 0.1; done
 for v in v1 v2; do
-    "$BIN/neotape-read" -s "spool:$W/iso/$v" -c "unix://$W/e2.sock" 2> "$W/read$v.err"
+    "$BIN/neotape-read" --spool "$W/iso/$v" --connect "unix://$W/e2.sock" 2> "$W/read$v.err"
     echo "read iso/$v exit=$?"; grep -h "warning\|error" "$W/read$v.err"
 done
 wait $EXTRACTOR; echo "extractor exit=$?"

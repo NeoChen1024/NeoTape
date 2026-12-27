@@ -243,7 +243,16 @@ impl InspectSession {
                 match signature_status {
                     SignatureStatus::Verified => self.stats.signatures_verified += 1,
                     SignatureStatus::SignedUnverified => self.stats.signed_unverified += 1,
-                    SignatureStatus::Unsigned => {}
+                    SignatureStatus::Unsigned => {
+                        if self.sig_policy.keyring().is_some()
+                            && !self.sig_policy.requires_signed()
+                            && self.stats.unsigned_frames == 1
+                        {
+                            eprintln!(
+                                "neotape-inspect: warning: unsigned frame accepted because --require-signed is not set; pass --require-signed to require authentication"
+                            );
+                        }
+                    }
                 }
                 if valid_hdr.channel_type == ChannelType::ArchiveEnd {
                     self.saw_archive_end = true;
@@ -381,6 +390,12 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 session.process_record(&data, file_num)?;
             }
         }
+    }
+
+    if session.stats.total_frames == 0 {
+        session
+            .issues
+            .push("no NeoTape frames found on medium".to_owned());
     }
 
     print_separator();

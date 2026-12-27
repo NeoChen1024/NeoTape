@@ -1,12 +1,14 @@
 //! Streaming Plan v1 metadata parser and serializer (`docs/spec/09-plan-metadata.md`).
 
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
 
 use thiserror::Error;
 
 use crate::common::{CREATED_UTC_UNSPECIFIED, is_lower_hex};
-use crate::format::encode_archive_name;
+use crate::format::{Hash, encode_archive_name};
 
 /// Mandatory first record of every Plan v1 stream.
 pub const PLAN_VERSION_HEADER: &[u8] = b"/neotape-plan/1";
@@ -615,6 +617,52 @@ impl<R: BufRead> PlanReader<R> {
             nlink,
         }))
     }
+
+    /// Consume the reader and return the underlying buffered reader.
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+}
+
+struct PlanHashingReader<R: Read> {
+    inner: R,
+    hasher: blake3::Hasher,
+}
+
+impl<R: Read> Read for PlanHashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Stream-validate an entire Plan v1 file in a single pass and return its header and BLAKE3 hash.
+pub fn validate_and_hash_plan(
+    path: &Path,
+    metadata_buffer_size: usize,
+) -> Result<(PlanHeader, Hash), PlanError> {
+    let file = File::open(path)?;
+    let hr = PlanHashingReader {
+        inner: file,
+        hasher: blake3::Hasher::new(),
+    };
+    let mut reader = PlanReader::open(
+        BufReader::with_capacity(256 * 1024, hr),
+        metadata_buffer_size,
+        HardlinkBudgetPolicy::Reject,
+    )?;
+    let header = reader.header().clone();
+    while reader.next_entry()?.is_some() {}
+    let hash = *reader
+        .into_inner()
+        .into_inner()
+        .hasher
+        .finalize()
+        .as_bytes();
+    Ok((header, hash))
 }
 
 fn parse_blake3_field(raw: &[u8], kind: PlanKind) -> Result<String, PlanError> {

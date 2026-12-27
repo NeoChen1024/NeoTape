@@ -619,6 +619,8 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
     neg_cases["bad_header_version"] = mutate(f2, lambda b: b.__setitem__(8, 2))
     neg_cases["bad_payload_kind"] = mutate(f2, lambda b: b.__setitem__(9, 3))
     neg_cases["bad_block_size_low"] = mutate(f2, lambda b: struct.pack_into("<H", b, 10, 3))
+    neg_cases["bad_block_size_high"] = mutate(f2, lambda b: struct.pack_into("<H", b, 10, 8193))
+    neg_cases["bad_record_size_mismatch"] = mutate(f2, lambda b: struct.pack_into("<H", b, 10, 8))
     neg_cases["bad_archive_reserved0"] = mutate(f2, lambda b: b.__setitem__(12, 1))
     neg_cases["bad_archive_name_no_nul"] = mutate(
         f2, lambda b: b.__setitem__(slice(16, 80), b"a" * 64)
@@ -645,11 +647,27 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
     neg_cases["bad_content_slice_zero"] = mutate(f2, lambda b: struct.pack_into("<Q", b, 168, 0))
     neg_cases["bad_content_ch_seq_zero"] = mutate(f2, lambda b: struct.pack_into("<Q", b, 200, 0))
     neg_cases["bad_catalog_slice_nonzero"] = mutate(f1, lambda b: struct.pack_into("<Q", b, 168, 1))
+    neg_cases["bad_catalog_ch_seq_zero"] = mutate(f1, lambda b: struct.pack_into("<Q", b, 200, 0))
     neg_cases["bad_reserved_208"] = mutate(f2, lambda b: b.__setitem__(208, 1))
     neg_cases["bad_sideband_flag_on_content"] = mutate(
         f2, lambda b: struct.pack_into("<Q", b, 184, FLAG_END | FLAG_SIDEBAND)
     )
     neg_cases["bad_sideband_nonzero_no_flag"] = mutate(f2, lambda b: b.__setitem__(280, 1))
+    neg_cases["bad_archive_end_no_end_flag"] = mutate(
+        f3, lambda b: struct.pack_into("<Q", b, 184, FLAG_SIDEBAND)
+    )
+    neg_cases["bad_archive_end_no_sideband_flag"] = mutate(
+        f3, lambda b: struct.pack_into("<Q", b, 184, FLAG_END)
+    )
+    neg_cases["bad_archive_end_slice_nonzero"] = mutate(
+        f3, lambda b: struct.pack_into("<Q", b, 168, 1)
+    )
+    neg_cases["bad_archive_end_ch_seq_nonzero"] = mutate(
+        f3, lambda b: struct.pack_into("<Q", b, 200, 1)
+    )
+    neg_cases["bad_archive_end_payload_nonzero"] = mutate(
+        f3, lambda b: struct.pack_into("<I", b, 180, 1)
+    )
     neg_cases["bad_archive_end_sideband_reserved"] = mutate(f3, lambda b: b.__setitem__(328, 1))
     neg_cases["bad_unsigned_nonzero_sig"] = mutate(f2, lambda b: b.__setitem__(408, 1))
     neg_cases["bad_signed_zero_sig"] = mutate(
@@ -935,6 +953,11 @@ def main() -> int:
     if not args.check and signify_bin is None:
         print(f"error: signify binary not found at {args.signify}", file=sys.stderr)
         return 1
+    if args.check and signify_bin is None:
+        print(
+            f"WARNING: signify binary not found at {args.signify}; signed golden vectors were not independently re-verified",
+            file=sys.stderr,
+        )
 
     outputs = generate_all(signify_bin)
     if args.check:

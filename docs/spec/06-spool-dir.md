@@ -48,9 +48,10 @@ MUST write upper case. Nothing else is encoded in a name. The frame headers
 are authoritative for archive identity, slice numbers and the archive end;
 the file holding an `archive_end` frame is named like any other.
 
-A writer MAY hold the file being written under another name and rename it
-when the tape file is complete; this implementation uses `NT<file-num>.TMP`.
-Readers ignore files that do not match the grammar.
+Writers SHOULD write directly to `NT<file-num>.NTS` so acknowledged records
+remain visible to readers after an abrupt crash; readers ignore any incomplete
+trailing record as defined under [Partial Records](#partial-records). Readers
+also ignore unrelated files that do not match the `NT<file-num>.NTS` grammar.
 
 Examples:
 

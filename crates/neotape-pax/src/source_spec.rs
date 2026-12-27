@@ -4,7 +4,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use neotape_core::common::escape_bytes_for_diagnostic;
 use thiserror::Error;
@@ -43,13 +44,14 @@ pub struct SourceSpec {
     pub raw_arg: Vec<u8>,
     /// Tar-compatible archive path prefix (leading and trailing `/` stripped; opaque bytes).
     pub archive_prefix: Vec<u8>,
-    /// Lexically normalized path under the active base directory used to open/traverse files.
+    /// Path under the active base directory used to open/traverse files without lexical `..` collapsing.
     pub open_path: PathBuf,
 }
 
 /// Resolve an optional `-C` / `/chdir/` relative to `base_dir` and verify it is a directory.
 ///
-/// Follows symlinks to directories (matching POSIX `chdir`) without mutating process-global cwd.
+/// Uses real kernel pathname resolution (`fs::canonicalize`, matching POSIX `chdir` + `getcwd`
+/// on paths such as `dir/link/..`) without mutating process-global cwd.
 pub fn resolve_base_dir(base_dir: &Path, chdir: &[u8]) -> Result<PathBuf, SourceSpecError> {
     if chdir.is_empty() || chdir.contains(&0) {
         return Err(SourceSpecError::InvalidPath);
@@ -70,39 +72,16 @@ pub fn resolve_base_dir(base_dir: &Path, chdir: &[u8]) -> Result<PathBuf, Source
             source: io::Error::from_raw_os_error(libc::ENOTDIR),
         });
     }
-    Ok(lexical_normalize(&combined))
-}
-
-/// Lexically normalize `.` and `..` components without accessing the filesystem or
-/// dereferencing symlinks.
-#[must_use]
-pub fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut stack: Vec<Component<'_>> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match stack.last() {
-                Some(Component::Normal(_)) => {
-                    stack.pop();
-                }
-                Some(Component::RootDir) => {}
-                _ => stack.push(Component::ParentDir),
-            },
-            other => stack.push(other),
-        }
-    }
-    let mut out = PathBuf::new();
-    for comp in stack {
-        out.push(comp.as_os_str());
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
+    fs::canonicalize(&combined).map_err(|source| SourceSpecError::InvalidBaseDir {
+        path: escape_bytes_for_diagnostic(combined.as_os_str().as_bytes()),
+        source,
+    })
 }
 
 /// Build a [`SourceSpec`] for one CLI source argument relative to `base_dir`.
+///
+/// Preserves `..` components without lexical collapsing so `lstat` and `open` resolve
+/// symlinked parent directories identically to the kernel (M2).
 pub fn make_source_spec(base_dir: &Path, arg: &OsStr) -> Result<SourceSpec, SourceSpecError> {
     let raw = arg.as_bytes();
     if raw.is_empty() || raw.contains(&0) {
@@ -121,9 +100,9 @@ pub fn make_source_spec(base_dir: &Path, arg: &OsStr) -> Result<SourceSpec, Sour
 
     let cleaned_path = Path::new(OsStr::from_bytes(trimmed));
     let open_path = if cleaned_path.is_absolute() {
-        lexical_normalize(cleaned_path)
+        cleaned_path.to_path_buf()
     } else {
-        lexical_normalize(&base_dir.join(cleaned_path))
+        base_dir.join(cleaned_path)
     };
 
     fs::symlink_metadata(&open_path).map_err(|source| SourceSpecError::Stat {
@@ -139,7 +118,8 @@ pub fn make_source_spec(base_dir: &Path, arg: &OsStr) -> Result<SourceSpec, Sour
 }
 
 /// Verify that a plan reader opening `spec.archive_prefix` from `base_dir` lands on
-/// `spec.open_path` (catching absolute sources without `-C /`).
+/// the same filesystem entry (`(dev, ino)`) as `spec.open_path` (catching absolute
+/// sources without `-C /`).
 pub fn require_plan_path_names_source(
     spec: &SourceSpec,
     base_dir: &Path,
@@ -149,8 +129,15 @@ pub fn require_plan_path_names_source(
     } else {
         &spec.archive_prefix
     };
-    let from_base = lexical_normalize(&base_dir.join(OsStr::from_bytes(rel_bytes)));
-    if from_base == spec.open_path {
+    let from_base_path = base_dir.join(OsStr::from_bytes(rel_bytes));
+    let orig_meta = fs::symlink_metadata(&spec.open_path).map_err(|source| SourceSpecError::Stat {
+        path: escape_bytes_for_diagnostic(spec.open_path.as_os_str().as_bytes()),
+        source,
+    })?;
+    if let Ok(base_meta) = fs::symlink_metadata(&from_base_path)
+        && orig_meta.dev() == base_meta.dev()
+        && orig_meta.ino() == base_meta.ino()
+    {
         return Ok(());
     }
     Err(SourceSpecError::PlanPathMismatch {
@@ -167,10 +154,9 @@ pub fn require_plan_path_names_source(
 /// - Child entry: `archive_prefix / child_rel` without prepending `./` or stripping components.
 #[must_use]
 pub fn archive_path_for_source(spec: &SourceSpec, source_path: &Path) -> Vec<u8> {
-    let norm = lexical_normalize(source_path);
-    let rel = norm
+    let rel = source_path
         .strip_prefix(&spec.open_path)
-        .unwrap_or(norm.as_path());
+        .unwrap_or(source_path);
     let rel_bytes = rel.as_os_str().as_bytes();
     if rel_bytes.is_empty() || rel_bytes == b"." {
         return if spec.archive_prefix.is_empty() {
@@ -232,5 +218,27 @@ mod tests {
             archive_path_for_source(&dot_spec, &child),
             b"./c/b/b/raw_\x82\xa0.bin"
         );
+    }
+
+    #[test]
+    fn symlink_dotdot_matches_kernel_resolution_for_base_dir_and_source() {
+        // M2: `dir/link/..` where `link -> ../other/sub` must resolve to `other/` (kernel
+        // pathname semantics), NOT `dir/` (wrong lexical collapsing).
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("dir");
+        let other_sub = root.path().join("other/sub");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&other_sub).unwrap();
+        fs::write(dir.join("x.txt"), b"from-dir").unwrap();
+        fs::write(root.path().join("other/x.txt"), b"from-other").unwrap();
+        std::os::unix::fs::symlink("../other/sub", dir.join("link")).unwrap();
+
+        let resolved = resolve_base_dir(root.path(), b"dir/link/..").unwrap();
+        assert_eq!(resolved, fs::canonicalize(root.path().join("other")).unwrap());
+        assert_eq!(fs::read(resolved.join("x.txt")).unwrap(), b"from-other");
+
+        let spec = make_source_spec(root.path(), OsStr::new("dir/link/../x.txt")).unwrap();
+        assert_eq!(fs::read(&spec.open_path).unwrap(), b"from-other");
+        require_plan_path_names_source(&spec, root.path()).unwrap();
     }
 }

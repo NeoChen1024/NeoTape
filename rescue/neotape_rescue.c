@@ -222,46 +222,53 @@ typedef struct {
   uint8_t frame_hash[NT_HASH_SIZE];
 } FrameHeader;
 
-static bool decode_and_verify_record(const uint8_t *rec, size_t rec_len,
-                                     FrameHeader *out,
-                                     uint8_t logical_hash_out[NT_HASH_SIZE]) {
+typedef enum {
+  DECODE_OK = 0,
+  DECODE_ERR = 1,
+  DECODE_INTEGRITY_MISMATCH = 2
+} DecodeStatus;
+
+static DecodeStatus decode_and_verify_record(
+    const uint8_t *rec, size_t rec_len, FrameHeader *out,
+    uint8_t logical_hash_out[NT_HASH_SIZE], const char **integrity_err_out) {
+  *integrity_err_out = NULL;
   if (rec_len < NT_HEADER_SIZE) {
     fprintf(stderr,
             "neotape_rescue: record shorter than 512-byte header (%zu bytes)\n",
             rec_len);
-    return false;
+    return DECODE_ERR;
   }
   if (memcmp(rec, NT_MAGIC, sizeof(NT_MAGIC)) != 0) {
     fprintf(stderr, "neotape_rescue: invalid NeoTape magic\n");
-    return false;
+    return DECODE_ERR;
   }
   if (rec[8] != NT_HEADER_VERSION) {
     fprintf(stderr, "neotape_rescue: unsupported header_version %u\n",
             (unsigned)rec[8]);
-    return false;
+    return DECODE_ERR;
   }
   uint8_t payload_kind = rec[9];
   if (payload_kind != NT_PAYLOAD_RAW && payload_kind != NT_PAYLOAD_PAX) {
     fprintf(stderr, "neotape_rescue: invalid payload_kind %u\n",
             (unsigned)payload_kind);
-    return false;
+    return DECODE_ERR;
   }
   uint16_t block_kib = read_le16(rec + 10);
   if (block_kib < NT_MIN_BLOCK_KIB || block_kib > NT_MAX_BLOCK_KIB) {
     fprintf(stderr, "neotape_rescue: volume_block_size_kib %u out of range\n",
             (unsigned)block_kib);
-    return false;
+    return DECODE_ERR;
   }
   size_t expected_size = (size_t)block_kib * 1024U;
   if (rec_len != expected_size) {
     fprintf(stderr,
             "neotape_rescue: record size mismatch (got %zu, expected %zu)\n",
             rec_len, expected_size);
-    return false;
+    return DECODE_ERR;
   }
   if (!is_all_zero(rec + 12, 4)) {
     fprintf(stderr, "neotape_rescue: non-zero _archive_reserved0\n");
-    return false;
+    return DECODE_ERR;
   }
 
   /* Validate archive_name (offset 16..80): NUL-terminated, zero-padded, UTF-8. */
@@ -269,31 +276,31 @@ static bool decode_and_verify_record(const uint8_t *rec, size_t rec_len,
   const uint8_t *nul = memchr(name_raw, '\0', NT_NAME_SIZE);
   if (nul == NULL) {
     fprintf(stderr, "neotape_rescue: archive_name missing NUL terminator\n");
-    return false;
+    return DECODE_ERR;
   }
   size_t name_len = (size_t)(nul - name_raw);
   if (!is_all_zero(name_raw + name_len, NT_NAME_SIZE - name_len)) {
     fprintf(stderr, "neotape_rescue: non-zero bytes after archive_name NUL\n");
-    return false;
+    return DECODE_ERR;
   }
   if (!is_valid_utf8(name_raw, name_len)) {
     fprintf(stderr, "neotape_rescue: archive_name is not valid UTF-8\n");
-    return false;
+    return DECODE_ERR;
   }
 
   const uint8_t *archive_uid = rec + 80;
   const uint8_t *base_uid = rec + 112;
   if (is_all_zero(archive_uid, NT_UID_SIZE)) {
     fprintf(stderr, "neotape_rescue: archive_uid must not be all zero\n");
-    return false;
+    return DECODE_ERR;
   }
   if (memcmp(archive_uid, base_uid, NT_UID_SIZE) == 0) {
     fprintf(stderr, "neotape_rescue: base_archive_uid equals archive_uid\n");
-    return false;
+    return DECODE_ERR;
   }
   if (!is_all_zero(rec + 152, 8)) {
     fprintf(stderr, "neotape_rescue: non-zero _archive_reserved1\n");
-    return false;
+    return DECODE_ERR;
   }
 
   uint64_t volume_seq = read_le64(rec + 160);
@@ -301,7 +308,7 @@ static bool decode_and_verify_record(const uint8_t *rec, size_t rec_len,
   uint8_t ch_type = rec[176];
   if (!is_all_zero(rec + 177, 3)) {
     fprintf(stderr, "neotape_rescue: non-zero _frame_reserved0\n");
-    return false;
+    return DECODE_ERR;
   }
   uint32_t payload_size = read_le32(rec + 180);
   uint64_t flags = read_le64(rec + 184);
@@ -310,15 +317,15 @@ static bool decode_and_verify_record(const uint8_t *rec, size_t rec_len,
 
   if ((flags & ~NT_FLAG_VALID_MASK) != 0) {
     fprintf(stderr, "neotape_rescue: reserved flags bits are non-zero\n");
-    return false;
+    return DECODE_ERR;
   }
   if (global_seq == 0) {
     fprintf(stderr, "neotape_rescue: global_frame_seq_num must be >= 1\n");
-    return false;
+    return DECODE_ERR;
   }
   if (!is_all_zero(rec + 208, 72)) {
     fprintf(stderr, "neotape_rescue: non-zero _reserved field\n");
-    return false;
+    return DECODE_ERR;
   }
 
   size_t max_payload = expected_size - NT_HEADER_SIZE;
@@ -327,7 +334,7 @@ static bool decode_and_verify_record(const uint8_t *rec, size_t rec_len,
             "neotape_rescue: frame_payload_size %" PRIu32
             " exceeds capacity %zu\n",
             payload_size, max_payload);
-    return false;
+    return DECODE_ERR;
   }
 
   bool is_end = (flags & NT_FLAG_END) != 0;
@@ -337,63 +344,63 @@ static bool decode_and_verify_record(const uint8_t *rec, size_t rec_len,
   if (ch_type == NT_CH_CONTENT) {
     if (slice_seq == 0) {
       fprintf(stderr, "neotape_rescue: ch_content slice_seq_num must be >= 1\n");
-      return false;
+      return DECODE_ERR;
     }
     if (channel_seq == 0) {
       fprintf(stderr,
               "neotape_rescue: ch_content channel_frame_seq_num must be >= 1\n");
-      return false;
+      return DECODE_ERR;
     }
     if (has_sideband || !is_all_zero(rec + 280, NT_SIDEBAND_SIZE)) {
       fprintf(stderr,
               "neotape_rescue: ch_content must have SIDEBAND=0 and zero sideband\n");
-      return false;
+      return DECODE_ERR;
     }
     if (!is_end && (size_t)payload_size != max_payload) {
       fprintf(stderr,
               "neotape_rescue: non-END ch_content frame is not full capacity\n");
-      return false;
+      return DECODE_ERR;
     }
   } else if (ch_type == NT_CH_CATALOG) {
     if (slice_seq != 0) {
       fprintf(stderr, "neotape_rescue: ch_catalog slice_seq_num must be 0\n");
-      return false;
+      return DECODE_ERR;
     }
     if (channel_seq == 0) {
       fprintf(stderr,
               "neotape_rescue: ch_catalog channel_frame_seq_num must be >= 1\n");
-      return false;
+      return DECODE_ERR;
     }
     if (has_sideband || !is_all_zero(rec + 280, NT_SIDEBAND_SIZE)) {
       fprintf(stderr,
               "neotape_rescue: ch_catalog must have SIDEBAND=0 and zero sideband\n");
-      return false;
+      return DECODE_ERR;
     }
     if (!is_end && (size_t)payload_size != max_payload) {
       fprintf(stderr,
               "neotape_rescue: non-END ch_catalog frame is not full capacity\n");
-      return false;
+      return DECODE_ERR;
     }
   } else if (ch_type == NT_CH_ARCHIVE_END) {
     if (slice_seq != 0 || channel_seq != 0 || payload_size != 0) {
       fprintf(stderr,
               "neotape_rescue: archive_end requires slice=0, ch_seq=0, payload=0\n");
-      return false;
+      return DECODE_ERR;
     }
     if (!is_end || !has_sideband) {
       fprintf(stderr,
               "neotape_rescue: archive_end requires END=1 and SIDEBAND=1\n");
-      return false;
+      return DECODE_ERR;
     }
     if (!is_all_zero(rec + 328, 80)) {
       fprintf(stderr,
               "neotape_rescue: archive_end _sideband_reserved is non-zero\n");
-      return false;
+      return DECODE_ERR;
     }
   } else {
     fprintf(stderr, "neotape_rescue: unknown channel_type %u\n",
             (unsigned)ch_type);
-    return false;
+    return DECODE_ERR;
   }
 
   /* Signature field structural check (integrity-only mode). */
@@ -401,24 +408,39 @@ static bool decode_and_verify_record(const uint8_t *rec, size_t rec_len,
     if (!is_all_zero(rec + 408, NT_SIGNATURE_SIZE)) {
       fprintf(stderr,
               "neotape_rescue: non-zero signature bytes when SIGNED=0\n");
-      return false;
+      return DECODE_ERR;
     }
   } else {
     if (is_all_zero(rec + 408, NT_SIGNATURE_SIZE)) {
       fprintf(stderr, "neotape_rescue: all-zero signature when SIGNED=1\n");
-      return false;
+      return DECODE_ERR;
     }
   }
 
-  /* Payload trailing padding must be all zero. */
-  size_t payload_end = NT_HEADER_SIZE + (size_t)payload_size;
-  if (!is_all_zero(rec + payload_end, expected_size - payload_end)) {
-    fprintf(stderr,
-            "neotape_rescue: non-zero payload padding at global_seq=%" PRIu64
-            "\n",
-            global_seq);
-    return false;
+  memset(out, 0, sizeof(*out));
+  out->payload_kind = payload_kind;
+  out->volume_block_size_kib = block_kib;
+  out->record_size = expected_size;
+  memcpy(out->archive_name, name_raw, name_len + 1);
+  memcpy(out->archive_uid, archive_uid, NT_UID_SIZE);
+  memcpy(out->base_archive_uid, base_uid, NT_UID_SIZE);
+  out->volume_seq_num = volume_seq;
+  out->slice_seq_num = slice_seq;
+  out->channel_type = ch_type;
+  out->frame_payload_size = payload_size;
+  out->flags = flags;
+  out->global_frame_seq_num = global_seq;
+  out->channel_frame_seq_num = channel_seq;
+  memcpy(out->frame_hash, rec + 480, NT_HASH_SIZE);
+  if (ch_type == NT_CH_ARCHIVE_END) {
+    out->total_slices = read_le64(rec + 280);
+    out->total_content_bytes = read_le64(rec + 288);
+    memcpy(out->archive_digest, rec + 296, NT_HASH_SIZE);
   }
+
+  /* Payload trailing padding check. */
+  size_t payload_end = NT_HEADER_SIZE + (size_t)payload_size;
+  bool padding_ok = is_all_zero(rec + payload_end, expected_size - payload_end);
 
   /* Single-pass BLAKE3 logical_frame_hash over logical_canonical_image:
    *   [0..160]   verbatim
@@ -448,34 +470,15 @@ static bool decode_and_verify_record(const uint8_t *rec, size_t rec_len,
   blake3_hasher_update(&hasher, logical_hash_out, NT_HASH_SIZE);
   blake3_hasher_finalize(&hasher, computed_frame_hash, NT_HASH_SIZE);
 
+  if (!padding_ok) {
+    *integrity_err_out = "non-zero payload padding";
+    return DECODE_INTEGRITY_MISMATCH;
+  }
   if (memcmp(computed_frame_hash, rec + 480, NT_HASH_SIZE) != 0) {
-    fprintf(stderr,
-            "neotape_rescue: frame_hash mismatch at global_seq=%" PRIu64 "\n",
-            global_seq);
-    return false;
+    *integrity_err_out = "frame_hash mismatch";
+    return DECODE_INTEGRITY_MISMATCH;
   }
-
-  memset(out, 0, sizeof(*out));
-  out->payload_kind = payload_kind;
-  out->volume_block_size_kib = block_kib;
-  out->record_size = expected_size;
-  memcpy(out->archive_name, name_raw, name_len + 1);
-  memcpy(out->archive_uid, archive_uid, NT_UID_SIZE);
-  memcpy(out->base_archive_uid, base_uid, NT_UID_SIZE);
-  out->volume_seq_num = volume_seq;
-  out->slice_seq_num = slice_seq;
-  out->channel_type = ch_type;
-  out->frame_payload_size = payload_size;
-  out->flags = flags;
-  out->global_frame_seq_num = global_seq;
-  out->channel_frame_seq_num = channel_seq;
-  memcpy(out->frame_hash, rec + 480, NT_HASH_SIZE);
-  if (ch_type == NT_CH_ARCHIVE_END) {
-    out->total_slices = read_le64(rec + 280);
-    out->total_content_bytes = read_le64(rec + 288);
-    memcpy(out->archive_digest, rec + 296, NT_HASH_SIZE);
-  }
-  return true;
+  return DECODE_OK;
 }
 
 /* ---- Archive stream state machine ---- */
@@ -491,14 +494,17 @@ typedef enum {
 
 typedef struct {
   uint64_t global_seq;
+  bool advisory_dropped;
   uint8_t logical_hash[NT_HASH_SIZE];
 } ReplayEntry;
 
 typedef struct {
+  bool strict;
   bool has_identity;
   uint8_t prefix[NT_PREFIX_SIZE];
   size_t archive_record_size;
   bool warned_signed_unverified;
+  bool had_advisory_catalog_failure;
 
   uint64_t next_global_seq;
   ArchivePhase phase;
@@ -510,6 +516,7 @@ typedef struct {
   uint8_t digest_chain[NT_HASH_SIZE];
   uint64_t content_frames;
   uint64_t catalog_frames;
+  uint64_t dropped_catalog_frames;
   uint64_t suppressed_replays;
 
   ReplayEntry replay_ring[NT_MAX_REPLAY_WINDOW];
@@ -520,15 +527,17 @@ typedef struct {
   int out_fd;
 } RescueState;
 
-static void rescue_state_init(RescueState *st, int out_fd) {
+static void rescue_state_init(RescueState *st, int out_fd, bool strict) {
   memset(st, 0, sizeof(*st));
+  st->strict = strict;
   st->next_global_seq = 1;
   st->phase = PHASE_START;
   st->out_fd = out_fd;
 }
 
 static void record_replay_entry(RescueState *st, uint64_t global_seq,
-                                const uint8_t logical_hash[NT_HASH_SIZE]) {
+                                const uint8_t logical_hash[NT_HASH_SIZE],
+                                bool advisory_dropped) {
   size_t slot;
   if (st->replay_count < NT_MAX_REPLAY_WINDOW) {
     slot = (st->replay_head + st->replay_count) % NT_MAX_REPLAY_WINDOW;
@@ -538,15 +547,16 @@ static void record_replay_entry(RescueState *st, uint64_t global_seq,
     st->replay_head = (st->replay_head + 1) % NT_MAX_REPLAY_WINDOW;
   }
   st->replay_ring[slot].global_seq = global_seq;
+  st->replay_ring[slot].advisory_dropped = advisory_dropped;
   memcpy(st->replay_ring[slot].logical_hash, logical_hash, NT_HASH_SIZE);
 }
 
-static const uint8_t *lookup_replay_hash(const RescueState *st,
-                                         uint64_t global_seq) {
+static const ReplayEntry *lookup_replay_entry(const RescueState *st,
+                                              uint64_t global_seq) {
   for (size_t i = 0; i < st->replay_count; i++) {
     size_t idx = (st->replay_head + i) % NT_MAX_REPLAY_WINDOW;
     if (st->replay_ring[idx].global_seq == global_seq) {
-      return st->replay_ring[idx].logical_hash;
+      return &st->replay_ring[idx];
     }
   }
   return NULL;
@@ -562,15 +572,9 @@ static void chain_archive_digest(uint8_t chain[NT_HASH_SIZE],
   blake3_hasher_finalize(&hasher, chain, NT_HASH_SIZE);
 }
 
-static bool process_neotape_record(RescueState *st, const uint8_t *rec,
-                                   size_t rec_len) {
-  FrameHeader hdr;
-  uint8_t logical_hash[NT_HASH_SIZE];
-  if (!decode_and_verify_record(rec, rec_len, &hdr, logical_hash)) {
-    return false;
-  }
-
-  if ((hdr.flags & NT_FLAG_SIGNED) != 0 && !st->warned_signed_unverified) {
+static bool init_or_check_identity(RescueState *st, const FrameHeader *hdr,
+                                   const uint8_t *rec) {
+  if ((hdr->flags & NT_FLAG_SIGNED) != 0 && !st->warned_signed_unverified) {
     st->warned_signed_unverified = true;
     fprintf(stderr,
             "neotape_rescue: notice: archive frames are signed; this minimal "
@@ -581,33 +585,100 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
   if (!st->has_identity) {
     st->has_identity = true;
     memcpy(st->prefix, rec, NT_PREFIX_SIZE);
-    st->archive_record_size = hdr.record_size;
+    st->archive_record_size = hdr->record_size;
 
     char uid_hex[NT_UID_SIZE * 2 + 1];
-    format_hex(hdr.archive_uid, NT_UID_SIZE, uid_hex);
+    format_hex(hdr->archive_uid, NT_UID_SIZE, uid_hex);
     fprintf(stderr,
             "neotape_rescue: archive \"%s\" uid=%s payload=%s block=%uKiB\n",
-            hdr.archive_name, uid_hex,
-            hdr.payload_kind == NT_PAYLOAD_PAX ? "pax" : "raw",
-            (unsigned)hdr.volume_block_size_kib);
+            hdr->archive_name, uid_hex,
+            hdr->payload_kind == NT_PAYLOAD_PAX ? "pax" : "raw",
+            (unsigned)hdr->volume_block_size_kib);
 
-    if (!is_all_zero(hdr.base_archive_uid, NT_UID_SIZE)) {
+    if (!is_all_zero(hdr->base_archive_uid, NT_UID_SIZE)) {
       char base_hex[NT_UID_SIZE * 2 + 1];
-      format_hex(hdr.base_archive_uid, NT_UID_SIZE, base_hex);
+      format_hex(hdr->base_archive_uid, NT_UID_SIZE, base_hex);
       fprintf(stderr,
               "neotape_rescue: WARNING: archive depends on parent "
               "base_archive_uid=%s; emitting only this archive's ch_content "
               "stream without applying parent deltas\n",
               base_hex);
     }
-  } else {
-    if (memcmp(st->prefix, rec, NT_PREFIX_SIZE) != 0) {
-      fprintf(stderr,
-              "neotape_rescue: archive-constant prefix mismatch at "
-              "global_seq=%" PRIu64 "\n",
-              hdr.global_frame_seq_num);
+    return true;
+  }
+
+  if (memcmp(st->prefix, rec, NT_PREFIX_SIZE) != 0) {
+    fprintf(stderr,
+            "neotape_rescue: archive-constant prefix mismatch at "
+            "global_seq=%" PRIu64 "\n",
+            hdr->global_frame_seq_num);
+    return false;
+  }
+  return true;
+}
+
+static bool can_accept_advisory_catalog_drop(const RescueState *st,
+                                             const FrameHeader *hdr,
+                                             const uint8_t *rec) {
+  if (st->strict || hdr->channel_type != NT_CH_CATALOG ||
+      st->phase == PHASE_CLOSED || st->active_replay_next != 0) {
+    return false;
+  }
+  if (st->has_identity) {
+    if (memcmp(st->prefix, rec, NT_PREFIX_SIZE) != 0 ||
+        hdr->global_frame_seq_num != st->next_global_seq) {
       return false;
     }
+    return st->phase == PHASE_IN_CATALOG &&
+           hdr->channel_frame_seq_num == st->next_ch_seq;
+  }
+  return hdr->global_frame_seq_num == 1 && hdr->channel_frame_seq_num == 1;
+}
+
+static bool process_neotape_record(RescueState *st, const uint8_t *rec,
+                                   size_t rec_len) {
+  FrameHeader hdr;
+  uint8_t logical_hash[NT_HASH_SIZE];
+  const char *integrity_err = NULL;
+  DecodeStatus ds =
+      decode_and_verify_record(rec, rec_len, &hdr, logical_hash, &integrity_err);
+  if (ds == DECODE_ERR) {
+    return false;
+  }
+  if (ds == DECODE_INTEGRITY_MISMATCH) {
+    if (!can_accept_advisory_catalog_drop(st, &hdr, rec)) {
+      fprintf(stderr, "neotape_rescue: %s at global_seq=%" PRIu64 "\n",
+              integrity_err, hdr.global_frame_seq_num);
+      return false;
+    }
+    if (!init_or_check_identity(st, &hdr, rec)) {
+      return false;
+    }
+    bool is_end = (hdr.flags & NT_FLAG_END) != 0;
+    if (st->phase == PHASE_START) {
+      st->phase = is_end ? PHASE_AFTER_CATALOG : PHASE_IN_CATALOG;
+      st->next_ch_seq = 2;
+    } else {
+      if (is_end) {
+        st->phase = PHASE_AFTER_CATALOG;
+      } else {
+        st->next_ch_seq++;
+      }
+    }
+    st->had_advisory_catalog_failure = true;
+    st->dropped_catalog_frames++;
+    chain_archive_digest(st->digest_chain, logical_hash);
+    record_replay_entry(st, hdr.global_frame_seq_num, logical_hash, true);
+    st->next_global_seq++;
+    fprintf(stderr,
+            "neotape_rescue: WARNING: downgraded advisory ch_catalog integrity "
+            "failure (%s) at global_seq=%" PRIu64 " and dropped payload\n",
+            integrity_err, hdr.global_frame_seq_num);
+    return true;
+  }
+
+  if (!init_or_check_identity(st, &hdr, rec)) {
+    return false;
   }
 
   /* Replay detection and suppression (04-validation.md#replayed-records). */
@@ -620,16 +691,17 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
               hdr.global_frame_seq_num, st->active_replay_next);
       return false;
     }
-    const uint8_t *expected_hash =
-        lookup_replay_hash(st, hdr.global_frame_seq_num);
-    if (expected_hash == NULL) {
+    const ReplayEntry *entry =
+        lookup_replay_entry(st, hdr.global_frame_seq_num);
+    if (entry == NULL) {
       fprintf(stderr,
               "neotape_rescue: replay verification failed: global_seq=%" PRIu64
               " is outside the 1024-frame replay window\n",
               hdr.global_frame_seq_num);
       return false;
     }
-    if (memcmp(expected_hash, logical_hash, NT_HASH_SIZE) != 0) {
+    if (!entry->advisory_dropped &&
+        memcmp(entry->logical_hash, logical_hash, NT_HASH_SIZE) != 0) {
       fprintf(stderr,
               "neotape_rescue: conflicting replay at global_seq=%" PRIu64 "\n",
               hdr.global_frame_seq_num);
@@ -699,7 +771,7 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
     }
     st->catalog_frames++;
     chain_archive_digest(st->digest_chain, logical_hash);
-    record_replay_entry(st, hdr.global_frame_seq_num, logical_hash);
+    record_replay_entry(st, hdr.global_frame_seq_num, logical_hash, false);
     st->next_global_seq++;
     return true;
   }
@@ -766,7 +838,7 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
     st->total_content_bytes += hdr.frame_payload_size;
     st->content_frames++;
     chain_archive_digest(st->digest_chain, logical_hash);
-    record_replay_entry(st, hdr.global_frame_seq_num, logical_hash);
+    record_replay_entry(st, hdr.global_frame_seq_num, logical_hash, false);
     st->next_global_seq++;
     return true;
   }
@@ -795,11 +867,17 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
     return false;
   }
   if (memcmp(hdr.archive_digest, st->digest_chain, NT_HASH_SIZE) != 0) {
-    fprintf(stderr, "neotape_rescue: archive_end archive_digest mismatch\n");
-    return false;
+    if (st->had_advisory_catalog_failure) {
+      fprintf(stderr,
+              "neotape_rescue: WARNING: archive_end archive_digest mismatch "
+              "downgraded due to earlier advisory ch_catalog failure\n");
+    } else {
+      fprintf(stderr, "neotape_rescue: archive_end archive_digest mismatch\n");
+      return false;
+    }
   }
 
-  record_replay_entry(st, hdr.global_frame_seq_num, logical_hash);
+  record_replay_entry(st, hdr.global_frame_seq_num, logical_hash, false);
   st->next_global_seq++;
   st->phase = PHASE_CLOSED;
   return true;
@@ -1237,6 +1315,8 @@ static void print_usage(FILE *out) {
       "  --prompt-next    Prompt on /dev/tty to load the next cartridge into "
       "the last --tape\n"
       "                   device if the archive has not reached archive_end\n"
+      "  --strict         Reject damaged ch_catalog frames instead of "
+      "downgrading them\n"
       "  -o, --output F   Write verified ch_content to F instead of stdout "
       "('-' = stdout)\n"
       "  -h, --help       Show this help text and exit 0\n");
@@ -1248,6 +1328,7 @@ int main(int argc, char **argv) {
   size_t vol_cap = 0;
   const char *output_path = NULL;
   bool prompt_next = false;
+  bool strict = false;
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
@@ -1278,6 +1359,8 @@ int main(int argc, char **argv) {
       vol_count++;
     } else if (strcmp(arg, "--prompt-next") == 0) {
       prompt_next = true;
+    } else if (strcmp(arg, "--strict") == 0) {
+      strict = true;
     } else if (strcmp(arg, "-o") == 0 || strcmp(arg, "--output") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "neotape_rescue: %s requires a value\n", arg);
@@ -1333,7 +1416,7 @@ int main(int argc, char **argv) {
   }
 
   RescueState st;
-  rescue_state_init(&st, out_fd);
+  rescue_state_init(&st, out_fd, strict);
 
   bool ok = true;
   for (size_t i = 0; ok && i < vol_count && st.phase != PHASE_CLOSED; i++) {
@@ -1378,8 +1461,10 @@ int main(int argc, char **argv) {
   fprintf(stderr,
           "neotape_rescue: archive verified: slices=%" PRIu64
           " content_bytes=%" PRIu64 " content_frames=%" PRIu64
-          " catalog_frames=%" PRIu64 " suppressed_replays=%" PRIu64 "\n",
+          " catalog_frames=%" PRIu64 " dropped_catalog_frames=%" PRIu64
+          " suppressed_replays=%" PRIu64 "\n",
           st.last_slice, st.total_content_bytes, st.content_frames,
-          st.catalog_frames, st.suppressed_replays);
+          st.catalog_frames, st.dropped_catalog_frames,
+          st.suppressed_replays);
   return 0;
 }

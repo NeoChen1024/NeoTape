@@ -354,6 +354,12 @@ impl ClientSession<'_> {
             }
         }
         self.state.last_acked_global_frame = Some(gseq);
+        if self.opts.debug {
+            write_diagnostic(&format!(
+                "{}: ack frame global_seq={gseq}",
+                self.opts.log_label
+            ));
+        }
         if let Some(meta) = self.retention.ack(gseq)
             && let Some(ref mut cb) = self.opts.on_ack
             && let Err(err) = cb(&meta, self.state.next_volume_seq_num)
@@ -536,6 +542,7 @@ impl ClientSession<'_> {
                 .and_then(|g| g.clone())
                 .unwrap_or_else(|| "frame queue closed before archive_end".to_owned());
             let _ = self.client.send_error(&reason);
+            self.fatal_error = Some(reason.clone());
             return Err(self.finish(false, reason));
         };
 
@@ -661,6 +668,61 @@ fn record_client_outcome(
     }
 }
 
+fn accept_next_client_or_fail(
+    listener: &SocketListener,
+    queue_rx: &mut VolumeQueueReceiver,
+    producer_error: &Mutex<Option<String>>,
+) -> Result<SocketStream, VolumeServerError> {
+    loop {
+        if let Ok(guard) = producer_error.lock()
+            && let Some(ref err) = *guard
+        {
+            return Err(VolumeServerError::Producer(err.clone()));
+        }
+        let (listener_ready, wake_ready) =
+            poll_two_readable(listener.raw_fd(), queue_rx.wake_rx.as_raw_fd())?;
+        if wake_ready {
+            queue_rx.drain_wake();
+            if let Ok(guard) = producer_error.lock()
+                && let Some(ref err) = *guard
+            {
+                return Err(VolumeServerError::Producer(err.clone()));
+            }
+            if !listener_ready {
+                continue;
+            }
+        }
+        if listener_ready {
+            return Ok(listener.accept()?);
+        }
+    }
+}
+
+fn spawn_producer_thread<F>(
+    queue_tx: VolumeQueueSender,
+    producer: F,
+) -> (Arc<Mutex<Option<String>>>, thread::JoinHandle<()>)
+where
+    F: FnOnce(VolumeQueueSender) -> Result<(), String> + Send + 'static,
+{
+    let producer_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let err_slot = Arc::clone(&producer_error);
+    let handle = thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer(queue_tx)));
+        let msg = match outcome {
+            Ok(Ok(())) => return,
+            Ok(Err(err)) => err,
+            Err(_) => "producer thread panicked".to_owned(),
+        };
+        if let Ok(mut guard) = err_slot.lock()
+            && guard.is_none()
+        {
+            *guard = Some(msg);
+        }
+    });
+    (producer_error, handle)
+}
+
 /// Bind the listening socket, spawn `producer`, and serve volumes until `archive_end` is
 /// acknowledged.
 pub fn run_volume_server<F>(
@@ -690,16 +752,7 @@ where
     ));
 
     let (queue_tx, mut queue_rx) = make_queue(opts.queue_capacity)?;
-    let producer_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let err_slot = Arc::clone(&producer_error);
-    let producer_handle = thread::spawn(move || {
-        if let Err(err) = producer(queue_tx)
-            && let Ok(mut guard) = err_slot.lock()
-            && guard.is_none()
-        {
-            *guard = Some(err);
-        }
-    });
+    let (producer_error, producer_handle) = spawn_producer_thread(queue_tx, producer);
 
     let mut retention = RetentionBuffer::new(opts.replay_window);
     let mut state = ServeState {
@@ -712,10 +765,11 @@ where
     let mut server_err: Option<VolumeServerError> = None;
 
     while !state.archive_complete {
-        let mut client = match listener.accept() {
+        let mut client = match accept_next_client_or_fail(&listener, &mut queue_rx, &producer_error)
+        {
             Ok(c) => c,
             Err(e) => {
-                server_err = Some(VolumeServerError::Socket(e));
+                server_err = Some(e);
                 break;
             }
         };
@@ -775,4 +829,127 @@ where
         return Err(VolumeServerError::Producer(err.clone()));
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crate::frame_builder::{FrameBuilder, FrameBuilderConfig};
+    use neotape_core::format::PayloadKind;
+    use neotape_media::socket::{EndpointAddress, SocketStream};
+    use tempfile::TempDir;
+
+    fn test_opts(sock: PathBuf, uid: [u8; 32]) -> VolumeServerOptions {
+        let display = format!("unix://{}", sock.display());
+        VolumeServerOptions {
+            listen_address: EndpointAddress::Unix(sock),
+            listen_display: display,
+            log_label: "test-vol-srv".to_owned(),
+            archive_uid: uid,
+            volume_block_size_kib: 4,
+            replay_window: 16,
+            queue_capacity: 8,
+            first_global_seq: 1,
+            initial_volume_seq_num: 1,
+            frame_signer: None,
+            on_ack: None,
+            debug: false,
+        }
+    }
+
+    #[test]
+    fn producer_panic_and_error_before_client_connects_terminate_promptly() {
+        let dir = TempDir::new().unwrap();
+
+        // M7: producer panic with NO client connected must return Err immediately (not hang!).
+        let start = Instant::now();
+        let res = run_volume_server(
+            test_opts(dir.path().join("panic.sock"), [0x11u8; 32]),
+            |_q| -> Result<(), String> { panic!("simulated producer panic") },
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "server hung waiting for client after producer panic"
+        );
+        assert!(matches!(res, Err(VolumeServerError::Producer(ref msg)) if msg.contains("panicked")));
+
+        // Idle producer error with NO client connected must also exit immediately.
+        let start = Instant::now();
+        let res = run_volume_server(
+            test_opts(dir.path().join("err.sock"), [0x22u8; 32]),
+            |_q| Err("simulated producer error".to_owned()),
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(res, Err(VolumeServerError::Producer(ref msg)) if msg.contains("simulated producer error"))
+        );
+    }
+
+    #[test]
+    fn rejects_unsent_frame_ack_and_drains_archive_end_ack_on_half_close() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("srv.sock");
+        let uid = [0x33u8; 32];
+
+        let mut fb = FrameBuilder::new(FrameBuilderConfig {
+            payload_kind: PayloadKind::Raw,
+            volume_block_size_kib: 4,
+            archive_name: "srv-unit".to_owned(),
+            archive_uid: uid,
+            base_archive_uid: [0u8; 32],
+            created_utc: 1_718_400_000,
+            signed: false,
+            first_global_seq: 1,
+            initial_content_bytes: 0,
+            initial_archive_digest: [0u8; 32],
+        })
+        .unwrap();
+        fb.begin_content_slice(1).unwrap();
+        let _ = fb.feed(b"hello").unwrap();
+        let f1 = fb.finish_stream().unwrap();
+        let f2 = fb.build_archive_end().unwrap();
+
+        let opts = test_opts(sock.clone(), uid);
+        let srv = thread::spawn(move || {
+            run_volume_server(opts, move |q| {
+                q.send_frame(f1)?;
+                q.send_frame(f2)?;
+                Ok(())
+            })
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline, "server socket timeout");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Client 1 sends an ACK for frame 1 BEFORE requesting any frame -> server rejects with Error.
+        let mut c1 = SocketStream::connect(&EndpointAddress::Unix(sock.clone())).unwrap();
+        c1.write_message(&Message::ack_frame(1)).unwrap();
+        let err_msg = c1.read_message().unwrap().unwrap();
+        assert_eq!(err_msg.msg_type, MessageType::Error);
+        drop(c1);
+
+        // Client 2 receives both frames, ACKs them, and immediately half-closes write side.
+        let mut c2 = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+        c2.write_message(&Message::next_frame(2)).unwrap();
+        let m1 = c2.read_message().unwrap().unwrap();
+        let m2 = c2.read_message().unwrap().unwrap();
+        assert_eq!(m1.msg_type, MessageType::FrameRecord);
+        assert_eq!(m2.msg_type, MessageType::FrameRecord);
+        c2.write_message(&Message::ack_frame(1)).unwrap();
+        c2.write_message(&Message::ack_frame(2)).unwrap();
+        c2.shutdown_write().unwrap();
+        drop(c2);
+
+        let summary = srv.join().unwrap().unwrap();
+        assert_eq!(summary.committed_volumes, 1);
+        assert_eq!(summary.committed_frames, 2);
+        assert_eq!(summary.uncommitted_disconnects, 1);
+    }
 }
