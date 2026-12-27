@@ -33,8 +33,9 @@ without copying (keep the source unmodified until verification finishes).
 
 `run_lto5.py` supports both single-host Unix-domain sockets and cross-host
 SSH + TCP execution (`--tape-host`, `--tape-bin-dir`, `--listen-host`,
-`--connect-host`), as well as single-cartridge overwrite or operator-prompted
-multi-cartridge swaps (`--prompt-cartridge`, optional `--eject`):
+`--connect-host`, optional `--base-port` for fixed firewall ports), as well as
+single-cartridge overwrite or operator-prompted multi-cartridge swaps
+(`--prompt-cartridge`, optional `--eject`):
 
 ```sh
 # Cross-host TCP with multi-cartridge swaps:

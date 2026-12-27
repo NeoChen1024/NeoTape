@@ -75,6 +75,7 @@ def parse_args():
     p.add_argument("--tape-bin-dir", default=None)
     p.add_argument("--listen-host", default=None)
     p.add_argument("--connect-host", default=None)
+    p.add_argument("--base-port", type=int, default=0)
     return p.parse_args()
 
 
@@ -108,9 +109,16 @@ def main():
     def tape_bin(name):
         return f"{remote_bins}/{name}"
 
+    next_port = opts.base_port
+
     def make_endpoint(work, name):
+        nonlocal next_port
         if remote:
-            port = pick_free_tcp_port(opts.listen_host)
+            if opts.base_port > 0:
+                port = next_port
+                next_port += 1
+            else:
+                port = pick_free_tcp_port(opts.listen_host)
             return f"tcp://{opts.listen_host}:{port}", f"tcp://{connect_host}:{port}"
         uri = f"unix://{work / (name + '.sock')}"
         return uri, uri
@@ -344,7 +352,7 @@ def main():
             c99_out = f"{remote_stage}/c99.pax" if remote else str(work / "c99.pax")
             c99_script = (
                 f"rm -rf {shlex.quote(c99_dir)} && mkdir -p {shlex.quote(c99_dir)} && "
-                f"tar -xf {shlex.quote(opts.device)} -C {shlex.quote(c99_dir)} && "
+                f"tar -b 512 -xf {shlex.quote(opts.device)} -C {shlex.quote(c99_dir)} && "
                 f"cd {shlex.quote(c99_dir)}/neotape-rescue && "
                 "cc -O2 -std=c99 -Wall -Wextra -Werror -Iblake3 "
                 "-DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 "

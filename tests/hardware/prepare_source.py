@@ -156,7 +156,11 @@ def copy_or_hash_regular(entry, snapshot, in_place):
         after.st_size,
         after.st_mtime_ns,
     ):
-        raise RuntimeError(f"source changed while reading: {src_path}")
+        if in_place:
+            raise RuntimeError(f"source changed while reading: {src_path}")
+        destination.unlink(missing_ok=True)
+        print(f"warning: skipping file modified during snapshot: {src_path}", file=sys.stderr)
+        return None
     recorded_mode = stat.S_IMODE(original.st_mode) if in_place else (stat.S_IMODE(original.st_mode) | 0o400)
     return dict(
         path=str(snap_rel),
@@ -265,7 +269,7 @@ def main():
             pool.submit(copy_or_hash_regular, entry, snapshot, opts.in_place)
             for entry in selected
         ]
-        manifest = [f.result() for f in futures]
+        manifest = [item for item in (f.result() for f in futures) if item is not None]
 
     for src_path, snap_rel, _ in links:
         try:

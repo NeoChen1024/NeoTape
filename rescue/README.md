@@ -31,11 +31,15 @@ architecture-specific assembly files.
 ## Restore from Tape
 
 Rewind the tape first. If the tape holds a BOT recovery bundle, extract the
-bundle before you restore the archive:
+bundle before you restore the archive (`neotape-write` defaults to 256 KiB
+bundle records, so pass `-b 512` or pipe through `dd bs=1M` in variable block
+mode to avoid `ENOMEM` from tar's 10 KiB default buffer):
 
 ```sh
 mt -f /dev/nst0 rewind
-tar -xf /dev/nst0
+tar -b 512 -xf /dev/nst0
+# Or, independent of bundle block size (up to 1 MiB):
+# dd if=/dev/nst0 bs=1M | tar -xf -
 cd neotape-rescue
 make
 ```

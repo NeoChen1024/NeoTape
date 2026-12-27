@@ -181,6 +181,12 @@ def parse_args():
         default=None,
         help="TCP IP/host used by --tape-host to reach local servers (defaults to --listen-host).",
     )
+    parser.add_argument(
+        "--base-port",
+        type=int,
+        default=0,
+        help="Optional fixed base TCP port (uses N, N+1, N+2 for archiver/extractor/proxy; 0 = ephemeral).",
+    )
     parser.add_argument("--block-size", default="1M", help="NeoTape block size (default 1M).")
     parser.add_argument("--v1-max-bytes", default="257M", help="Volume 1 software capacity limit (default 257M).")
     parser.add_argument(
@@ -246,9 +252,14 @@ def main():
         probe_host = "127.0.0.1" if opts.listen_host in ("0.0.0.0", "::") else opts.listen_host
         remote_bins = opts.tape_bin_dir or "$HOME/vcs/NeoTape/target/release"
         remote_stage = f"/tmp/neotape-hw-{os.getpid()}"
-        archiver_port = pick_free_tcp_port(opts.listen_host)
-        extractor_port = pick_free_tcp_port(opts.listen_host)
-        proxy_port = pick_free_tcp_port(opts.listen_host)
+        if opts.base_port > 0:
+            archiver_port = opts.base_port
+            extractor_port = opts.base_port + 1
+            proxy_port = opts.base_port + 2
+        else:
+            archiver_port = pick_free_tcp_port(opts.listen_host)
+            extractor_port = pick_free_tcp_port(opts.listen_host)
+            proxy_port = pick_free_tcp_port(opts.listen_host)
         archiver_listen = f"tcp://{opts.listen_host}:{archiver_port}"
         archiver_upstream = f"tcp://{probe_host}:{archiver_port}"
         archiver_connect = f"tcp://{connect_host}:{archiver_port}"
@@ -534,7 +545,7 @@ def main():
                     bot_work = f"{remote_stage}/bot-extract" if remote else str(root / "bot-extract")
                     compile_cmd = (
                         f"rm -rf {shlex.quote(bot_work)} && mkdir -p {shlex.quote(bot_work)} && "
-                        f"tar -xf {shlex.quote(opts.device)} -C {shlex.quote(bot_work)} && "
+                        f"tar -b 512 -xf {shlex.quote(opts.device)} -C {shlex.quote(bot_work)} && "
                         f"cd {shlex.quote(bot_work)}/neotape-rescue && "
                         "cc -O2 -std=c99 -Wall -Wextra -Werror -Iblake3 "
                         "-DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 "

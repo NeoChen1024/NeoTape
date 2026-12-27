@@ -82,7 +82,9 @@ neotape-write --connect unix:///run/neotape/archive.sock \
 For physical tape, recovery-bundle records use a separate block size (default
 256 KiB). The writer zero-pads only the final bundle record and writes a
 filemark before switching to the archive's `volume_block_size_kib * 1024`
-record size.
+record size. When extracting the bundle from a variable-block tape device, pass
+`tar -b 512 -xf /dev/nst0` (or `dd if=/dev/nst0 bs=1M | tar -xf -`) so `tar`'s
+default 10 KiB read buffer does not trigger `ENOMEM`.
 
 For a spool target, the writer stores the tar byte-for-byte as `RECOVERY.TAR`
 at the spool root. Readers ignore `RECOVERY.TAR` because it sits outside the
