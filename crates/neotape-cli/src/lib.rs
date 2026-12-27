@@ -117,6 +117,7 @@ pub fn start_pax_progress(
     let mut sampler = RateSampler::new();
     PeriodicProgress::start_if_enabled(render_mode, move || {
         let input = stats.input_bytes.load(Ordering::Relaxed);
+        let source = stats.source_bytes.load(Ordering::Relaxed);
         let output = stats.output_bytes.load(Ordering::Relaxed);
         let entries = stats.walked_entries.load(Ordering::Relaxed);
         let slice = stats.current_slice.load(Ordering::Relaxed);
@@ -131,7 +132,7 @@ pub fn start_pax_progress(
                 } else {
                     slice.to_string()
                 };
-                let done = effective_flushed_apparent_bytes(input, output, output, used_u64);
+                let done = effective_flushed_apparent_bytes(source, output, output, used_u64);
                 (
                     sl,
                     format_total_and_timing(done, Some(total_bytes), sampler.elapsed()),

@@ -1255,28 +1255,42 @@ fn mt_pax_plan_fifo_and_verbose_slice_diagnostics_k1_k6() {
         .output()
         .unwrap();
     assert_eq!(plan_out.status.code(), Some(0));
-    let plan_bytes = fs::read(&plan_path).unwrap();
 
-    // K1 regression: `mt-pax -p <FIFO> --progress=always` must not consume the FIFO during pre-scan.
+    // K1 + L3 regression: `mt-pax -p <FIFO> --progress=always` must not consume the FIFO during
+    // pre-scan, and both sides use bounded ChildGuard timeouts so any regression fails fast.
     let fifo_path = tmp.path().join("plan.fifo");
     let mkfifo = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
     assert!(mkfifo.success());
 
-    let fifo_writer_path = fifo_path.clone();
-    let feeder = thread::spawn(move || {
-        fs::write(&fifo_writer_path, &plan_bytes).unwrap();
-    });
+    let feeder = ChildGuard::new(
+        Command::new("sh")
+            .args(["-c", "cat \"$1\" > \"$2\"", "sh"])
+            .arg(&plan_path)
+            .arg(&fifo_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
     let pax_out_file = tmp.path().join("out.pax");
-    let pax_res = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
-        .args(["-p"])
-        .arg(&fifo_path)
-        .args(["-f"])
-        .arg(&pax_out_file)
-        .args(["-v", "--progress=always"])
-        .output()
-        .unwrap();
-    feeder.join().unwrap();
+    let pax_child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+            .args(["-p"])
+            .arg(&fifo_path)
+            .args(["-f"])
+            .arg(&pax_out_file)
+            .args(["-v", "--progress=always"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pax_res = pax_child.wait_with_timeout(Duration::from_secs(15));
+    let feeder_res = feeder.wait_with_timeout(Duration::from_secs(5));
+    assert_eq!(feeder_res.status.code(), Some(0));
     assert_eq!(
         pax_res.status.code(),
         Some(0),
@@ -1417,7 +1431,17 @@ p = subprocess.Popen(
 )
 os.close(s)
 time.sleep(1.3)
-p.stdout.read()
+out_fd = p.stdout.fileno()
+out_deadline = time.monotonic() + 10.0
+while time.monotonic() < out_deadline:
+    r, _, _ = select.select([out_fd], [], [], 0.1)
+    if r:
+        chunk = os.read(out_fd, 65536)
+        if not chunk:
+            break
+    elif p.poll() is not None:
+        break
+p.stdout.close()
 raw_c = drain_pty(m, p)
 assert p.wait(timeout=5) == 1, f"expected damaged spool exit 1, got {p.returncode}"
 check_inline_frames(raw_c, 59, "c99-auto-60col")
@@ -1496,16 +1520,22 @@ fn pty_inline_progress_truncates_width_separates_diagnostics_and_pauses_prompt_k
     }
     fs::write(damaged_spool.join("NT000000.NTS"), &blob).unwrap();
 
-    let out = Command::new("python3")
-        .args(["-c", PTY_PROGRESS_SCRIPT])
-        .arg(env!("CARGO_BIN_EXE_neotape-raw-store"))
-        .arg(env!("CARGO_BIN_EXE_neotape-write"))
-        .arg(&rescue_bin)
-        .arg(&raw_src)
-        .arg(&damaged_spool)
-        .arg(tmp.path())
-        .output()
-        .unwrap();
+    let py_child = ChildGuard::new(
+        Command::new("python3")
+            .args(["-c", PTY_PROGRESS_SCRIPT])
+            .arg(env!("CARGO_BIN_EXE_neotape-raw-store"))
+            .arg(env!("CARGO_BIN_EXE_neotape-write"))
+            .arg(&rescue_bin)
+            .arg(&raw_src)
+            .arg(&damaged_spool)
+            .arg(tmp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let out = py_child.wait_with_timeout(Duration::from_secs(30));
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1514,4 +1544,76 @@ fn pty_inline_progress_truncates_width_separates_diagnostics_and_pauses_prompt_k
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("PTY_ALL_PASS"));
+}
+
+#[test]
+fn many_tiny_files_progress_uses_source_apparent_bytes_not_pax_overhead_l2() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("tiny");
+    fs::create_dir(&src_dir).unwrap();
+    // 2000 x 200-byte files = 400,000 apparent bytes (~391 KiB), but ~4 MiB of PAX stream
+    // (~10x header + 512-byte padding overhead). Progress % must track apparent source bytes,
+    // not PAX stream bytes.
+    let body = vec![b'x'; 200];
+    for i in 0..2000u32 {
+        fs::write(src_dir.join(format!("f{i:04}.dat")), &body).unwrap();
+    }
+
+    let plan_path = tmp.path().join("tiny.plan");
+    let plan_child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+            .args(["-C"])
+            .arg(&src_dir)
+            .args(["-o"])
+            .arg(&plan_path)
+            .args(["--progress=never", "."])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let plan_out = plan_child.wait_with_timeout(Duration::from_secs(20));
+    assert_eq!(plan_out.status.code(), Some(0));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+        .args(["-p"])
+        .arg(&plan_path)
+        .args(["-f", "-", "-B", "64K", "-j", "1", "--progress=always"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let guard = ChildGuard::new(child);
+
+    // Drain ~512 KiB of PAX output (~12% of the ~4 MiB stream) and pause >1.2s so mt-pax
+    // emits its 1s progress line while blocked on stdout.
+    let mut first_part = vec![0u8; 512 * 1024];
+    stdout.read_exact(&mut first_part).unwrap();
+    thread::sleep(Duration::from_millis(1250));
+
+    let mut rest = Vec::new();
+    stdout.read_to_end(&mut rest).unwrap();
+    let total_pax_bytes = first_part.len() + rest.len();
+    assert!(
+        total_pax_bytes > 2 * 1024 * 1024,
+        "expected >2 MiB PAX stream for 2000 tiny files, got {total_pax_bytes}"
+    );
+
+    let out = guard.wait_with_timeout(Duration::from_secs(20));
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first_tick = stderr
+        .lines()
+        .find(|l| l.contains("eta "))
+        .unwrap_or_else(|| panic!("expected at least one 1s progress line on stderr:\n{stderr}"));
+    let pct_start = first_tick.find('(').expect("percent open paren") + 1;
+    let pct_end = first_tick[pct_start..].find('%').expect("percent sign") + pct_start;
+    let pct: f64 = first_tick[pct_start..pct_end].trim().parse().unwrap();
+    assert!(
+        pct > 0.0 && pct < 40.0,
+        "expected small-file progress well below 40% after 512 KiB of ~{total_pax_bytes}B PAX, got {pct}% in line:\n{first_tick}"
+    );
 }

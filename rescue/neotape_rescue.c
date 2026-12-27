@@ -1654,8 +1654,11 @@ static void progress_init(RescuePipeline *pipe, ProgressRenderMode render_mode,
     pthread_cond_init(&p->cv, &attr);
     pthread_condattr_destroy(&attr);
     if (pipe->threaded) {
-      if (pthread_create(&p->tid, NULL, progress_thread_main, pipe) == 0) {
-        p->thread_started = true;
+      /* Set before pthread_create so the progress thread observes true via
+       * pthread_create happens-before without racing on a post-create write. */
+      p->thread_started = true;
+      if (pthread_create(&p->tid, NULL, progress_thread_main, pipe) != 0) {
+        p->thread_started = false;
       }
     }
   }

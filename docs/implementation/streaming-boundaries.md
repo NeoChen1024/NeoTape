@@ -28,7 +28,8 @@ the Rust crates (`neotape-core`, `neotape-media`, `neotape-pax`,
 | `neotape_session::writer` (`write_volume`, `RecordSink`) | Frame validation, bounded queue, ordered record/filemark/`archive_end` writes, `ack_frame`, `VolumeFull` vs fatal error separation | Pre-write auth handshake, `--erase`/`--append`/`--resume` positioning, recovery bundle installation, exit-code mapping |
 | `neotape_session::volume_server` | `RetentionBuffer`, credit pipelining, 104-byte `auth_response` handshake, cross-volume replay, producer panic/error handling | Frame generation (`neotape-archiver` vs `neotape-raw-store`), resume log updates via `AckCallback` |
 | `neotape_session::extractor` | Multi-volume `neotape-read` serving, wrong-volume connection rejection without killing the server, salvage self-pipe signal stop | CLI argument parsing and output file opening |
-| `neotape_session::progress` | 1-second `PeriodicProgress` timer, `RateSampler`, synchronized stderr diagnostics | Tool-specific status line formatting |
+| `neotape_core::common` | Parsing, formatting, safe diagnostic escaping, and synchronized stderr console locking (`write_diagnostic`, inline progress lines) | Progress timing and tool-specific status line formatting |
+| `neotape_session::progress` | 1-second `PeriodicProgress` timer, `RateSampler`, TTY width truncation (`neotape_media::ioctl::stderr_terminal_columns`), and re-exported `write_diagnostic` | Tool-specific status line formatting |
 | `neotape_core::plan` | Streaming Plan v1 codec, single-pass `validate_and_hash_plan`, bounded hardlink checking | Traversal, slice packing, filesystem metadata collection |
 | `neotape_pax` | Pure-Rust POSIX PAX encoding, opaque path specs, parallel scanning, 5-role pipeline, `--strict` vs warning discrepancy handling | Frame framing (`neotape-archiver`) or file output (`mt-pax`) |
 

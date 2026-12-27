@@ -669,6 +669,7 @@ fn start_archiver_progress(
     let mut sampler = RateSampler::new();
     PeriodicProgress::start_if_enabled(render_mode, move || {
         let input = pax_stats.input_bytes.load(Ordering::Relaxed);
+        let source = pax_stats.source_bytes.load(Ordering::Relaxed);
         let pax_out = pax_stats.output_bytes.load(Ordering::Relaxed);
         let used = pax_stats.buffer_used.load(Ordering::Relaxed);
         let cap = pax_stats.buffer_capacity.load(Ordering::Relaxed);
@@ -695,7 +696,7 @@ fn start_archiver_progress(
                     fmt_seq_or_dash(cur_slice)
                 };
                 let done =
-                    effective_flushed_apparent_bytes(input, sent_payload, pax_out, used_u64);
+                    effective_flushed_apparent_bytes(source, sent_payload, pax_out, used_u64);
                 (
                     sl,
                     format_total_and_timing(done, Some(total_bytes), sampler.elapsed()),

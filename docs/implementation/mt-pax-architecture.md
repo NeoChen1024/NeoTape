@@ -95,9 +95,9 @@ stream BLAKE3 hasher, and delivers each chunk to `PaxSink::write_chunk`.
 
 ### 5. Progress Timer Thread
 
-Optional (`-v` / `-vv`). `neotape_session::progress::PeriodicProgress` wakes
-every second, samples atomic counters in `PaxProgressState`, and overwrites the
-stderr status line with `\r`.
+Controlled by `--progress <auto|always|never>` (default `auto` on TTY stderr).
+`neotape_session::progress::PeriodicProgress` wakes every second, samples atomic
+counters in `PaxProgressState`, and updates the stderr status line.
 
 ## Data Flow
 

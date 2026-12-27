@@ -74,7 +74,10 @@ impl Default for PaxWriterOptions {
 /// Shared atomic counters sampled by an external stats/progress thread.
 #[derive(Debug, Default)]
 pub struct PaxProgressState {
+    /// Encoded PAX stream bytes pushed into the slice output buffer.
     pub input_bytes: AtomicU64,
+    /// Apparent source file payload bytes pushed into the slice output buffer (excluding PAX headers/padding).
+    pub source_bytes: AtomicU64,
     pub output_bytes: AtomicU64,
     pub walked_entries: AtomicU64,
     pub current_slice: AtomicU64,
@@ -324,6 +327,7 @@ struct SkippedTarget {
 #[derive(Debug)]
 struct WorkerOutput {
     bytes: Vec<u8>,
+    apparent_bytes: u64,
     warnings: Vec<String>,
     skipped: bool,
     left_out: Option<SkippedTarget>,
@@ -413,6 +417,14 @@ fn check_oversized_and_hash(
     Ok(())
 }
 
+fn skipped_target_if_linked(job: &FileJob) -> Option<SkippedTarget> {
+    job.policy.has_other_links.then(|| SkippedTarget {
+        meta: job.meta.clone(),
+        use_planned_size: job.policy.planned,
+        expected_blake3_hex: job.policy.expected_blake3_hex.clone(),
+    })
+}
+
 /// Serialize one small regular file into a single byte vector (executed on worker threads).
 fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
     let mut warnings = Vec::new();
@@ -424,20 +436,12 @@ fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
                 return Err(msg);
             }
             warnings.push(format!("{msg} (skipping entry)"));
-            let left_out = if job.policy.has_other_links {
-                Some(SkippedTarget {
-                    meta: job.meta.clone(),
-                    use_planned_size: job.policy.planned,
-                    expected_blake3_hex: job.policy.expected_blake3_hex.clone(),
-                })
-            } else {
-                None
-            };
             return Ok(WorkerOutput {
                 bytes: Vec::new(),
+                apparent_bytes: 0,
                 warnings,
                 skipped: true,
-                left_out,
+                left_out: skipped_target_if_linked(job),
             });
         }
     };
@@ -513,6 +517,7 @@ fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
 
     Ok(WorkerOutput {
         bytes: out,
+        apparent_bytes: meta.size,
         warnings,
         skipped: false,
         left_out: None,
@@ -522,6 +527,31 @@ fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
 enum StreamFileOutcome {
     Emitted,
     Skipped(Option<SkippedTarget>),
+}
+
+fn flush_stream_accum(
+    buf: &mut Vec<u8>,
+    pending_source: &mut u64,
+    bb: &BoundedBuffer,
+    stats: &PaxProgressState,
+) -> Result<(), String> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let len = u64::try_from(buf.len()).expect("usize fits in u64");
+    let chunk = std::mem::replace(
+        buf,
+        Vec::with_capacity(STREAM_FLUSH_THRESHOLD.min(bb.capacity)),
+    );
+    if !bb.push(chunk) {
+        return Err("output pipeline cancelled".to_owned());
+    }
+    stats.input_bytes.fetch_add(len, Ordering::Relaxed);
+    let src_delta = std::mem::take(pending_source);
+    if src_delta > 0 {
+        stats.source_bytes.fetch_add(src_delta, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Stream a large regular file (or serial-mode file) directly into `bb1` without buffering
@@ -540,16 +570,7 @@ fn stream_large_file(
                 return Err(msg);
             }
             warnings_out.push(format!("{msg} (skipping entry)"));
-            let left_out = if job.policy.has_other_links {
-                Some(SkippedTarget {
-                    meta: job.meta.clone(),
-                    use_planned_size: job.policy.planned,
-                    expected_blake3_hex: job.policy.expected_blake3_hex.clone(),
-                })
-            } else {
-                None
-            };
-            return Ok(StreamFileOutcome::Skipped(left_out));
+            return Ok(StreamFileOutcome::Skipped(skipped_target_if_linked(job)));
         }
     };
 
@@ -561,19 +582,6 @@ fn stream_large_file(
     let mut accum = Vec::with_capacity(STREAM_FLUSH_THRESHOLD.min(bb.capacity));
     accum.extend_from_slice(&header_bytes);
 
-    let mut flush_accum = |buf: &mut Vec<u8>| -> Result<(), String> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        let len = u64::try_from(buf.len()).expect("usize fits in u64");
-        let chunk = std::mem::replace(buf, Vec::with_capacity(STREAM_FLUSH_THRESHOLD.min(bb.capacity)));
-        if !bb.push(chunk) {
-            return Err("output pipeline cancelled".to_owned());
-        }
-        stats.input_bytes.fetch_add(len, Ordering::Relaxed);
-        Ok(())
-    };
-
     let mut hasher = if job.policy.expected_blake3_hex.is_empty() {
         None
     } else {
@@ -581,6 +589,7 @@ fn stream_large_file(
     };
 
     let mut remaining = meta.size;
+    let mut pending_source = 0u64;
     let mut read_buf = vec![0u8; 256 * 1024];
     let mut read_short_or_err = false;
     while remaining > 0 {
@@ -597,7 +606,14 @@ fn stream_large_file(
                     return Err(msg);
                 }
                 warnings_out.push(format!("{msg}; zero-padding remainder"));
-                zero_pad_into_bb(remaining, &mut accum, hasher.as_mut(), &mut flush_accum)?;
+                zero_pad_into_bb(
+                    remaining,
+                    &mut accum,
+                    &mut pending_source,
+                    hasher.as_mut(),
+                    bb,
+                    stats,
+                )?;
                 read_short_or_err = true;
                 break;
             }
@@ -606,9 +622,11 @@ fn stream_large_file(
                 if let Some(ref mut h) = hasher {
                     h.update(&read_buf[..n]);
                 }
-                remaining -= u64::try_from(n).expect("fits");
+                let n_u64 = u64::try_from(n).expect("fits");
+                remaining -= n_u64;
+                pending_source += n_u64;
                 if accum.len() >= STREAM_FLUSH_THRESHOLD {
-                    flush_accum(&mut accum)?;
+                    flush_stream_accum(&mut accum, &mut pending_source, bb, stats)?;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -618,7 +636,14 @@ fn stream_large_file(
                     return Err(msg);
                 }
                 warnings_out.push(format!("{msg}; zero-padding remaining {remaining} bytes"));
-                zero_pad_into_bb(remaining, &mut accum, hasher.as_mut(), &mut flush_accum)?;
+                zero_pad_into_bb(
+                    remaining,
+                    &mut accum,
+                    &mut pending_source,
+                    hasher.as_mut(),
+                    bb,
+                    stats,
+                )?;
                 read_short_or_err = true;
                 break;
             }
@@ -629,7 +654,7 @@ fn stream_large_file(
     if pad_len > 0 {
         accum.resize(accum.len() + pad_len, 0);
     }
-    flush_accum(&mut accum)?;
+    flush_stream_accum(&mut accum, &mut pending_source, bb, stats)?;
 
     if !read_short_or_err {
         check_oversized_and_hash(&mut file, job, hasher, warnings_out)?;
@@ -637,15 +662,14 @@ fn stream_large_file(
     Ok(StreamFileOutcome::Emitted)
 }
 
-fn zero_pad_into_bb<F>(
+fn zero_pad_into_bb(
     mut remaining: u64,
     accum: &mut Vec<u8>,
+    pending_source: &mut u64,
     mut hasher: Option<&mut blake3::Hasher>,
-    flush_accum: &mut F,
-) -> Result<(), String>
-where
-    F: FnMut(&mut Vec<u8>) -> Result<(), String>,
-{
+    bb: &BoundedBuffer,
+    stats: &PaxProgressState,
+) -> Result<(), String> {
     let zeros = vec![0u8; 64 * 1024];
     while remaining > 0 {
         let take = usize::try_from(remaining.min(u64::try_from(zeros.len()).expect("fits")))
@@ -654,9 +678,11 @@ where
         if let Some(ref mut h) = hasher {
             h.update(&zeros[..take]);
         }
-        remaining -= u64::try_from(take).expect("fits");
+        let take_u64 = u64::try_from(take).expect("fits");
+        remaining -= take_u64;
+        *pending_source += take_u64;
         if accum.len() >= STREAM_FLUSH_THRESHOLD {
-            flush_accum(accum)?;
+            flush_stream_accum(accum, pending_source, bb, stats)?;
         }
     }
     Ok(())
@@ -894,6 +920,25 @@ impl ActiveSlicePipeline {
     }
 }
 
+fn push_serializer_bytes(
+    bb: &BoundedBuffer,
+    stats: &PaxProgressState,
+    bytes: Vec<u8>,
+    count_input: bool,
+) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let len = u64::try_from(bytes.len()).expect("usize fits");
+    if !bb.push(bytes) {
+        return false;
+    }
+    if count_input {
+        stats.input_bytes.fetch_add(len, Ordering::Relaxed);
+    }
+    true
+}
+
 fn run_serializer_loop(
     order_rx: &Receiver<OrderItem>,
     result_store: &ResultStore,
@@ -905,27 +950,13 @@ fn run_serializer_loop(
     let mut left_out: HashMap<Vec<u8>, SkippedTarget> = HashMap::new();
     let mut promoted: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
 
-    let push_bytes = |bytes: Vec<u8>, count_input: bool| -> bool {
-        if bytes.is_empty() {
-            return true;
-        }
-        let len = u64::try_from(bytes.len()).expect("usize fits");
-        if !bb.push(bytes) {
-            return false;
-        }
-        if count_input {
-            stats.input_bytes.fetch_add(len, Ordering::Relaxed);
-        }
-        true
-    };
-
     while let Ok(item) = order_rx.recv() {
         if failure.cancelled.load(Ordering::Relaxed) {
             break;
         }
         match item {
             OrderItem::InlineBytes { bytes, count_input } => {
-                if !push_bytes(bytes, count_input) {
+                if !push_serializer_bytes(bb, stats, bytes, count_input) {
                     break;
                 }
             }
@@ -946,8 +977,13 @@ fn run_serializer_loop(
                 if let Some(skipped) = out.left_out {
                     left_out.insert(skipped.meta.path.clone(), skipped);
                 }
-                if !push_bytes(out.bytes, true) {
+                if !push_serializer_bytes(bb, stats, out.bytes, true) {
                     break;
+                }
+                if out.apparent_bytes > 0 {
+                    stats
+                        .source_bytes
+                        .fetch_add(out.apparent_bytes, Ordering::Relaxed);
                 }
             }
             OrderItem::LargeEntry { job } => {
