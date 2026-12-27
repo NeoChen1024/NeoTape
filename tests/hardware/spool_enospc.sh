@@ -30,7 +30,7 @@ for v in 1 2 3; do
     "$BIN/neotape-write" --connect "unix://$W/a.sock" --spool "$W/vol$v" \
         2> "$W/write$v.err"
     echo "write vol$v exit=$?"
-    grep -h "volume full\|archive complete\|warning" "$W/write$v.err"
+    grep -h "volume capacity reached\|archive complete\|warning" "$W/write$v.err"
 done
 wait $ARCHIVER; echo "archiver exit=$?"
 grep -h "volume committed\|archive complete\|warning" "$W/archiver.err"

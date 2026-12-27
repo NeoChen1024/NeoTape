@@ -169,7 +169,7 @@ def parse_args():
     parser.add_argument(
         "--tape-bin-dir",
         default=None,
-        help="Remote binaries dir on --tape-host (default ~/vcs/NeoTape/target/release).",
+        help="Remote binaries dir on --tape-host (required when --tape-host is set).",
     )
     parser.add_argument(
         "--listen-host",
@@ -248,9 +248,11 @@ def main():
     if remote:
         if not opts.listen_host:
             raise RuntimeError("--listen-host is required when --tape-host is set")
+        if not opts.tape_bin_dir:
+            raise RuntimeError("--tape-bin-dir is required when --tape-host is set")
         connect_host = opts.connect_host or opts.listen_host
         probe_host = "127.0.0.1" if opts.listen_host in ("0.0.0.0", "::") else opts.listen_host
-        remote_bins = opts.tape_bin_dir or "$HOME/vcs/NeoTape/target/release"
+        remote_bins = opts.tape_bin_dir
         remote_stage = f"/tmp/neotape-hw-{os.getpid()}"
         if opts.base_port > 0:
             archiver_port = opts.base_port

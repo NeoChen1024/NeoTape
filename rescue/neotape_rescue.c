@@ -907,15 +907,15 @@ typedef struct Chunk {
 typedef struct {
   pthread_mutex_t mu;
   Chunk *free_head;
-  size_t count;
-  size_t max_count;
+  size_t cached_bytes;
+  size_t max_bytes;
 } BufferPool;
 
-static void buffer_pool_init(BufferPool *pool, size_t max_count) {
+static void buffer_pool_init(BufferPool *pool, size_t max_bytes) {
   pthread_mutex_init(&pool->mu, NULL);
   pool->free_head = NULL;
-  pool->count = 0;
-  pool->max_count = max_count;
+  pool->cached_bytes = 0;
+  pool->max_bytes = max_bytes;
 }
 
 static void buffer_pool_destroy(BufferPool *pool) {
@@ -927,7 +927,7 @@ static void buffer_pool_destroy(BufferPool *pool) {
     cur = next;
   }
   pool->free_head = NULL;
-  pool->count = 0;
+  pool->cached_bytes = 0;
   pthread_mutex_destroy(&pool->mu);
 }
 
@@ -939,7 +939,7 @@ static Chunk *buffer_pool_acquire(BufferPool *pool, size_t wanted_size) {
   while (pool->free_head != NULL) {
     Chunk *c = pool->free_head;
     pool->free_head = c->next;
-    pool->count--;
+    pool->cached_bytes -= c->alloc_size;
     c->next = NULL;
     if (c->alloc_size == wanted_size) {
       reused = c;
@@ -991,10 +991,10 @@ static void buffer_pool_release(BufferPool *pool, Chunk *c) {
     return;
   }
   pthread_mutex_lock(&pool->mu);
-  if (pool->count < pool->max_count) {
+  if (pool->cached_bytes + c->alloc_size <= pool->max_bytes) {
     c->next = pool->free_head;
     pool->free_head = c;
-    pool->count++;
+    pool->cached_bytes += c->alloc_size;
     pthread_mutex_unlock(&pool->mu);
     return;
   }
@@ -1051,9 +1051,10 @@ static void byte_queue_destroy(ByteQueue *q) {
 static bool byte_queue_push(ByteQueue *q, Chunk *c) {
   c->next = NULL;
   pthread_mutex_lock(&q->mu);
-  /* Always allow at least 1 chunk when empty so a large record cannot deadlock a small cap. */
+  /* Account by full allocation size so short frames inside large blocks respect -B.
+   * Always allow at least 1 chunk when empty so a large record cannot deadlock a small cap. */
   while (!q->closed && !q->aborted && q->head != NULL &&
-         q->queued_bytes + c->len > q->cap_bytes) {
+         q->queued_bytes + c->alloc_size > q->cap_bytes) {
     pthread_cond_wait(&q->not_full, &q->mu);
   }
   if (q->closed || q->aborted) {
@@ -1067,7 +1068,7 @@ static bool byte_queue_push(ByteQueue *q, Chunk *c) {
     q->head = c;
   }
   q->tail = c;
-  q->queued_bytes += c->len;
+  q->queued_bytes += c->alloc_size;
   pthread_cond_signal(&q->not_empty);
   pthread_mutex_unlock(&q->mu);
   return true;
@@ -1088,7 +1089,7 @@ static Chunk *byte_queue_pop(ByteQueue *q) {
     q->tail = NULL;
   }
   c->next = NULL;
-  q->queued_bytes -= c->len;
+  q->queued_bytes -= c->alloc_size;
   pthread_cond_signal(&q->not_full);
   pthread_mutex_unlock(&q->mu);
   return c;
@@ -1147,7 +1148,7 @@ static bool byte_queue_barrier(ByteQueue *q, bool *archive_closed_out) {
   Chunk *b = calloc(1, sizeof(*b));
   if (b == NULL) {
     fprintf(stderr, "neotape_rescue: out of memory\n");
-    byte_queue_abort(q);
+    byte_queue_close(q);
     return false;
   }
   b->is_barrier = true;
@@ -1246,7 +1247,8 @@ static void *verifier_thread_main(void *arg) {
       buffer_pool_release(&pipe->pool, c);
       pipe->verifier_failed = true;
       byte_queue_abort(&pipe->raw_q);
-      byte_queue_abort(&pipe->out_q);
+      /* Close (never abort) out_q so already-verified chunks flush to output before exit 1. */
+      byte_queue_close(&pipe->out_q);
       return NULL;
     }
     if (content_len > 0) {
@@ -1289,13 +1291,7 @@ static bool pipeline_init(RescuePipeline *pipe, RescueState *st,
   if (half < 1024U * 1024U) {
     half = 1024U * 1024U;
   }
-  size_t max_pool = buffer_bytes / (256U * 1024U);
-  if (max_pool < 16U) {
-    max_pool = 16U;
-  } else if (max_pool > 512U) {
-    max_pool = 512U;
-  }
-  buffer_pool_init(&pipe->pool, max_pool);
+  buffer_pool_init(&pipe->pool, buffer_bytes);
   byte_queue_init(&pipe->raw_q, half, &pipe->pool);
   byte_queue_init(&pipe->out_q, half, &pipe->pool);
 
@@ -1394,12 +1390,9 @@ static bool pipeline_finish(RescuePipeline *pipe, bool reader_ok) {
   if (!pipe->started) {
     return reader_ok;
   }
-  if (!reader_ok) {
-    byte_queue_abort(&pipe->raw_q);
-    byte_queue_abort(&pipe->out_q);
-  } else {
-    byte_queue_close(&pipe->raw_q);
-  }
+  /* Close (never abort) raw_q so any already-read valid records are verified and flushed
+   * to output even when the reader stops on a media/volume error. */
+  byte_queue_close(&pipe->raw_q);
   pthread_join(pipe->verifier_tid, NULL);
   pthread_join(pipe->writer_tid, NULL);
   bool ok = reader_ok && !pipe->verifier_failed && !pipe->writer_failed;

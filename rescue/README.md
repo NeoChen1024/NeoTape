@@ -20,10 +20,10 @@ By default, `make` enables runtime-dispatched BLAKE3 C SIMD intrinsics
 with high-speed LTO drives.
 
 To build without SIMD or without `pthreads`, pass `PORTABLE=1` and/or
-`THREADS=0`:
+`THREADS=0` (run `make clean` first if switching options on non-GNU `make`):
 
 ```sh
-make PORTABLE=1 THREADS=0
+make clean && make PORTABLE=1 THREADS=0
 ```
 
 If `make` is not available, compile a portable single-threaded binary directly

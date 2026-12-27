@@ -7,6 +7,9 @@
 //!   in-place atomic `neotape-catalog -p X -o X`, pre-validated plan on `neotape-archiver`).
 
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -541,4 +544,450 @@ fn atomic_catalog_output_mt_pax_warning_summary_and_archiver_prevalidation() {
         .unwrap();
     assert_eq!(bad_arch.status.code(), Some(1));
     assert!(!bad_sock.exists(), "invalid plan must fail before binding socket");
+}
+
+#[test]
+fn atomic_output_writer_follows_symlinks_without_stale_tail_bytes() {
+    // J1: -o pointing to a symlink (existing or dangling) must preserve the symlink,
+    // replace the target atomically, and leave zero stale tail bytes from a longer prior file.
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), b"hello").unwrap();
+
+    let real_plan = tmp.path().join("real.plan");
+    fs::write(&real_plan, vec![b'X'; 4096]).unwrap();
+    let link_plan = tmp.path().join("latest.plan");
+    symlink(&real_plan, &link_plan).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&link_plan)
+        .arg(".")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "neotape-plan symlink write failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        fs::symlink_metadata(&link_plan)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink must be preserved"
+    );
+    let updated = fs::read(&real_plan).unwrap();
+    assert!(updated.len() < 1024, "stale tail bytes remained: len={}", updated.len());
+    assert!(!updated.contains(&b'X'), "stale 'X' bytes remained in target");
+
+    // Dangling symlink must create the resolved target atomically while keeping the symlink.
+    let dangling_target = tmp.path().join("new-target.plan");
+    let dangling_link = tmp.path().join("dangling.plan");
+    symlink(&dangling_target, &dangling_link).unwrap();
+    let out2 = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&dangling_link)
+        .arg(".")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "neotape-plan dangling symlink failed:\n{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        fs::symlink_metadata(&dangling_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&dangling_target).unwrap().len(), updated.len());
+}
+
+fn proc_cpu_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // Fields after ')': index 0 is state (field 3), so utime (14) = 11, stime (15) = 12.
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(utime + stime)
+}
+
+#[test]
+fn volume_server_does_not_busy_spin_waiting_for_writer_after_producer_finishes() {
+    // J2: after the producer finishes queuing a small archive, the server waiting for a
+    // writer connection must block cleanly rather than spinning on a permanently-HUP wake pipe.
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("small.bin");
+    fs::write(&src, vec![0x33u8; 8 * 1024]).unwrap();
+    let sock = tmp.path().join("raw.sock");
+    let uri = format!("unix://{}", sock.display());
+
+    let mut srv = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+            .args(["--listen", &uri, "-i"])
+            .arg(&src)
+            .args(["-b", "8K", "-n", "j2-idle"])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock, &mut srv);
+    // Give the producer thread time to enqueue the 2 frames and exit.
+    thread::sleep(Duration::from_millis(150));
+
+    let pid = srv.id();
+    let ticks_before = proc_cpu_ticks(pid).expect("read /proc/<pid>/stat");
+    thread::sleep(Duration::from_millis(400));
+    let ticks_after = proc_cpu_ticks(pid).expect("read /proc/<pid>/stat");
+    let delta = ticks_after.saturating_sub(ticks_before);
+    assert!(
+        delta < 10,
+        "volume_server busy-spun while waiting for writer: {delta} CPU ticks in 400 ms"
+    );
+
+    let w = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["--connect", &uri, "--null"])
+        .output()
+        .unwrap();
+    assert_eq!(w.status.code(), Some(0));
+    let srv_out = srv.wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(srv_out.status.code(), Some(0));
+}
+
+fn build_rescue_from_bundle(tmp: &Path) -> (PathBuf, PathBuf) {
+    let bot_tar = tmp.join("bot.tar");
+    let build = Command::new(repo_root().join("rescue/build_bundle.sh"))
+        .arg(&bot_tar)
+        .output()
+        .unwrap();
+    assert_eq!(build.status.code(), Some(0));
+    let extract_dir = tmp.join("bundle");
+    fs::create_dir(&extract_dir).unwrap();
+    let unpack = Command::new("tar")
+        .args(["-xf"])
+        .arg(&bot_tar)
+        .args(["-C"])
+        .arg(&extract_dir)
+        .output()
+        .unwrap();
+    assert_eq!(unpack.status.code(), Some(0));
+    let bundle_dir = extract_dir.join("neotape-rescue");
+    let compile = Command::new("make")
+        .current_dir(&bundle_dir)
+        .arg("CFLAGS=-O2 -Werror")
+        .output()
+        .unwrap();
+    assert_eq!(
+        compile.status.code(),
+        Some(0),
+        "make failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let bin = bundle_dir.join("neotape_rescue");
+    (bundle_dir, bin)
+}
+
+#[test]
+fn c99_rescue_flushes_verified_data_before_verifier_or_reader_error() {
+    // J3: slow downstream consumer + verifier error or missing second volume must still
+    // emit 100% of verified bytes preceding the failure (matching -B 0), then exit 1.
+    let tmp = TempDir::new().unwrap();
+    let (_, rescue_bin) = build_rescue_from_bundle(tmp.path());
+
+    let block_kib = 64u16;
+    let payload_cap = usize::from(block_kib) * 1024 - 512;
+    let total_frames = 100usize;
+    let mut fb = FrameBuilder::new(FrameBuilderConfig {
+        payload_kind: PayloadKind::Raw,
+        volume_block_size_kib: block_kib,
+        archive_name: "j3-flush".to_owned(),
+        archive_uid: [0x51u8; 32],
+        base_archive_uid: [0u8; 32],
+        created_utc: 1_718_400_000,
+        signed: false,
+        first_global_seq: 1,
+        initial_content_bytes: 0,
+        initial_archive_digest: [0u8; 32],
+    })
+    .unwrap();
+    fb.begin_content_slice(1).unwrap();
+    let raw_payload = vec![0xA5u8; payload_cap * total_frames];
+    let mut frames = fb.feed(&raw_payload).unwrap();
+    frames.push(fb.finish_stream().unwrap());
+    assert_eq!(frames.len(), total_frames);
+
+    // Case A: frame 80 corrupted -> all 79 preceding verified frames must still reach stdout.
+    let spool_corrupt = tmp.path().join("spool-corrupt");
+    fs::create_dir(&spool_corrupt).unwrap();
+    let mut corrupt_bytes = Vec::new();
+    for (idx, f) in frames.iter().enumerate() {
+        let mut rec = f.record.clone();
+        if idx == 79 {
+            rec[512] ^= 0xFF;
+        }
+        corrupt_bytes.extend_from_slice(&rec);
+    }
+    fs::write(spool_corrupt.join("NT000000.NTS"), &corrupt_bytes).unwrap();
+
+    let mut child_a = Command::new(&rescue_bin)
+        .args(["-B", "4M", "--spool"])
+        .arg(&spool_corrupt)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Pause before draining stdout so out_q fills and verifier hits corruption while writer waits.
+    thread::sleep(Duration::from_millis(250));
+    let mut out_a = Vec::new();
+    child_a
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut out_a)
+        .unwrap();
+    let res_a = ChildGuard::new(child_a).wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(res_a.status.code(), Some(1));
+    assert_eq!(
+        out_a.len(),
+        79 * payload_cap,
+        "J3 verifier error dropped verified bytes"
+    );
+
+    // Case B: clean vol1 followed by nonexistent vol2 -> all 100 vol1 frames must flush.
+    let spool_clean = tmp.path().join("spool-clean");
+    fs::create_dir(&spool_clean).unwrap();
+    let clean_bytes: Vec<u8> = frames.iter().flat_map(|f| f.record.iter().copied()).collect();
+    fs::write(spool_clean.join("NT000000.NTS"), &clean_bytes).unwrap();
+
+    let mut child_b = Command::new(&rescue_bin)
+        .args(["-B", "4M", "--spool"])
+        .arg(&spool_clean)
+        .args(["--spool"])
+        .arg(tmp.path().join("missing-vol2"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(250));
+    let mut out_b = Vec::new();
+    child_b
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut out_b)
+        .unwrap();
+    let res_b = ChildGuard::new(child_b).wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(res_b.status.code(), Some(1));
+    assert_eq!(
+        out_b.len(),
+        total_frames * payload_cap,
+        "J3 reader error dropped verified bytes"
+    );
+}
+
+fn proc_vm_rss_kib(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[test]
+fn c99_rescue_buffer_size_bounds_rss_for_short_frames_in_large_blocks() {
+    // J4: 32 short slices inside 8 MiB records (256 MiB physical, 3.2 KiB payload) under -B 2M
+    // with a paused downstream must bound RSS by alloc_size, not queue all 256 MiB.
+    let tmp = TempDir::new().unwrap();
+    let (_, rescue_bin) = build_rescue_from_bundle(tmp.path());
+
+    let mut fb = FrameBuilder::new(FrameBuilderConfig {
+        payload_kind: PayloadKind::Raw,
+        volume_block_size_kib: 8192,
+        archive_name: "j4-rss".to_owned(),
+        archive_uid: [0x62u8; 32],
+        base_archive_uid: [0u8; 32],
+        created_utc: 1_718_400_000,
+        signed: false,
+        first_global_seq: 1,
+        initial_content_bytes: 0,
+        initial_archive_digest: [0u8; 32],
+    })
+    .unwrap();
+    let spool = tmp.path().join("spool-8m");
+    fs::create_dir(&spool).unwrap();
+    let mut all_recs = Vec::new();
+    for s in 1..=32u64 {
+        fb.begin_content_slice(s).unwrap();
+        assert!(fb.feed(&[0x42u8; 100]).unwrap().is_empty());
+        all_recs.extend_from_slice(&fb.finish_stream().unwrap().record);
+    }
+    all_recs.extend_from_slice(&fb.build_archive_end().unwrap().record);
+    fs::write(spool.join("NT000000.NTS"), &all_recs).unwrap();
+
+    let mut child = Command::new(&rescue_bin)
+        .args(["-B", "2M", "--spool"])
+        .arg(&spool)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    thread::sleep(Duration::from_millis(350));
+    let rss_kib = proc_vm_rss_kib(pid).unwrap_or(0);
+    let mut drained = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut drained)
+        .unwrap();
+    let res = ChildGuard::new(child).wait_with_timeout(Duration::from_secs(15));
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "J4 run failed:\n{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(drained.len(), 3200);
+    assert!(
+        rss_kib < 96 * 1024,
+        "J4 RSS exceeded bound under -B 2M: {rss_kib} KiB (256 MiB archive queued?)"
+    );
+}
+
+#[test]
+fn rescue_makefile_switches_portable_and_threads_cleanly_without_stale_objects() {
+    // J5: switching from default SIMD+pthread (or from a failed SIMD compile) to
+    // PORTABLE=1 THREADS=0 without `make clean` must rebuild cleanly and drop pthread_create.
+    let tmp = TempDir::new().unwrap();
+    let (bundle_dir, bin) = build_rescue_from_bundle(tmp.path());
+
+    // 1. Immediate switch from successful default build to PORTABLE=1 THREADS=0.
+    let sw = Command::new("make")
+        .current_dir(&bundle_dir)
+        .args(["PORTABLE=1", "THREADS=0", "CFLAGS=-O2 -Werror"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sw.status.code(),
+        Some(0),
+        "make PORTABLE=1 THREADS=0 failed:\n{}",
+        String::from_utf8_lossy(&sw.stderr)
+    );
+    let nm = Command::new("nm").args(["-u"]).arg(&bin).output().unwrap();
+    assert!(
+        !String::from_utf8_lossy(&nm.stdout).contains("pthread_create"),
+        "THREADS=0 binary still references pthread_create"
+    );
+
+    // 2. Simulate compiler lacking -mavx512f failing mid-build, then fallback without make clean.
+    let fake_cc = tmp.path().join("no-avx512-cc.sh");
+    fs::write(
+        &fake_cc,
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-mavx512f\" ] && exit 1; done\nexec cc \"$@\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_cc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let failed = Command::new("make")
+        .current_dir(&bundle_dir)
+        .arg(format!("CC={}", fake_cc.display()))
+        .arg("CFLAGS=-O2 -Werror")
+        .output()
+        .unwrap();
+    assert_ne!(failed.status.code(), Some(0), "expected fake_cc AVX-512 failure");
+
+    let fallback = Command::new("make")
+        .current_dir(&bundle_dir)
+        .arg(format!("CC={}", fake_cc.display()))
+        .args(["PORTABLE=1", "THREADS=0", "CFLAGS=-O2 -Werror"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fallback.status.code(),
+        Some(0),
+        "fallback after failed SIMD build failed:\n{}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+}
+
+#[test]
+fn salvage_interrupts_idle_reader_and_rejects_zero_recovered_frames() {
+    let tmp = TempDir::new().unwrap();
+
+    // Case A: SIGINT while an idle reader holds a connection open must interrupt promptly
+    // and exit 1 because zero valid NeoTape frames were recovered without archive_end.
+    let sock = tmp.path().join("salvage-idle.sock");
+    let uri = format!("unix://{}", sock.display());
+    let mut ext = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["--listen", &uri, "-o"])
+            .arg(tmp.path().join("idle.out"))
+            .arg("--salvage")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock, &mut ext);
+    let _idle_client = UnixStream::connect(&sock).unwrap();
+    thread::sleep(Duration::from_millis(80));
+    let pid = ext.id().to_string();
+    assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());
+    let out_a = ext.wait_with_timeout(Duration::from_secs(3));
+    assert_eq!(
+        out_a.status.code(),
+        Some(1),
+        "expected exit 1 on 0 recovered frames; stderr:\n{}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_a.stderr).contains("recovered no valid NeoTape frames"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    // Case B: valid 0-byte archive (archive_end with 0 slices / 0 content bytes) exits 0.
+    let mut fb = FrameBuilder::new(FrameBuilderConfig {
+        payload_kind: PayloadKind::Raw,
+        volume_block_size_kib: 4,
+        archive_name: "empty-valid".to_owned(),
+        archive_uid: [0x73u8; 32],
+        base_archive_uid: [0u8; 32],
+        created_utc: 1_718_400_000,
+        signed: false,
+        first_global_seq: 1,
+        initial_content_bytes: 0,
+        initial_archive_digest: [0u8; 32],
+    })
+    .unwrap();
+    let end_rec = fb.build_archive_end().unwrap().record;
+    let empty_spool = tmp.path().join("empty-valid-spool");
+    fs::create_dir(&empty_spool).unwrap();
+    fs::write(empty_spool.join("NT000000.NTS"), &end_rec).unwrap();
+    let out_b = tmp.path().join("empty.out");
+    let res_b = run_salvage_over_spools(&[&empty_spool], &out_b, false);
+    assert_eq!(
+        res_b.status.code(),
+        Some(0),
+        "valid 0-byte archive must exit 0:\n{}",
+        String::from_utf8_lossy(&res_b.stderr)
+    );
+    assert_eq!(fs::read(&out_b).unwrap(), b"");
 }

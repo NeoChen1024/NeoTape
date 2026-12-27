@@ -143,12 +143,49 @@ impl Drop for VolumeQueueSender {
 struct VolumeQueueReceiver {
     rx: Receiver<ProducerItem>,
     wake_rx: UnixStream,
+    wake_eof: bool,
 }
 
 impl VolumeQueueReceiver {
     fn drain_wake(&mut self) {
+        if self.wake_eof {
+            return;
+        }
         let mut scratch = [0u8; 64];
-        while self.wake_rx.read(&mut scratch).is_ok_and(|n| n > 0) {}
+        loop {
+            match self.wake_rx.read(&mut scratch) {
+                Ok(0) => {
+                    self.wake_eof = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    self.wake_eof = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Block until the producer thread drops its final completion wake descriptor so any
+    /// `producer_error` recorded after `queue_tx` dropped is guaranteed visible.
+    fn wait_wake_eof(&mut self) {
+        if self.wake_eof {
+            return;
+        }
+        let fd = self.wake_rx.as_raw_fd();
+        while !self.wake_eof {
+            self.drain_wake();
+            if self.wake_eof {
+                break;
+            }
+            if poll_two_readable(fd, fd).is_err() {
+                self.wake_eof = true;
+                break;
+            }
+        }
     }
 
     /// Wait until either the client socket becomes readable (`Ok(false)`) or the producer
@@ -156,7 +193,7 @@ impl VolumeQueueReceiver {
     fn wait_ready(&mut self, client_fd: std::os::fd::RawFd) -> io::Result<bool> {
         loop {
             self.drain_wake();
-            if !self.rx.is_empty() {
+            if !self.rx.is_empty() || self.wake_eof {
                 return Ok(true);
             }
             // Also detect closed channel without blocking.
@@ -175,14 +212,20 @@ impl VolumeQueueReceiver {
     }
 }
 
-fn make_queue(capacity: usize) -> io::Result<(VolumeQueueSender, VolumeQueueReceiver)> {
+fn make_queue(capacity: usize) -> io::Result<(VolumeQueueSender, UnixStream, VolumeQueueReceiver)> {
     let (tx, rx) = bounded(capacity.max(1));
     let (wake_tx, wake_rx) = UnixStream::pair()?;
     wake_tx.set_nonblocking(true)?;
     wake_rx.set_nonblocking(true)?;
+    let completion_wake_tx = wake_tx.try_clone()?;
     Ok((
         VolumeQueueSender { tx, wake_tx },
-        VolumeQueueReceiver { rx, wake_rx },
+        completion_wake_tx,
+        VolumeQueueReceiver {
+            rx,
+            wake_rx,
+            wake_eof: false,
+        },
     ))
 }
 
@@ -535,6 +578,7 @@ impl ClientSession<'_> {
         };
 
         let Some(item) = item else {
+            self.queue.wait_wake_eof();
             let reason = self
                 .producer_error
                 .lock()
@@ -679,6 +723,11 @@ fn accept_next_client_or_fail(
         {
             return Err(VolumeServerError::Producer(err.clone()));
         }
+        if queue_rx.wake_eof {
+            // Producer thread has exited and committed any error before closing the final
+            // wake fd; block directly on accept instead of busy-polling a permanent POLLHUP.
+            return Ok(listener.accept()?);
+        }
         let (listener_ready, wake_ready) =
             poll_two_readable(listener.raw_fd(), queue_rx.wake_rx.as_raw_fd())?;
         if wake_ready {
@@ -700,6 +749,7 @@ fn accept_next_client_or_fail(
 
 fn spawn_producer_thread<F>(
     queue_tx: VolumeQueueSender,
+    mut completion_wake_tx: UnixStream,
     producer: F,
 ) -> (Arc<Mutex<Option<String>>>, thread::JoinHandle<()>)
 where
@@ -710,15 +760,19 @@ where
     let handle = thread::spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer(queue_tx)));
         let msg = match outcome {
-            Ok(Ok(())) => return,
-            Ok(Err(err)) => err,
-            Err(_) => "producer thread panicked".to_owned(),
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some("producer thread panicked".to_owned()),
         };
-        if let Ok(mut guard) = err_slot.lock()
+        if let Some(err_msg) = msg
+            && let Ok(mut guard) = err_slot.lock()
             && guard.is_none()
         {
-            *guard = Some(msg);
+            *guard = Some(err_msg);
         }
+        // Signal and drop the final write end AFTER `producer_error` is visible.
+        let _ = completion_wake_tx.write(&[1u8]);
+        drop(completion_wake_tx);
     });
     (producer_error, handle)
 }
@@ -751,8 +805,9 @@ where
         opts.log_label, opts.listen_display
     ));
 
-    let (queue_tx, mut queue_rx) = make_queue(opts.queue_capacity)?;
-    let (producer_error, producer_handle) = spawn_producer_thread(queue_tx, producer);
+    let (queue_tx, completion_wake_tx, mut queue_rx) = make_queue(opts.queue_capacity)?;
+    let (producer_error, producer_handle) =
+        spawn_producer_thread(queue_tx, completion_wake_tx, producer);
 
     let mut retention = RetentionBuffer::new(opts.replay_window);
     let mut state = ServeState {

@@ -26,7 +26,7 @@ ARCHIVER=$!
 for i in $(seq 50); do [ -S "$W/a.sock" ] && break; sleep 0.1; done
 for n in 1 2; do
     "$BIN/neotape-write" --connect "unix://$W/a.sock" --spool "$W/fat$n" 2> "$W/write$n.err"
-    echo "write fat$n exit=$?"; grep -h "volume full\|archive complete\|warning" "$W/write$n.err"
+    echo "write fat$n exit=$?"; grep -h "volume capacity reached\|archive complete\|warning" "$W/write$n.err"
 done
 wait $ARCHIVER; echo "archiver exit=$?"
 echo "--- files on msdos mounts"; ls -l "$W/fat1" "$W/fat2" | grep -v total

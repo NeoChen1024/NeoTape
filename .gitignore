@@ -11,3 +11,5 @@ out/
 output/
 .pi/
 rescue/neotape_rescue
+rescue/*.o
+rescue/.build-flags

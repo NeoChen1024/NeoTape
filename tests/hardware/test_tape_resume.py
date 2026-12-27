@@ -88,9 +88,11 @@ def main():
     remote = opts.tape_host is not None
     if remote and not opts.listen_host:
         raise RuntimeError("--listen-host is required when --tape-host is set")
+    if remote and not opts.tape_bin_dir:
+        raise RuntimeError("--tape-bin-dir is required when --tape-host is set")
     connect_host = (opts.connect_host or opts.listen_host) if remote else None
     probe_host = "127.0.0.1" if (not remote or opts.listen_host in ("0.0.0.0", "::")) else opts.listen_host
-    remote_bins = (opts.tape_bin_dir or "$HOME/vcs/NeoTape/target/release") if remote else str(local_bins)
+    remote_bins = opts.tape_bin_dir if remote else str(local_bins)
     remote_stage = f"/tmp/neotape-resume-test-{os.getpid()}" if remote else None
 
     def run_tape(args, check=True):

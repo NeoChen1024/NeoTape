@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use neotape_core::format::{ChannelType, FIXED_HEADER_SIZE};
@@ -24,8 +24,14 @@ const OFF_GLOBAL_FRAME_SEQ_NUM: usize = 192;
 static SALVAGE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SALVAGE_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" fn handle_salvage_stop_signal(_sig: libc::c_int) {
-    SALVAGE_STOP_REQUESTED.store(true, Ordering::SeqCst);
+extern "C" fn handle_salvage_stop_signal(sig: libc::c_int) {
+    if SALVAGE_STOP_REQUESTED.swap(true, Ordering::SeqCst) {
+        #[expect(unsafe_code)]
+        // SAFETY: `_exit(2)` is async-signal-safe per POSIX; a second signal forces immediate stop.
+        unsafe {
+            libc::_exit(128 + sig);
+        }
+    }
     let fd = SALVAGE_WAKE_FD.load(Ordering::Acquire);
     if fd >= 0 {
         let byte = 1u8;
@@ -295,11 +301,141 @@ impl ExtractorState {
     }
 }
 
+/// Wait for `client` to become readable, or return `Ok(false)` immediately if salvage stop
+/// was requested via `SIGINT`/`SIGTERM`.
+fn wait_client_or_salvage_stop(
+    client: &SocketStream,
+    salvage_wake_fd: Option<RawFd>,
+) -> io::Result<bool> {
+    let Some(wake_fd) = salvage_wake_fd else {
+        return Ok(true);
+    };
+    loop {
+        if SALVAGE_STOP_REQUESTED.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let (client_ready, wake_ready) = poll_two_readable(client.raw_fd(), wake_fd)?;
+        if wake_ready || SALVAGE_STOP_REQUESTED.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if client_ready {
+            return Ok(true);
+        }
+    }
+}
+
+fn accept_reader_or_salvage_stop(
+    listener: &SocketListener,
+    salvage_guard: Option<&SalvageSignalGuard>,
+    processed_frames: u64,
+) -> Result<Option<SocketStream>, ExtractorError> {
+    let Some(guard) = salvage_guard else {
+        return Ok(Some(listener.accept()?));
+    };
+    loop {
+        if SALVAGE_STOP_REQUESTED.load(Ordering::SeqCst) {
+            write_diagnostic(&format!(
+                "neotape-extractor: warning: SALVAGE MODE stopped before archive_end (output is NOT fully verified): processed_frames={processed_frames}"
+            ));
+            return Ok(None);
+        }
+        let (listener_ready, wake_ready) =
+            poll_two_readable(listener.raw_fd(), guard.read_fd.as_raw_fd())?;
+        if wake_ready || SALVAGE_STOP_REQUESTED.load(Ordering::SeqCst) {
+            write_diagnostic(&format!(
+                "neotape-extractor: warning: SALVAGE MODE stopped before archive_end (output is NOT fully verified): processed_frames={processed_frames}"
+            ));
+            return Ok(None);
+        }
+        if listener_ready {
+            return Ok(Some(listener.accept()?));
+        }
+    }
+}
+
+enum FrameStep {
+    Continue,
+    Complete,
+    Disconnect,
+}
+
+fn handle_reader_frame(
+    client: &mut SocketStream,
+    payload: &[u8],
+    state: &mut ExtractorState,
+    output: &mut dyn Write,
+    catalog_output: &mut Option<Box<dyn Write>>,
+    outstanding_credits: &mut u64,
+    emitted_on_conn: &mut u64,
+) -> FrameStep {
+    if *outstanding_credits == 0 {
+        let err = "frame_record exceeded granted credits".to_owned();
+        let _ = client.send_error(&err);
+        state.fatal_error = Some(err);
+        return FrameStep::Disconnect;
+    }
+    *outstanding_credits -= 1;
+
+    let gseq = match state.process_record(payload, output, catalog_output) {
+        RecordOutcome::Accepted {
+            global_seq,
+            emitted_new,
+        } => {
+            if emitted_new {
+                *emitted_on_conn += 1;
+            }
+            global_seq
+        }
+        RecordOutcome::LocalIoError(err) => {
+            write_diagnostic(&format!("neotape-extractor: {err}"));
+            let _ = client.send_error("extractor output write failed");
+            state.fatal_error = Some(err);
+            return FrameStep::Disconnect;
+        }
+        RecordOutcome::ValidationRejected(err) => {
+            let _ = client.send_error(format!("frame validation failed: {err}"));
+            state.validator.abort_pending_replay();
+            // Recoverable wrong-volume rejection: if prior volumes were already accepted
+            // and this connection mutated no validator state yet, keep listening.
+            if state.processed_frames > 0 && *emitted_on_conn == 0 {
+                write_diagnostic(&format!(
+                    "neotape-extractor: warning: rejected reader connection ({err}); waiting for correct volume"
+                ));
+                return FrameStep::Disconnect;
+            }
+            write_diagnostic(&format!("neotape-extractor: {err}"));
+            state.fatal_error = Some(err);
+            return FrameStep::Disconnect;
+        }
+    };
+
+    if let Err(e) = client.write_message(&Message::ack_frame(gseq)) {
+        state.validator.abort_pending_replay();
+        write_diagnostic(&format!("neotape-extractor: send ack failed: {e}"));
+        return if state.saw_archive_end {
+            FrameStep::Complete
+        } else {
+            FrameStep::Disconnect
+        };
+    }
+    if state.saw_archive_end {
+        return FrameStep::Complete;
+    }
+    if let Err(e) = client.write_message(&Message::next_frame(1)) {
+        state.validator.abort_pending_replay();
+        write_diagnostic(&format!("neotape-extractor: send credit failed: {e}"));
+        return FrameStep::Disconnect;
+    }
+    *outstanding_credits += 1;
+    FrameStep::Continue
+}
+
 fn serve_reader_client(
     client: &mut SocketStream,
     state: &mut ExtractorState,
     output: &mut dyn Write,
     catalog_output: &mut Option<Box<dyn Write>>,
+    salvage_wake_fd: Option<RawFd>,
 ) -> bool {
     let mut outstanding_credits = u64::from(INITIAL_CREDITS);
     let mut emitted_on_conn = 0u64;
@@ -314,6 +450,18 @@ fn serve_reader_client(
     }
 
     loop {
+        match wait_client_or_salvage_stop(client, salvage_wake_fd) {
+            Ok(true) => {}
+            Ok(false) => {
+                state.validator.abort_pending_replay();
+                return false;
+            }
+            Err(e) => {
+                state.validator.abort_pending_replay();
+                write_diagnostic(&format!("neotape-extractor: reader connection failed: {e}"));
+                return false;
+            }
+        }
         let msg = match client.read_message() {
             Ok(Some(m)) => m,
             Ok(None) => {
@@ -328,64 +476,19 @@ fn serve_reader_client(
         };
 
         match msg.msg_type {
-            MessageType::FrameRecord => {
-                if outstanding_credits == 0 {
-                    let err = "frame_record exceeded granted credits".to_owned();
-                    let _ = client.send_error(&err);
-                    state.fatal_error = Some(err);
-                    return false;
-                }
-                outstanding_credits -= 1;
-
-                let gseq = match state.process_record(&msg.payload, output, catalog_output) {
-                    RecordOutcome::Accepted {
-                        global_seq,
-                        emitted_new,
-                    } => {
-                        if emitted_new {
-                            emitted_on_conn += 1;
-                        }
-                        global_seq
-                    }
-                    RecordOutcome::LocalIoError(err) => {
-                        write_diagnostic(&format!("neotape-extractor: {err}"));
-                        let _ = client.send_error("extractor output write failed");
-                        state.fatal_error = Some(err);
-                        return false;
-                    }
-                    RecordOutcome::ValidationRejected(err) => {
-                        let _ = client.send_error(format!("frame validation failed: {err}"));
-                        state.validator.abort_pending_replay();
-                        // Recoverable wrong-volume rejection: if prior volumes were already
-                        // accepted and this connection mutated no validator state yet, keep the
-                        // extractor alive so the operator can mount the right volume.
-                        if state.processed_frames > 0 && emitted_on_conn == 0 {
-                            write_diagnostic(&format!(
-                                "neotape-extractor: warning: rejected reader connection ({err}); waiting for correct volume"
-                            ));
-                            return false;
-                        }
-                        write_diagnostic(&format!("neotape-extractor: {err}"));
-                        state.fatal_error = Some(err);
-                        return false;
-                    }
-                };
-
-                if let Err(e) = client.write_message(&Message::ack_frame(gseq)) {
-                    state.validator.abort_pending_replay();
-                    write_diagnostic(&format!("neotape-extractor: send ack failed: {e}"));
-                    return state.saw_archive_end;
-                }
-                if state.saw_archive_end {
-                    return true;
-                }
-                if let Err(e) = client.write_message(&Message::next_frame(1)) {
-                    state.validator.abort_pending_replay();
-                    write_diagnostic(&format!("neotape-extractor: send credit failed: {e}"));
-                    return false;
-                }
-                outstanding_credits += 1;
-            }
+            MessageType::FrameRecord => match handle_reader_frame(
+                client,
+                &msg.payload,
+                state,
+                output,
+                catalog_output,
+                &mut outstanding_credits,
+                &mut emitted_on_conn,
+            ) {
+                FrameStep::Continue => {}
+                FrameStep::Complete => return true,
+                FrameStep::Disconnect => return false,
+            },
             MessageType::TapeEof => {
                 state.validator.abort_pending_replay();
                 if let Err(e) = output.flush() {
@@ -465,38 +568,33 @@ pub fn run_tcp_extractor(
     };
 
     while !state.saw_archive_end {
-        let mut client = if let Some(ref guard) = salvage_guard {
-            if SALVAGE_STOP_REQUESTED.load(Ordering::SeqCst) {
-                write_diagnostic(&format!(
-                    "neotape-extractor: warning: SALVAGE MODE stopped before archive_end (output is NOT fully verified): processed_frames={}",
-                    state.processed_frames
-                ));
-                break;
-            }
-            let (listener_ready, wake_ready) =
-                poll_two_readable(listener.raw_fd(), guard.read_fd.as_raw_fd())?;
-            if wake_ready || SALVAGE_STOP_REQUESTED.load(Ordering::SeqCst) {
-                write_diagnostic(&format!(
-                    "neotape-extractor: warning: SALVAGE MODE stopped before archive_end (output is NOT fully verified): processed_frames={}",
-                    state.processed_frames
-                ));
-                break;
-            }
-            if !listener_ready {
-                continue;
-            }
-            listener.accept()?
-        } else {
-            listener.accept()?
+        let Some(mut client) =
+            accept_reader_or_salvage_stop(&listener, salvage_guard.as_ref(), state.processed_frames)?
+        else {
+            break;
         };
         if state.debug {
             write_diagnostic("neotape-extractor: accepted reader connection");
         }
-        let complete = serve_reader_client(&mut client, &mut state, &mut *output, &mut catalog_output);
+        let salvage_wake_fd = salvage_guard.as_ref().map(|g| g.read_fd.as_raw_fd());
+        let complete = serve_reader_client(
+            &mut client,
+            &mut state,
+            &mut *output,
+            &mut catalog_output,
+            salvage_wake_fd,
+        );
         if let Some(fatal) = state.fatal_error {
             return Err(ExtractorError::Validation(fatal));
         }
         if complete {
+            break;
+        }
+        if salvage_guard.is_some() && SALVAGE_STOP_REQUESTED.load(Ordering::SeqCst) {
+            write_diagnostic(&format!(
+                "neotape-extractor: warning: SALVAGE MODE stopped before archive_end (output is NOT fully verified): processed_frames={}",
+                state.processed_frames
+            ));
             break;
         }
         write_diagnostic(&format!(
@@ -509,6 +607,11 @@ pub fn run_tcp_extractor(
         cat.flush()?;
     }
     output.flush()?;
+    if opts.salvage && !state.saw_archive_end && state.processed_frames == 0 {
+        return Err(ExtractorError::Validation(
+            "salvage mode recovered no valid NeoTape frames".to_owned(),
+        ));
+    }
     Ok(ExtractorSummary {
         processed_frames: state.processed_frames,
         reached_archive_end: state.saw_archive_end,

@@ -116,57 +116,117 @@ pub fn parse_size_arg(text: &str, name: &str, min: u64, max: u64) -> Result<u64,
     parse_byte_size(text, name, min, max).map_err(|e| e.to_string())
 }
 
+enum AtomicOutputInner {
+    Stdout(BufWriter<io::StdoutLock<'static>>),
+    Direct(BufWriter<File>),
+    Atomic {
+        writer: BufWriter<File>,
+        temp_path: PathBuf,
+        final_path: PathBuf,
+    },
+}
+
 /// Output writer that publishes regular files atomically via a sibling temp file + rename
 /// (preventing truncated outputs on error and avoiding in-place self-truncation such as `-p X -o X`).
 pub struct AtomicOutputWriter {
-    inner: Option<BufWriter<Box<dyn Write>>>,
-    temp_path: Option<PathBuf>,
-    final_path: Option<PathBuf>,
+    inner: Option<AtomicOutputInner>,
 }
 
 impl std::fmt::Debug for AtomicOutputWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AtomicOutputWriter")
-            .field("temp_path", &self.temp_path)
-            .field("final_path", &self.final_path)
-            .finish_non_exhaustive()
+        match &self.inner {
+            Some(AtomicOutputInner::Stdout(_)) => f.write_str("AtomicOutputWriter(Stdout)"),
+            Some(AtomicOutputInner::Direct(_)) => f.write_str("AtomicOutputWriter(Direct)"),
+            Some(AtomicOutputInner::Atomic {
+                temp_path,
+                final_path,
+                ..
+            }) => f
+                .debug_struct("AtomicOutputWriter")
+                .field("temp_path", temp_path)
+                .field("final_path", final_path)
+                .finish_non_exhaustive(),
+            None => f.write_str("AtomicOutputWriter(Closed)"),
+        }
     }
 }
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Follow a symlink chain to its final target path even when the ultimate target does not
+/// exist yet, preserving the symlink itself while publishing atomically in the target's directory.
+fn resolve_dangling_symlink_target(path: &Path) -> io::Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&current)?;
+                current = if link.is_absolute() {
+                    link
+                } else {
+                    current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map_or(link.clone(), |parent| parent.join(&link))
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("too many symbolic links while resolving {}", path.display()),
+    ))
+}
+
 impl AtomicOutputWriter {
     /// Open stdout (`None` or `"-"`), a non-regular device directly, or a sibling temp file
     /// that will be atomically renamed to `path` on [`Self::finish`].
+    ///
+    /// Symlinks to regular files (including dangling symlinks) are followed so the symlink
+    /// itself is preserved and the target is replaced atomically without leaving stale tail bytes.
     pub fn open(path: Option<&Path>) -> io::Result<Self> {
         let Some(dest) = path.filter(|p| p.as_os_str() != "-") else {
             return Ok(Self {
-                inner: Some(BufWriter::with_capacity(
+                inner: Some(AtomicOutputInner::Stdout(BufWriter::with_capacity(
                     256 * 1024,
-                    Box::new(io::stdout().lock()),
-                )),
-                temp_path: None,
-                final_path: None,
+                    io::stdout().lock(),
+                ))),
             });
         };
 
-        // Write directly to non-regular destinations (for example /dev/null or a FIFO).
-        if let Ok(meta) = fs::symlink_metadata(dest)
-            && !meta.is_file()
-        {
-            let file = OpenOptions::new().write(true).open(dest)?;
-            return Ok(Self {
-                inner: Some(BufWriter::with_capacity(256 * 1024, Box::new(file))),
-                temp_path: None,
-                final_path: None,
-            });
-        }
+        let final_path = match fs::metadata(dest) {
+            Ok(meta) if !meta.is_file() => {
+                // Non-regular destination (e.g. /dev/null or a FIFO); open directly.
+                let file = OpenOptions::new().write(true).open(dest)?;
+                return Ok(Self {
+                    inner: Some(AtomicOutputInner::Direct(BufWriter::with_capacity(
+                        256 * 1024,
+                        file,
+                    ))),
+                });
+            }
+            Ok(_) => {
+                if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                    fs::canonicalize(dest)?
+                } else {
+                    dest.to_path_buf()
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                resolve_dangling_symlink_target(dest)?
+            }
+            Err(e) => return Err(e),
+        };
 
-        let parent = dest
+        let parent = final_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let file_name = dest
+        let file_name = final_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("neotape");
@@ -178,9 +238,11 @@ impl AtomicOutputWriter {
             match OpenOptions::new().write(true).create_new(true).open(&tmp) {
                 Ok(file) => {
                     return Ok(Self {
-                        inner: Some(BufWriter::with_capacity(256 * 1024, Box::new(file))),
-                        temp_path: Some(tmp),
-                        final_path: Some(dest.to_path_buf()),
+                        inner: Some(AtomicOutputInner::Atomic {
+                            writer: BufWriter::with_capacity(256 * 1024, file),
+                            temp_path: tmp,
+                            final_path,
+                        }),
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
@@ -191,43 +253,69 @@ impl AtomicOutputWriter {
         }
     }
 
-    /// Flush buffered bytes and atomically rename the temporary file to its destination.
+    /// Flush buffered bytes, `fsync`, and atomically rename the temporary file to its destination.
     pub fn finish(mut self) -> io::Result<()> {
-        if let Some(mut w) = self.inner.take() {
-            w.flush()?;
-        }
-        if let (Some(tmp), Some(dest)) = (self.temp_path.take(), self.final_path.take()) {
-            // Best-effort fsync before publish so power loss does not yield a 0-byte renamed file.
-            if let Ok(f) = File::open(&tmp) {
-                let _ = f.sync_all();
+        match self.inner.take() {
+            None => Ok(()),
+            Some(AtomicOutputInner::Stdout(mut w)) => w.flush(),
+            Some(AtomicOutputInner::Direct(mut w)) => w.flush(),
+            Some(AtomicOutputInner::Atomic {
+                writer,
+                temp_path,
+                final_path,
+            }) => {
+                let file = match writer.into_inner() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let err = e.into_error();
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = file.sync_all() {
+                    drop(file);
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(err);
+                }
+                drop(file);
+                if let Err(err) = fs::rename(&temp_path, &final_path) {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(err);
+                }
+                Ok(())
             }
-            if let Err(err) = fs::rename(&tmp, &dest) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
         }
-        Ok(())
     }
 }
 
 impl Write for AtomicOutputWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner
-            .as_mut()
-            .expect("writer open")
-            .write(buf)
+        match self.inner.as_mut().expect("writer open") {
+            AtomicOutputInner::Stdout(w) => w.write(buf),
+            AtomicOutputInner::Direct(w) | AtomicOutputInner::Atomic { writer: w, .. } => {
+                w.write(buf)
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.as_mut().expect("writer open").flush()
+        match self.inner.as_mut().expect("writer open") {
+            AtomicOutputInner::Stdout(w) => w.flush(),
+            AtomicOutputInner::Direct(w) | AtomicOutputInner::Atomic { writer: w, .. } => {
+                w.flush()
+            }
+        }
     }
 }
 
 impl Drop for AtomicOutputWriter {
     fn drop(&mut self) {
-        self.inner = None;
-        if let Some(tmp) = self.temp_path.take() {
-            let _ = fs::remove_file(tmp);
+        if let Some(AtomicOutputInner::Atomic {
+            writer, temp_path, ..
+        }) = self.inner.take()
+        {
+            drop(writer);
+            let _ = fs::remove_file(temp_path);
         }
     }
 }

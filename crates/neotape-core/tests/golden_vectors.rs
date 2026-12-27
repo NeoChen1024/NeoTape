@@ -2,7 +2,7 @@
 //!
 //! All expected digests, 512-byte frame records, and Ed25519 signatures under
 //! `tests/vectors/golden/` are generated independently by `tests/vectors/gen_vectors.py`
-//! using system `b3sum` and out-of-tree `3rdparty/signify`.
+//! using system `b3sum` and OpenBSD `signify`.
 
 use std::fs;
 use std::path::{Path, PathBuf};

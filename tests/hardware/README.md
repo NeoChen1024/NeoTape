@@ -41,7 +41,7 @@ single-cartridge overwrite or operator-prompted multi-cartridge swaps
 # Cross-host TCP with multi-cartridge swaps:
 python3 tests/hardware/run_lto5.py \
   --device /dev/nst0 --root RUN_DIR --repo . \
-  --tape-host TAPE_HOST --tape-bin-dir '$HOME/vcs/NeoTape/target/release' \
+  --tape-host TAPE_HOST --tape-bin-dir /path/to/remote/target/release \
   --listen-host DATA_HOST_IP --prompt-cartridge
 ```
 
@@ -69,9 +69,8 @@ Each run performs these checks:
 ## 3. Audit the Run
 
 Run `audit_run.py RUN_DIRECTORY` after `run_lto5.py` completes to cross-check
-producer ACKs (`archiver.log`), 1-based readback sequences (`v*-read.log` or
-captured `records.tsv`), suppressed replays (`extractor.log`), and the source
-comparison result.
+producer ACKs (`archiver.log`), 1-based readback sequences (`v*-read.log`),
+suppressed replays (`extractor.log`), and the source comparison result.
 
 ## 4. Physical Tape `--resume` & C99 Rescue Smoke Test
 
@@ -84,13 +83,12 @@ the live-compiled C99 `neotape_rescue` read directly from `/dev/nst0`:
 ```sh
 python3 tests/hardware/test_tape_resume.py \
   --device /dev/nst0 --repo . \
-  --tape-host TAPE_HOST --listen-host DATA_HOST_IP
+  --tape-host TAPE_HOST --tape-bin-dir /path/to/remote/target/release \
+  --listen-host DATA_HOST_IP
 ```
 
-## 5. Additional Fault & Filesystem Scripts
+## 5. Additional Filesystem Scripts
 
-- `replay_cases.py REPO CASE_DIR [--bin-dir DIR] [--verify-key PUB]`: checks
-  baseline restore and fault rejections against signed spool fixtures.
 - `spool_enospc.sh BIN_DIR`: requires `sudo` for small tmpfs mounts verifying
   exit status `3` and crash-tail partial-record recovery.
 - `spool_fat_iso.sh BIN_DIR`: requires `sudo`, `mkfs.fat`, and `xorriso` to

@@ -1,5 +1,5 @@
 //! Spool directory backend (`docs/spec/06-spool-dir.md`): 8.3 `NTnnnnnn.NTS` grammar,
-//! atomic `.TMP` commit, partial-record recovery, and virtual tape reader/writer.
+//! direct `.NTS` writes with partial-record recovery, and virtual tape reader/writer.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

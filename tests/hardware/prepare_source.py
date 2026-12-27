@@ -198,23 +198,31 @@ def repack_plan_v1(base_plan_path, out_plan_path, smoke_paths, small_mib, slice_
     if not directives or directives[0] != b"/neotape-plan/1":
         raise RuntimeError("base.plan missing /neotape-plan/1 version header")
 
-    front, back = [], []
-    front_paths = set()
+    # Group each hardlink immediately after its target so repacking never splits
+    # a hardlink from its target across a slice boundary.
+    hardlinks_by_target = {}
+    primary_entries = []
     for fields, subs in entries:
+        if fields[2] == b"h":
+            target = next((s[len(b"/link/") :] for s in subs if s.startswith(b"/link/")), None)
+            if target is None:
+                raise RuntimeError(f"hardlink missing /link/ sub-record: {fields[13]!r}")
+            hardlinks_by_target.setdefault(target, []).append((fields, subs))
+        else:
+            primary_entries.append((fields, subs))
+
+    front, back = [], []
+    for fields, subs in primary_entries:
         kind = fields[2]
         path_bytes = fields[13]
-        if kind == b"h":
-            target = next((s[len(b"/link/") :] for s in subs if s.startswith(b"/link/")), None)
-            if target in front_paths:
-                front.append((fields, subs))
-                front_paths.add(path_bytes)
-            else:
-                back.append((fields, subs))
-        elif kind != b"f" or path_bytes.removeprefix(b"./") in smoke_paths:
-            front.append((fields, subs))
-            front_paths.add(path_bytes)
+        group = [(fields, subs)] + hardlinks_by_target.pop(path_bytes, [])
+        if kind != b"f" or path_bytes.removeprefix(b"./") in smoke_paths:
+            front.extend(group)
         else:
-            back.append((fields, subs))
+            back.extend(group)
+    if hardlinks_by_target:
+        orphan = next(iter(hardlinks_by_target))
+        raise RuntimeError(f"hardlink target not found in plan: {orphan!r}")
 
     output = bytearray()
     for d in directives:

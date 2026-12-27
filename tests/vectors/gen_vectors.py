@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Independent reference vector generator for NeoTape v1 and PAX Encoding Profile.
 
-Uses system `b3sum` for BLAKE3 digests, bundled `3rdparty/signify` (built out-of-tree)
-for OpenBSD signify Ed25519 signatures, and `struct.pack` for exact 512-byte Frame
-Header serialization. Never invokes Rust code under test.
+Uses system `b3sum` for BLAKE3 digests, OpenBSD `signify` (`signify-openbsd`)
+for Ed25519 signatures, and `struct.pack` for exact 512-byte Frame Header
+serialization. Never invokes Rust code under test.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def load_signify_pub(path: pathlib.Path) -> tuple[bytes, bytes]:
 
 
 def signify_sign_raw(signify_bin: pathlib.Path, sec_path: pathlib.Path, message: bytes) -> bytes:
-    """Return 72 bytes: 8-byte key_id || 64-byte Ed25519 signature via 3rdparty/signify."""
+    """Return 72 bytes: 8-byte key_id || 64-byte Ed25519 signature via OpenBSD signify."""
     with tempfile.TemporaryDirectory() as td:
         msg_path = pathlib.Path(td) / "msg.bin"
         sig_path = pathlib.Path(td) / "msg.sig"
@@ -549,7 +549,7 @@ def generate_all(signify_bin: pathlib.Path | None) -> dict[str, bytes]:
     outputs["dep_raw_f1_content.bin"] = d1
     outputs["dep_raw_f2_end.bin"] = d2
 
-    # 4. Signed archive + 104B auth_response (produced by 3rdparty/signify)
+    # 4. Signed archive + 104B auth_response (produced by OpenBSD signify)
     auth_nonce = bytes(range(32))
     if signify_bin is not None:
         s1, slh1, sfh1 = build_frame(

@@ -206,8 +206,10 @@ For a resumed frame with `global_frame_seq_num > 1`, the check accepts:
 | Start of a volume | The volume number is 2 or more, and the medium is blank or starts with the interrupted copy of the first resumed frame. |
 
 For `global_frame_seq_num = 1` (restarting from the start of the archive), the
-check accepts EOD at BOT, or a position after a complete archive with another
-`archive_uid`, or after a non-NeoTape tape file.
+check requires EOD at the current tape position so later archives on the same
+cartridge are never silently overwritten. It accepts EOD at BOT, or EOD after a
+complete archive with another `archive_uid`, or EOD after a non-NeoTape tape
+file.
 
 If the archiver sends a slice boundary (`tape_eof`) before the first frame,
 `neotape-write --resume` discards it because the tape is already positioned at
@@ -356,8 +358,16 @@ neotape-read --spool ./in --connect unix:///tmp/extractor.sock
   Exception).
 - `-k, --verify-key <FILE.pub>` (repeatable), `--require-signed`.
 - `--salvage`: skip invalid records and relax sequence checks (output is
-  reported as not fully verified).
+  reported as not fully verified). If `archive_end` is missing or damaged, send
+  `SIGINT` or `SIGTERM` to flush recovered bytes and stop (a second signal
+  terminates immediately). `--salvage` exits with status `1` if zero valid
+  NeoTape frames are recovered without reaching `archive_end`.
 - `--debug`.
+
+If a wrong volume is loaded mid-restore (after at least one prior volume was
+accepted and before the new reader connection mutates validator state),
+`neotape-extractor` rejects only that reader connection with a warning and
+keeps listening for the correct volume.
 
 ### `neotape-read` Options
 
@@ -440,7 +450,10 @@ See [08-security.md](../spec/08-security.md) for the trust model.
 
 Every diagnostic line starts with the executable name. Default output reports
 lifecycle events, warnings, errors, and one completion summary per process.
-Connection-local protocol details require `--debug`.
+`mt-pax` and `neotape-archiver` include `warnings=<N> skipped=<M>` in their
+completion summary when non-fatal source warnings occur (for example missing
+planned files when `--strict` is not set). Connection-local protocol details
+require `--debug`.
 
 Frame counters use explicit names:
 

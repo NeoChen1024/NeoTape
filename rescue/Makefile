@@ -53,39 +53,50 @@ BASE_OBJS := neotape_rescue.o blake3.o blake3_dispatch.o blake3_portable.o
 ALL_OBJS := $(BASE_OBJS) $(SIMD_OBJS)
 BLAKE3_HDRS := $(BLAKE3_DIR)/blake3.h $(BLAKE3_DIR)/blake3_impl.h
 
+# Invalidate stale objects whenever CC, CFLAGS, PORTABLE, or THREADS changes
+# (even across rapid rebuilds within the same filesystem timestamp tick).
+BUILD_FLAGS_FILE := .build-flags
+BUILD_FLAGS_SIG := $(CC)|$(COMMON_FLAGS)|$(THREAD_LDFLAGS)
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+_SYNC_FLAGS := $(shell printf '%s\n' '$(BUILD_FLAGS_SIG)' | cmp -s - $(BUILD_FLAGS_FILE) 2>/dev/null || { rm -f neotape_rescue *.o; printf '%s\n' '$(BUILD_FLAGS_SIG)' > $(BUILD_FLAGS_FILE); })
+endif
+
 .PHONY: all clean
 
 all: neotape_rescue
 
+$(BUILD_FLAGS_FILE):
+	printf '%s\n' '$(BUILD_FLAGS_SIG)' > $@
+
 neotape_rescue: $(ALL_OBJS)
 	$(CC) $(COMMON_FLAGS) $(ALL_OBJS) -o $@ $(THREAD_LDFLAGS)
 
-neotape_rescue.o: neotape_rescue.c $(BLAKE3_DIR)/blake3.h
+neotape_rescue.o: neotape_rescue.c $(BLAKE3_DIR)/blake3.h $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -c $< -o $@
 
-blake3.o: $(BLAKE3_DIR)/blake3.c $(BLAKE3_HDRS)
+blake3.o: $(BLAKE3_DIR)/blake3.c $(BLAKE3_HDRS) $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -c $< -o $@
 
-blake3_dispatch.o: $(BLAKE3_DIR)/blake3_dispatch.c $(BLAKE3_HDRS)
+blake3_dispatch.o: $(BLAKE3_DIR)/blake3_dispatch.c $(BLAKE3_HDRS) $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -c $< -o $@
 
-blake3_portable.o: $(BLAKE3_DIR)/blake3_portable.c $(BLAKE3_HDRS)
+blake3_portable.o: $(BLAKE3_DIR)/blake3_portable.c $(BLAKE3_HDRS) $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -c $< -o $@
 
-blake3_sse2.o: $(BLAKE3_DIR)/blake3_sse2.c $(BLAKE3_HDRS)
+blake3_sse2.o: $(BLAKE3_DIR)/blake3_sse2.c $(BLAKE3_HDRS) $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -msse2 -c $< -o $@
 
-blake3_sse41.o: $(BLAKE3_DIR)/blake3_sse41.c $(BLAKE3_HDRS)
+blake3_sse41.o: $(BLAKE3_DIR)/blake3_sse41.c $(BLAKE3_HDRS) $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -msse4.1 -c $< -o $@
 
-blake3_avx2.o: $(BLAKE3_DIR)/blake3_avx2.c $(BLAKE3_HDRS)
+blake3_avx2.o: $(BLAKE3_DIR)/blake3_avx2.c $(BLAKE3_HDRS) $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -mavx2 -c $< -o $@
 
-blake3_avx512.o: $(BLAKE3_DIR)/blake3_avx512.c $(BLAKE3_HDRS)
+blake3_avx512.o: $(BLAKE3_DIR)/blake3_avx512.c $(BLAKE3_HDRS) $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -mavx512f -mavx512vl -c $< -o $@
 
-blake3_neon.o: $(BLAKE3_DIR)/blake3_neon.c $(BLAKE3_HDRS)
+blake3_neon.o: $(BLAKE3_DIR)/blake3_neon.c $(BLAKE3_HDRS) $(BUILD_FLAGS_FILE)
 	$(CC) $(COMMON_FLAGS) -c $< -o $@
 
 clean:
-	rm -f neotape_rescue *.o
+	rm -f neotape_rescue *.o $(BUILD_FLAGS_FILE)
