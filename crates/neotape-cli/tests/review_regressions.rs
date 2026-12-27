@@ -831,7 +831,10 @@ fn c99_rescue_buffer_size_bounds_rss_for_short_frames_in_large_blocks() {
     let mut all_recs = Vec::new();
     for s in 1..=32u64 {
         fb.begin_content_slice(s).unwrap();
-        assert!(fb.feed(&[0x42u8; 100]).unwrap().is_empty());
+        // Slice 1 emits 1 MiB so the 64 KiB stdout pipe fills and blocks the writer thread;
+        // slices 2..=32 emit 100 bytes each inside 8 MiB records to exercise alloc_size capping.
+        let slice_len = if s == 1 { 1024 * 1024 } else { 100 };
+        assert!(fb.feed(&vec![0x42u8; slice_len]).unwrap().is_empty());
         all_recs.extend_from_slice(&fb.finish_stream().unwrap().record);
     }
     all_recs.extend_from_slice(&fb.build_archive_end().unwrap().record);
@@ -846,7 +849,7 @@ fn c99_rescue_buffer_size_bounds_rss_for_short_frames_in_large_blocks() {
         .unwrap();
     let pid = child.id();
     thread::sleep(Duration::from_millis(350));
-    let rss_kib = proc_vm_rss_kib(pid).unwrap_or(0);
+    let rss_kib = proc_vm_rss_kib(pid).expect("rescue exited before the RSS sample");
     let mut drained = Vec::new();
     child
         .stdout
@@ -861,7 +864,7 @@ fn c99_rescue_buffer_size_bounds_rss_for_short_frames_in_large_blocks() {
         "J4 run failed:\n{}",
         String::from_utf8_lossy(&res.stderr)
     );
-    assert_eq!(drained.len(), 3200);
+    assert_eq!(drained.len(), 1024 * 1024 + 3100);
     assert!(
         rss_kib < 96 * 1024,
         "J4 RSS exceeded bound under -B 2M: {rss_kib} KiB (256 MiB archive queued?)"
@@ -893,38 +896,42 @@ fn rescue_makefile_switches_portable_and_threads_cleanly_without_stale_objects()
         "THREADS=0 binary still references pthread_create"
     );
 
-    // 2. Simulate compiler lacking -mavx512f failing mid-build, then fallback without make clean.
-    let fake_cc = tmp.path().join("no-avx512-cc.sh");
-    fs::write(
-        &fake_cc,
-        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-mavx512f\" ] && exit 1; done\nexec cc \"$@\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
+    // 2. On x86_64, simulate a compiler lacking -mavx512f failing mid-build, then fallback
+    //    without `make clean`.
+    #[cfg(target_arch = "x86_64")]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_cc, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let failed = Command::new("make")
-        .current_dir(&bundle_dir)
-        .arg(format!("CC={}", fake_cc.display()))
-        .arg("CFLAGS=-O2 -Werror")
-        .output()
+        let fake_cc = tmp.path().join("no-avx512-cc.sh");
+        fs::write(
+            &fake_cc,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-mavx512f\" ] && exit 1; done\nexec cc \"$@\"\n",
+        )
         .unwrap();
-    assert_ne!(failed.status.code(), Some(0), "expected fake_cc AVX-512 failure");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_cc, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let failed = Command::new("make")
+            .current_dir(&bundle_dir)
+            .arg(format!("CC={}", fake_cc.display()))
+            .arg("CFLAGS=-O2 -Werror")
+            .output()
+            .unwrap();
+        assert_ne!(failed.status.code(), Some(0), "expected fake_cc AVX-512 failure");
 
-    let fallback = Command::new("make")
-        .current_dir(&bundle_dir)
-        .arg(format!("CC={}", fake_cc.display()))
-        .args(["PORTABLE=1", "THREADS=0", "CFLAGS=-O2 -Werror"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        fallback.status.code(),
-        Some(0),
-        "fallback after failed SIMD build failed:\n{}",
-        String::from_utf8_lossy(&fallback.stderr)
-    );
+        let fallback = Command::new("make")
+            .current_dir(&bundle_dir)
+            .arg(format!("CC={}", fake_cc.display()))
+            .args(["PORTABLE=1", "THREADS=0", "CFLAGS=-O2 -Werror"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            fallback.status.code(),
+            Some(0),
+            "fallback after failed SIMD build failed:\n{}",
+            String::from_utf8_lossy(&fallback.stderr)
+        );
+    }
 }
 
 #[test]

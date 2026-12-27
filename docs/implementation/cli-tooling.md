@@ -450,10 +450,10 @@ See [08-security.md](../spec/08-security.md) for the trust model.
 
 Every diagnostic line starts with the executable name. Default output reports
 lifecycle events, warnings, errors, and one completion summary per process.
-`mt-pax` and `neotape-archiver` include `warnings=<N> skipped=<M>` in their
-completion summary when non-fatal source warnings occur (for example missing
-planned files when `--strict` is not set). Connection-local protocol details
-require `--debug`.
+`mt-pax` and `neotape-archiver` always report `warnings=<N> skipped=<M>` in
+their completion summary (non-zero when non-fatal source warnings occur, such
+as missing planned files when `--strict` is not set). Connection-local protocol
+details require `--debug`.
 
 Frame counters use explicit names:
 

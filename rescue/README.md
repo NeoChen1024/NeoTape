@@ -7,8 +7,8 @@ bytes to stdout.
 
 ## Build
 
-On a host with `make` and a C99 compiler, run `make` in the extracted bundle
-directory or in `rescue/`:
+On a host with GNU `make` and a C99 compiler, run `make` in the extracted
+bundle directory or in `rescue/`:
 
 ```sh
 make
@@ -20,14 +20,15 @@ By default, `make` enables runtime-dispatched BLAKE3 C SIMD intrinsics
 with high-speed LTO drives.
 
 To build without SIMD or without `pthreads`, pass `PORTABLE=1` and/or
-`THREADS=0` (run `make clean` first if switching options on non-GNU `make`):
+`THREADS=0`:
 
 ```sh
-make clean && make PORTABLE=1 THREADS=0
+make PORTABLE=1 THREADS=0
 ```
 
-If `make` is not available, compile a portable single-threaded binary directly
-with one offline command from the extracted bundle directory:
+This `Makefile` requires GNU `make`. If GNU `make` is not available, compile a
+portable single-threaded binary directly with one offline command from the
+extracted bundle directory:
 
 ```sh
 cc -O2 -std=c99 -Iblake3 -DNEOTAPE_RESCUE_NO_THREADS \
