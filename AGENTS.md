@@ -1,24 +1,22 @@
 # NeoTape — Agent guide
 
-NeoTape is an LTO-oriented, multi-volume backup container.
-
-> **Rewrite transition (`rust-rewrite` branch)**: `docs/spec/` defines the
-> revised `header_version = 1` format and Plan v1 specification targeted by the
-> pure-Rust workspace under `crates/` (plus the planned standalone C99 rescue
-> extractor under `rescue/`). The legacy C++20 sources under `src/` and
-> `include/` implement the pre-rewrite layout (tagged `cpp-legacy` on `master`)
-> and remain in tree temporarily until cutover.
+NeoTape is a pure-Rust, LTO-oriented multi-volume backup container with a
+standalone C99 disaster-recovery extractor under `rescue/`.
 
 ## Sources of truth
 
 - [Documentation index](docs/README.md): routes format/protocol questions to
   `docs/spec/` and implementation questions to `docs/implementation/`.
-- [CLI reference](docs/implementation/cli-tooling.md): usage and workflows;
-  executable `--help` lists the implemented options.
-- [Pax architecture](docs/implementation/mt-pax-architecture.md): pipeline ownership.
-- [Path handling](docs/implementation/path-pitfalls.md): pathname preservation.
-- [Streaming boundaries](docs/implementation/streaming-boundaries.md): shared media,
-  writer sessions, and positioning constraints.
+- [Build system notes](docs/implementation/build-system.md): workspace crate
+  layout, Cargo commands, and C99 rescue bundle builds.
+- [CLI reference](docs/implementation/cli-tooling.md): options, exit codes, and
+  operator workflows; executable `--help` lists the implemented options.
+- [Pax architecture](docs/implementation/mt-pax-architecture.md): pipeline
+  thread ownership and memory bounds.
+- [Path handling](docs/implementation/path-pitfalls.md): opaque pathname
+  preservation.
+- [Streaming boundaries](docs/implementation/streaming-boundaries.md): media,
+  writer session, and positioning boundaries.
 
 Keep this guide about engineering workflow. Update the owning document when a
 rule changes; link to it instead of duplicating specs, CLI tables, defaults,
@@ -27,57 +25,65 @@ thread diagrams, or lifecycle descriptions here. Historical notes are not specs.
 ## Build and verification
 
 ```sh
-cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+make -C rescue && make -C rescue clean
+python3 tests/vectors/gen_vectors.py --check
 ```
 
-Build products belong under `build/<preset>/`; release builds omit tests.
-See [build notes](docs/implementation/cmake-build-system.md) for dependencies.
-Configure dev before using clangd; `.clangd` owns its compilation database and
-toolchain configuration.
+Release binaries live under `target/release/`. Use `cargo build --release
+--workspace` before streaming to physical tape drives.
 
-## Code navigation and conventions
+## Workspace layout and conventions
 
-- Shared APIs live in `include/neotape/`, implementations in `src/`.
-  CLI entry points are `src/*_cmd.cpp` and `src/mt-pax.cpp`.
-  Integration process/fixture helpers live in `tests/support/`.
-- Define file-internal functions before their callers; avoid forward declarations.
-- Use `getopt_long`, short aliases for long options, and `optind` for positionals.
-  Use common numeric parsers with explicit destination/range limits.
-- Prefer local `using` declarations and namespace aliases for repeated names.
-- Comments should explain intent, invariants, or non-obvious control flow,
-  not narrate individual statements.
+- `crates/neotape-core/`: safe Rust (`unsafe_code = "deny"`), zero OS/socket/
+  tape dependencies. Owns `format`, `signature`, `validate`, `protocol`,
+  `plan`, `resume`, and `common`.
+- `crates/neotape-media/`: Linux `st` `ioctl` wrappers, `MediaDevice`,
+  `LinuxTapeDevice`, `SpoolReader`/`SpoolWriter`, `NullDevice`, and TCP/UDS
+  sockets. Isolate `unsafe` FFI calls here with `#[expect(unsafe_code)]` and a
+  `// SAFETY:` comment.
+- `crates/neotape-pax/`: pure-Rust POSIX PAX encoder (`pax_codec`), opaque
+  `OsStr` path rules (`source_spec`), filesystem scanner (`walker`), parallel
+  slice packer (`planner`), and 5-role pipeline (`pipeline`).
+- `crates/neotape-session/`: `FrameBuilder`, `VolumeServer`, `writer`,
+  `extractor`, `CatalogReader`, and stderr `progress`.
+- `crates/neotape-cli/`: 11 binaries parsed with `clap` (`OsString` for paths,
+  unified exit codes `0`/`1`/`2`/`3`).
+- `rescue/`: standalone C99 `neotape_rescue.c` using `3rdparty/BLAKE3/c/`
+  portable C sources only. Keep it free of Cargo/Rust or non-POSIX
+  dependencies.
+- Comments explain intent, invariants, or non-obvious control flow, not the
+  next statement.
 
 ## Code sharing
 
-- Search existing APIs before adding parsers, codecs, I/O, progress, or test helpers.
-- Share mechanisms with identical semantics; keep caller policy separate.
-  Tape record I/O is not byte-stream I/O. Do not merge them merely because
-  their syscall loops look similar.
-- Put shared logic in its owning domain module; use common for small,
-  domain-independent utilities, not as a catch-all.
+- Search existing crate APIs before adding parsers, codecs, I/O, progress, or
+  test helpers.
+- Share mechanisms with identical semantics; keep caller policy separate. Tape
+  record I/O is not byte-stream I/O. Do not merge them because their syscall
+  loops look similar.
+- Put shared logic in its owning crate; keep `neotape-core::common` for small,
+  domain-independent utilities rather than a catch-all.
 - Migrate applicable callers when extracting shared logic; avoid parallel old
   and new implementations of the same rule.
-- Prefer concrete helpers over speculative frameworks or boolean-heavy wrappers.
-  Preserve needed media-positioning capabilities when narrowing streaming APIs.
-- Header layout/parsing/hashing belongs to `format.hpp` /
-  `neotape_format.cpp`; do not add another codec or revive codegen without
-  an actual independent layout requirement.
+- Header layout, parsing, and BLAKE3 hashing belong to
+  `neotape_core::format`; do not add another Rust codec. Keep
+  `rescue/neotape_rescue.c` independently verified against the golden vectors and
+  Rust outputs.
 
 ## Tests
 
 - Verify external contracts, data integrity, failure behavior, and resource
   bounds, not incidental internal structure or diagnostic formatting.
 - Fixed on-media/wire values and byte offsets are compatibility contracts:
-  retain independent checks, not just encoder/decoder round trips.
-- Expected results must not be produced solely by the implementation under test.
-  Use source data, independent vectors, or interoperability checks.
+  retain independent checks (`tests/vectors/gen_vectors.py`, `b3sum`, C99
+  `neotape_rescue`, `bsdtar`, and GNU `tar`), not only encoder/decoder round
+  trips.
+- Expected results must not come solely from the implementation under test.
 - A regression test must trigger the condition it claims to cover and identify
   the failure it detects.
-- Use native Catch2 assertions and independently runnable behavioral cases.
-  Share fixture mechanics, not another assertion framework; keep important
-  capacity, fault, and expected-exit parameters visible at the call site.
-- Concurrent tests need deadlines and failure cleanup. Sleeps do not establish
-  synchronization; use process isolation for cases that may deadlock permanently.
-- Do not claim spool/null tests verify physical tape semantics.
+- Concurrent tests need deadlines and cleanup (`ChildGuard` or bounded joins).
+  Do not rely on unbounded waits; use process isolation when a failure could
+  deadlock.
+- Do not claim spool or mock-device tests verify physical tape semantics.

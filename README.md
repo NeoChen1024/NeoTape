@@ -4,124 +4,128 @@
   <img src="NeoTape-256px.png" alt="NeoTape pixel art logo">
 </p>
 
-A multi-volume backup container for LTO tape drives, with tools to write,
-verify and restore it.
+NeoTape is a multi-volume backup container for LTO tape drives, with tools to
+write, verify, and restore archives.
 
 This is an early-stage, single-developer project. The on-media format is
-`header_version = 1`; it and the command-line interfaces may still change
-without backward compatibility.
+`header_version = 1`. The format and CLI interfaces can still change without
+backward compatibility.
 
-## The container format
+## Container Format
 
-NeoTape wraps a payload byte stream, normally a POSIX pax archive, in fixed-size
-tape records. It does not interpret the payload: the concatenated content bytes
-of an archive are exactly the stream that went in, so `bsdtar` reads a restored
-pax archive directly, and a `zfs send` or `btrfs send` stream would work the
-same way.
+NeoTape wraps a payload byte stream, typically a POSIX pax archive, in
+fixed-size tape records. NeoTape does not transform the payload bytes: the
+concatenated `ch_content` bytes match the original stream, so `bsdtar` or GNU
+`tar` reads a restored pax archive directly, and raw streams such as `zfs send`
+or `btrfs send` work the same way.
 
 ```text
-Archive                 one backup set, identified by archive_uuid
-  └─ Volume             one tape (or one spool directory)
-       └─ Slice         one tape file, closed by a filemark
-            └─ Channel  ch_content or ch_metadata
-                 └─ Frame   one tape record: 512-byte header + payload
+Archive                  one backup set, identified by 32-byte archive_uid
+  └─ Volume              one tape cartridge or one spool directory
+       ├─ ch_catalog     optional leading Plan v1 tape file (slice 0)
+       ├─ ch_content     one or more slices (1-based tape files closed by filemarks)
+       └─ archive_end    terminal summary frame (slices, content bytes, digest chain)
+            └─ Frame     one fixed-size tape record: 512-byte header + payload
 ```
 
-| Property | How the format provides it |
+| Property | Format mechanism |
 | --- | --- |
-| Integrity | Every frame carries a BLAKE3 hash over its whole record. |
-| Authenticity | Frames can be signed with Ed25519 using signify-compatible keys. |
-| Seeking | Slices are tape files, so the drive's own filemark search reaches any slice. |
-| Multiple volumes | Sequence numbers run across volumes. A record the drive did not confirm at end of tape is written again on the next volume, and readers drop the duplicate after checking it is identical. |
-| Catalog | A planned archive stores its file list at the start, so its contents can be listed without restoring. |
-| Recovery | A volume can begin with a plain tar holding the NeoTape sources, readable without NeoTape. |
+| Integrity | Every frame carries a single-pass BLAKE3 `frame_hash` covering its canonical record and volume index, plus a chained `archive_digest` in `archive_end`. |
+| Authenticity | Every frame can carry an Ed25519 signature using OpenBSD `signify`-compatible keys. Writers authenticate source servers before writing. |
+| Seeking | Each slice is a separate tape file, so hardware filemark seeks reach any slice directly. |
+| Multiple volumes | Sequence numbers run across volumes. Unconfirmed records at end-of-tape replay on the next volume, and readers verify and suppress duplicates. |
+| Catalog | A planned archive writes its Plan v1 file list as a leading `ch_catalog` stream before slice 1 so operators can list contents without restoring. |
+| Emergency recovery | A volume can begin with a plain POSIX pax tar (`RECOVERY.TAR`) containing the standalone C99 `neotape_rescue.c` extractor, portable BLAKE3 sources, and `docs/spec/`. |
 
-The hash and signature algorithms are fixed: one format, one way to read it.
-In-volume error correction is left to the drive, and parity across volumes is
-out of scope. The [specification](docs/spec/) is authoritative; start with the
+The hash and signature algorithms are fixed. In-volume error correction stays
+in the drive, and cross-volume parity is out of scope. The
+[specification](docs/spec/) is authoritative; start with
 [terminology](docs/spec/01-terminology.md) and the
 [frame header](docs/spec/02-frame-header.md).
 
-## How an archive is written and read
+## Writing and Reading an Archive
 
-Producing the stream and driving the tape are separate programs connected by a
-TCP or Unix-domain socket. The producer runs for the whole archive; a tape
-client runs once per volume and exits when the tape is full, so changing tapes
-is simply starting the next client.
+Stream production and tape I/O run as separate processes connected by a TCP or
+Unix-domain socket. The producer runs across the full archive. A writer or
+reader runs once per volume, so changing cartridges starts the next client.
 
 ```sh
-# Plan the slices, then serve the archive.
+# Generate a Plan v1 manifest, then serve the archive.
 neotape-plan -C /data -o home.plan photos docs
 neotape-archiver --listen unix:///run/neotape/home.sock --plan home.plan
 
-# One writer per tape. Exit status 3 means "insert the next tape and run again".
-neotape-write --source unix:///run/neotape/home.sock --target tape:/dev/nst0 --erase
+# Run one writer per tape. Exit status 3 means the volume is full; load the next tape.
+neotape-write --connect unix:///run/neotape/home.sock --tape /dev/nst0 --erase
 
-# Restore: one extractor for the archive, one reader per tape.
+# Restore: run one extractor for the archive and one reader per tape.
 neotape-extractor --listen unix:///run/neotape/restore.sock -o home.pax
 mt -f /dev/nst0 rewind
-neotape-read --source tape:/dev/nst0 --connect unix:///run/neotape/restore.sock
+neotape-read --tape /dev/nst0 --connect unix:///run/neotape/restore.sock
 ```
 
-Tools that read a tape start at its current position and never rewind it. A
-`spool:` directory can stand in for a tape everywhere, which is how the test
-suite exercises the full pipeline without hardware.
+Tape readers start at the current tape position and never rewind the drive.
+Replace `--tape DEV` with `--spool DIR` to use a spool directory anywhere a
+tape is accepted.
 
 ## Tools
 
-Programs are built into `build/<preset>/bin/`. Each one lists its options with
-`--help`; the linked sections describe behavior and workflows.
+Cargo builds all 11 executables into `target/debug/` or `target/release/`. Run
+any executable with `--help` to view its options.
 
 | Command | Description |
 | --- | --- |
-| [neotape-plan](docs/implementation/cli-tooling.md#planner) | Scan source trees and assign entries to slices ahead of time. |
-| [neotape-archiver](docs/implementation/cli-tooling.md#tcp-archive-pipeline) | Serve a pax archive of the sources as NeoTape frames, optionally signed. |
-| [neotape-raw-store](docs/implementation/cli-tooling.md#raw-byte-stream-store) | Serve an arbitrary byte stream from stdin as a single-slice archive. |
-| [neotape-write](docs/implementation/cli-tooling.md#tcp-archive-pipeline) | Write one volume to a tape or spool, verifying each frame first. |
-| [neotape-read](docs/implementation/cli-tooling.md#reader-tcp-client) | Read one volume and forward its records to an extractor. |
-| [neotape-extractor](docs/implementation/cli-tooling.md#extractor--reader-reading-pipeline) | Validate the frame stream and rebuild the payload; `--salvage` extracts around damage. |
-| [neotape-catalog](docs/implementation/cli-tooling.md#catalog-preview) | Show an archive's catalog, or a plan file, raw or as a listing. |
-| [neotape-inspect](docs/implementation/cli-tooling.md#inspect-tool) | Print every frame header of a volume and a compliance report. |
-| [neotape-scan](docs/implementation/cli-tooling.md#scan-tool) | List the archives present on a tape by reading the first frame of each tape file. |
-| [neotape-dump](docs/implementation/cli-tooling.md#dump-tool) | Copy raw tape records to a spool without any validation. |
-| [mt-pax](docs/implementation/cli-tooling.md#standalone-pax-writer) | Multi-threaded pax writer, usable on its own. |
+| [neotape-plan](docs/implementation/cli-tooling.md#planner) | Scan source trees and assign entries to 1-based Plan v1 slices. |
+| [neotape-archiver](docs/implementation/cli-tooling.md#tcp-archive-pipeline) | Serve a `payload_pax` archive as NeoTape frames, with optional catalog, signing, and resume checkpoints. |
+| [neotape-raw-store](docs/implementation/cli-tooling.md#raw-byte-stream-store) | Serve an arbitrary byte stream from stdin or a file as a single-slice `payload_raw` archive. |
+| [neotape-write](docs/implementation/cli-tooling.md#tcp-archive-pipeline) | Verify incoming frames and write one volume to `--tape`, `--spool`, or `--null`. |
+| [neotape-read](docs/implementation/cli-tooling.md#reader-tcp-client) | Read one volume from `--tape` or `--spool` and forward records to an extractor. |
+| [neotape-extractor](docs/implementation/cli-tooling.md#extractor--reader-reading-pipeline) | Validate frames across volumes and rebuild `ch_content`; `--salvage` extracts around damage. |
+| [neotape-catalog](docs/implementation/cli-tooling.md#catalog-preview) | Extract or format an archive's leading `ch_catalog` stream or a local Plan v1 file. |
+| [neotape-inspect](docs/implementation/cli-tooling.md#inspect-tool) | Display frame headers and a format compliance report for one volume. |
+| [neotape-scan](docs/implementation/cli-tooling.md#scan-tool) | List archives on a medium by reading the first frame of each tape file, or rebuild a `.resume` file. |
+| [neotape-dump](docs/implementation/cli-tooling.md#dump-tool) | Copy raw tape records and filemarks to a spool directory without parsing frames. |
+| [mt-pax](docs/implementation/cli-tooling.md#standalone-pax-writer) | Standalone multi-threaded POSIX pax writer using NeoTape's PAX encoding profile. |
 
-Frame signing and verification options are summarized under
-[Signing and verification](docs/implementation/cli-tooling.md#signing-and-verification).
-An interrupted plan-driven archive can be continued from the start of a slice;
-see [Resuming an interrupted archive](docs/implementation/cli-tooling.md#resuming-an-interrupted-archive).
+See [Signing and verification](docs/implementation/cli-tooling.md#signing-and-verification)
+for Ed25519 options and
+[Resuming an interrupted archive](docs/implementation/cli-tooling.md#resuming-an-interrupted-archive)
+for slice-level resume workflows.
 
 ## Building
 
-Requires a C++20 compiler with `<format>` (GCC 13+ or Clang 16+), CMake 3.24+,
-Ninja, libarchive, and Catch2 3 for the `dev` preset. BLAKE3 and signify are
-bundled as submodules.
+Requires a Rust toolchain supporting Edition 2024, plus a C99 compiler (`cc`) and
+`tar` for the standalone BOT rescue extractor (`rescue/`). Integration tests
+also use `bsdtar` and GNU `tar`.
 
 ```sh
 git submodule update --init --recursive
-cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev
+cargo build --release --workspace
+cargo test --workspace
 ```
 
-The `release` preset builds optimized programs without tests. See the
-[build notes](docs/implementation/cmake-build-system.md) for details and the
-[recovery bundle notes](docs/implementation/recovery-bundle.md) for the
-`bot_bundle` target.
+Build the standalone C99 rescue extractor or package a BOT recovery bundle:
+
+```sh
+make -C rescue
+rescue/build_bundle.sh output/bot.tar
+```
+
+See [build system notes](docs/implementation/build-system.md) and
+[recovery bundle notes](docs/implementation/recovery-bundle.md) for details.
 
 ## Documentation
 
-- [Documentation index](docs/README.md): where format rules and implementation
-  notes live.
+- [Documentation index](docs/README.md): map of specification and
+  implementation documents.
 - [Specification](docs/spec/): frame header, slices and channels, validation,
-  volume and spool layout, socket protocol, security, plan and catalog format.
-- [CLI reference](docs/implementation/cli-tooling.md): usage, workflows,
-  locators and output conventions.
-- [LTO behavior notes](docs/implementation/lto-behavior-notes.md) and the
+  volume and spool layout, socket protocol, security, and Plan v1 metadata.
+- [CLI reference](docs/implementation/cli-tooling.md): options, workflows,
+  exit codes, and output formats.
+- [LTO behavior notes](docs/implementation/lto-behavior-notes.md) and
   [LTO-5 regression report](docs/implementation/lto5-hardware-regression-2026-10-02.md):
-  what has been observed and verified on a physical drive.
-- [mt-pax architecture](docs/implementation/mt-pax-architecture.md): threads,
-  queues and memory bounds of the pax pipeline.
+  physical tape drive behavior and hardware tests.
+- [mt-pax architecture](docs/implementation/mt-pax-architecture.md): thread
+  roles, queues, and memory bounds of the Rust PAX pipeline.
 
 ## License
 
@@ -130,8 +134,8 @@ components retain their own licenses.
 
 ## Credits
 
-- [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) for the frame hash.
-- [signify](https://github.com/aperezdc/signify), the portable OpenBSD
-  `signify`, for Ed25519 signatures and key files.
-- [libarchive](https://www.libarchive.org/) for reading the filesystem and
-  writing pax.
+- [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) for frame hashing (pure Rust
+  crate in the workspace and portable C sources in `3rdparty/BLAKE3` for
+  `rescue/neotape_rescue.c`).
+- OpenBSD `signify` key and signature format, implemented in Rust via
+  `ed25519-dalek` and `bcrypt-pbkdf`.

@@ -1,7 +1,6 @@
 # Recovery Bundle Implementation
 
-Status: implemented in `rescue/` for the Rust rewrite (the legacy C++
-`bot_bundle` CMake target remains active until Phase 5 cutover).
+Status: implemented in `rescue/`.
 
 ## Strategy
 

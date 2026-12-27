@@ -13,6 +13,7 @@ import base64
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -944,18 +945,34 @@ def main() -> int:
     parser.add_argument(
         "--signify",
         type=pathlib.Path,
-        default=ROOT / "target" / "signify_build" / "signify",
-        help="Path to out-of-tree 3rdparty/signify executable.",
+        default=None,
+        help="Path to OpenBSD signify executable (defaults to target/signify_build/signify or PATH).",
     )
     args = parser.parse_args()
 
-    signify_bin = args.signify if args.signify.exists() else None
+    signify_bin: pathlib.Path | None = None
+    if args.signify is not None:
+        if args.signify.exists():
+            signify_bin = args.signify
+    else:
+        local_default = ROOT / "target" / "signify_build" / "signify"
+        if local_default.exists():
+            signify_bin = local_default
+        else:
+            found = shutil.which("signify-openbsd") or shutil.which("signify")
+            if found is not None:
+                signify_bin = pathlib.Path(found)
+
     if not args.check and signify_bin is None:
-        print(f"error: signify binary not found at {args.signify}", file=sys.stderr)
+        print(
+            "error: signify executable not found (pass --signify PATH or install signify-openbsd)",
+            file=sys.stderr,
+        )
         return 1
     if args.check and signify_bin is None:
+        checked = str(args.signify) if args.signify is not None else "target/signify_build/signify or PATH"
         print(
-            f"WARNING: signify binary not found at {args.signify}; signed golden vectors were not independently re-verified",
+            f"WARNING: signify binary not found at {checked}; signed golden vectors were not independently re-verified",
             file=sys.stderr,
         )
 

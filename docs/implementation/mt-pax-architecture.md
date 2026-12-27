@@ -1,211 +1,157 @@
-# mt-pax — Multi-threaded pax writer architecture
+# mt-pax — Multi-threaded PAX Writer Architecture
 
 ## Overview
 
-`mt-pax` is a multi-threaded Pax archive writer that parallelises file I/O
-for high-concurrency small-file workloads (e.g. ZFS).  It uses a
-channel-driven ordered pipeline with up to five distinct thread roles.
+`mt-pax` is a pure-Rust, multi-threaded POSIX PAX archive writer that
+parallelizes file I/O for high-concurrency small-file workloads (such as ZFS).
+It uses a bounded, channel-driven ordered pipeline with up to five thread roles
+and zero external archiving libraries.
 
-## Library Interface
+## Crate Interface
 
-The implementation lives in `src/neotape_pax_writer.cpp` and is exposed through
-`include/neotape/pax_writer.hpp`. `src/mt-pax.cpp` is a CLI wrapper that maps
-command-line output modes onto library callbacks.
+The implementation lives in `crates/neotape-pax/`:
 
-The library emits slice lifecycle events and pax byte chunks. Unplanned source
-walking emits one logical slice via `archive_read_disk` and resolves hardlinks
-across the walk with `archive_entry_linkresolver`. Planned mode consumes
-`neotape-plan` metadata incrementally through the shared `PlanReader` codec,
-honors `/chdir/<path>` directives, constructs every `archive_entry` directly
-from the frozen plan attributes without querying live filesystem metadata, and
-opens/closes slices according to the plan's slice numbers. The debug slice files
-written by the CLI contain raw pax payload bytes; only the final slice includes
-the pax End-of-Archive marker.
+- `pax_codec.rs`: deterministic USTAR and PAX extended-header encoder
+  implementing the NeoTape PAX Encoding Profile in
+  [Plan metadata](../spec/09-plan-metadata.md#neotape-pax-encoding-profile).
+- `source_spec.rs`: tar-compatible opaque `OsStr` path rules and kernel-matched
+  `-C` resolution.
+- `walker.rs`: POSIX `lstat`/`readdir` traversal, `O_NOFOLLOW | O_NONBLOCK |
+  O_NOCTTY` regular-file opening, and UID/GID name caching.
+- `planner.rs`: iterative BFS/DFS directory scanning, parallel `lstat`/BLAKE3
+  hashing, and 1-based slice packing (`neotape-plan`).
+- `pipeline.rs`: `write_pax`, `SliceDriver`, `ActiveSlicePipeline`,
+  `BoundedBuffer`, and `ResultStore`.
 
-Both input modes share the same `SlicePipeline` owner for ordered emission,
-cancellation, hashing and end markers. See [streaming
-boundaries](streaming-boundaries.md) for the shared I/O boundaries.
+`crates/neotape-cli/src/bin/mt-pax.rs` and `neotape-archiver.rs` both call
+`write_pax` with their own `PaxSink` implementations. Unplanned traversal emits
+one logical slice (`slice = 1`) and resolves hardlinks across the walk by
+`(dev, ino)`. Planned mode streams Plan v1 records through
+`neotape_core::plan::PlanReader`, honors `/chdir/<path>`, builds deterministic
+PAX headers directly from frozen plan fields without calling `lstat`, and opens
+or closes slices according to 1-based plan slice numbers. Only the final slice
+includes the 1024-byte tar End-of-Archive (EOA) trailer.
 
-## Thread types
+See [streaming boundaries](streaming-boundaries.md) for the shared I/O
+boundaries across crates.
 
-### 1. Walker thread (main thread)
+## Thread Roles
 
-**One instance.**  The original call stack — `main` → `parse_args` →
-`write_pax_archive` — performs the filesystem walk on the main thread.
+### 1. Driver / Walker Thread (caller thread)
 
-Responsibilities:
+One instance per `write_pax` call. Reads either Plan v1 entries or live
+filesystem entries and dispatches them into `ActiveSlicePipeline`:
 
-- Traverses source paths via `archive_read_disk`
-- Resolves hardlinks through `archive_entry_linkresolver`
-- Computes archive paths via `SourceSpec`
-- Dispatches each entry into the ordered pipeline through `PaxPipeline`:
-  | Entry type                  | Destination                             |
-  | --------------------------- | --------------------------------------- |
-  | Non-file (dir, symlink, …) | `order_queue` as `InlineBytes`         |
-  | Small file (< 4 MiB)       | `work_queue` + `order_queue` as `WorkerResult` |
-  | Large file (> 4 MiB)       | `order_queue` as `LargeEntry`           |
-  | Planned hardlink            | `order_queue` as `PlannedHardlink`      |
-- Non-file entries are serialised inline (the walker calls `serialize_entry`
-  itself) and enqueued as `InlineBytes`.
-- Small files: the walker first pushes a `WorkItem` onto `work_queue`, then
-  pushes a `WorkerResult` marker onto `order_queue`.
-- Large files: the walker pushes a `LargeEntry` directly onto `order_queue`.
-- Planned hardlinks: the plan reader pushes the entry itself as a
-  `PlannedHardlink`. The serializer writes it, because the result depends on
-  the entries before it.
+| Entry category | Dispatch path |
+| --- | --- |
+| Non-regular entries (dir, symlink, device, FIFO) | Encoded inline via `encode_entry_header` and sent to `order_tx` as `InlineBytes` |
+| Small regular file (`< 4 MiB` with `io_threads > 1`) | Sent to `work_tx` as `WorkItem` plus an ordering token on `order_tx` as `WorkerResult` |
+| Large regular file (`>= 4 MiB`, or `io_threads == 1`) | Sent to `order_tx` directly as `LargeEntry` |
+| Hardlink (`PlanKind::Hardlink`) | Sent to `order_tx` as `PlannedHardlink` so the serializer resolves skipped-target promotion in order |
 
-### 2. Serializer thread
+### 2. Serializer Thread
 
-**One instance.**  Consumes `order_queue` in strict FIFO sequence order and
-pushes ordered output into the `BoundedBuffer` (`bb1`).
+One instance per active slice. Consumes `order_rx` in strict FIFO sequence
+order and pushes ordered chunks into `BoundedBuffer` (`bb1`):
 
-`bb1` limits the content bytes that it holds. `bb1` copies a chunk whose
-allocation is more than twice its content, so the limit also bounds the memory
-of the queued chunks.
+- `InlineBytes`: pushes pre-encoded header or EOA bytes directly to `bb1`.
+- `WorkerResult`: blocks on `ResultStore::take(seq)` for the worker output,
+  records warnings and skipped targets, and pushes bytes to `bb1`.
+- `LargeEntry`: runs `stream_large_file`, streaming chunks directly into `bb1`
+  without buffering the whole file in memory.
+- `PlannedHardlink`: emits the hardlink header, or applies the skipped-target
+  promotion rule in [Plan metadata](../spec/09-plan-metadata.md) when the
+  original target failed to open (for both planned and unplanned modes).
 
-Responsibilities:
+For skipped multi-link files, the serializer retains one `SkippedTarget` record
+keyed by archive path until a subsequent hardlink in the same slice is promoted
+to a regular file and later links are repointed to it.
 
-- For `InlineBytes`: pushes the pre-serialised bytes directly to `bb1`.
-- For `WorkerResult`: blocks on `ResultStore::take(seq)` for the worker-produced
-  bytes, then pushes to `bb1`.
-- For `LargeEntry`: calls `stream_large_entry` directly, streaming the
-  entry into `bb1` via the `BBSink` accumulator without buffering the
-  whole file in memory.
-- For `PlannedHardlink`: writes the hardlink entry. If the target is not in
-  the archive, the serializer applies the rule for skipped hardlink targets
-  in [Plan metadata](../spec/09-plan-metadata.md).
+### 3. Worker Threads
 
-The serializer keeps one record for each planned regular file of the current
-slice that is not in the archive and has a link count of 2 or more in the
-plan. The record holds the entry of the file with its planned metadata, size
-and hash. A file with one link cannot be the target of a hardlink entry, so
-the serializer keeps no record for it.
-
-The serializer uses a single ordered stream; there is no generation counter or
-multi-source polling.  A `PaxPipeline` owner provides `request_cancel()` for
-coordinated shutdown.
-
-### 3. Worker threads
-
-**Zero or (--io-thread - 1) instances.**  Only created when
-`--io-thread N` with `N > 1`.  When `N = 1` (default), no workers exist
-and all file entries go through the `LargeEntry` path (serializer reads them).
+`io_threads.saturating_sub(1)` instances. When `io_threads == 1`, no worker
+threads start and all regular files stream through `LargeEntry`.
 
 Each worker loops:
 
-1. Pops a `WorkItem` from `work_queue` (a `ClosableQueue`).
-2. Calls `serialize_entry(entry, fd)` — opens a fresh libarchive writer
-   for one entry, writes the header and file data, discards the EOA trailer
-   via `drop_mode`, and returns the raw bytes.
-3. Publishes the resulting `{seq, bytes}` to `ResultStore` keyed by `seq`.
-4. Returns to step 1.
+1. Receives a `WorkItem` from `work_rx`.
+2. Calls `serialize_small_file`, which opens the regular file with
+   `open_regular_nofollow`, encodes its PAX header, reads its payload (verifying
+   size and optional BLAKE3 digest), and appends 512-byte tar padding.
+3. Publishes `WorkerOutput` to `ResultStore` keyed by `seq`.
+4. On fatal error (such as `--strict` mismatch), records the error in
+   `SharedFailure` and closes `ResultStore` and `bb1` to cancel the pipeline.
 
-libarchive writes the End-of-Archive blocks only inside
-`archive_write_close()`. Each entry is serialized by its own writer, so the
-sink callback is switched to drop mode after `archive_write_finish_entry()`
-and before `archive_write_close()`: the entry's header and data are kept and
-its trailing EOA is discarded. `stream_large_entry` does the same. The
-pipeline emits the single real EOA itself, at the end of the final slice.
+### 4. Output Thread
 
-On exception, the worker triggers full pipeline cancellation by closing
-`work_queue`, `order_queue`, `ResultStore`, and `bb1`.
+One instance per active slice. Pops chunks from `bb1`, updates the running
+stream BLAKE3 hasher, and delivers each chunk to `PaxSink::write_chunk`.
 
-### 4. Output thread
+- Supports `--buffer-waterline <0..=100>`: when partially filled, waits until
+  occupancy reaches the waterline before draining to empty, reducing short
+  writes on tape.
+- On sink error, records the error in `SharedFailure` and closes `ResultStore`
+  and `bb1`.
 
-**One instance.**  Drains `bb1` (`BoundedBuffer`) and writes chunks via
-`PaxWriterCallbacks`.
+### 5. Progress Timer Thread
 
-Responsibilities:
+Optional (`-v` / `-vv`). `neotape_session::progress::PeriodicProgress` wakes
+every second, samples atomic counters in `PaxProgressState`, and overwrites the
+stderr status line with `\r`.
 
-- Pops chunks from `bb1`.  An empty chunk signals termination (buffer was
-  closed).
-- Feeds each chunk through the BLAKE3 hasher.
-- Supports `-P <percent>` (waterline) mode: when the buffer is partially
-  full, it uses `pop_after_fill` to avoid fragmenting writes on spinning
-  media; after a drain to empty, it reverts to `pop`.
-- On callback exception, triggers pipeline cancellation via `request_cancel()`.
+## Data Flow
 
-### 5. Stats thread
-
-**One instance.**  Prints a live progress line to stderr every second.
-
-A shared `PeriodicProgress` owns the timer and promptly joins on stop.
-`RateSampler` computes elapsed-time rates from cumulative `ArchiveStats`
-counters. The pax renderer retains the mbuffer-style line and overwrites it
-with `\r`. Buffer sampling holds the slice-owner lifetime lock; joins and
-slow output callbacks run outside that lock.
-
-## Data flow diagram
-
-```
+```text
 ┌──────────┐  non-file entries (InlineBytes)
-│  Walker  │─────────────────────────────────────────────┐
-│ (main)   │                                             │
-│          │  small files (WorkerResult)                 │
-│          │  ─────┐                                     │
-│          │       │  ┌─────────┐                        │
-│          │       ├─►│ Worker  │── Result──►┌──────────┐│
-│          │       │  │ 0..N-1  │  ResultStore│           │
-│          │       │  └─────────┘             │           │
-│          │  work │                          │ Serializer│────►│ bb1  │────►│Output│
-│          │ queue │                          │(ordered)  │     │ Buf. │     │thread│
-│          │  ────►│                          │           │     └──────┘     └──────┘
+│  Driver  │────────────────────────────────────────────────┐
+│ (caller) │                                                │
+│          │  small files (WorkerResult)                    │
+│          │  ─────┐                                        │
+│          │       │  ┌─────────┐                           │
+│          │       ├─►│ Worker  │── Result ──►┌───────────┐ │
+│          │       │  │ 0..N-1  │ ResultStore │           │ │
+│          │       │  └─────────┘             │Serializer │─┴─►┌─────┐───►┌──────┐
+│          │  work │                          │ (ordered) │    │ bb1 │    │Output│
+│          │  chan │                          │           │    └─────┘    │thread│
+│          │  ────►│                          │           │               └──────┘
 │          │       │                          │           │
-│          │  large files (LargeEntry)        └────┬──────┘
-│          │  ─────────────────────────────────────┘
-│          │        order_queue
+│          │  large files & hardlinks         └─────▲─────┘
+│          │  ──────────────────────────────────────┘
+│          │             order_chan
 └──────────┘
 ```
 
-## Sequence numbering
+## Backpressure and Memory Bounds
 
-Every dispatched entry receives a monotonically increasing `seq` from the
-walker.  The walker emits exactly one `OrderItem` per sequence into
-`order_queue`.  The serializer consumes `order_queue` in FIFO order, so
-archive order is represented by one stream rather than reconstructed by
-polling multiple sources.
+| Structure | Capacity |
+| --- | --- |
+| `order_tx` / `order_rx` | `max(64, io_threads * 8)` items |
+| `work_tx` / `work_rx` | `max(1, io_threads * 4)` items |
+| `ResultStore` | `order_cap + worker_count` slots |
+| `BoundedBuffer` (`bb1`) | `--output-buffer-size` bytes (default 256 MiB) |
 
-## Backpressure and capacity
+`ResultStore` holds at least as many completed small-file outputs as can be in
+flight in `order_chan` plus active workers, preventing deadlock when the
+serializer pauses on large-entry streaming or `bb1` backpressure.
 
-| Channel        | Capacity                             |
-| -------------- | ------------------------------------ |
-| `order_queue`  | `max(64, io_thread * 8)` items       |
-| `work_queue`   | `max(1, io_thread * 4)` items        |
-| `ResultStore`  | `order_queue_capacity + worker_count`|
-| `bb1`          | `output_buf_size` bytes              |
+### Plan Files Scale with the Input
 
-`ResultStore` capacity covers every WorkerResult order item that can be in
-`order_queue`, plus one per active worker for in-flight completions, so workers
-can always publish when the serializer is temporarily blocked on large-entry
-streaming or `bb1` backpressure.
+Plan files grow linearly with entry count and are never loaded into memory as a
+whole. `PlanReader` streams one entry at a time, tracking only multi-link
+target paths for the active slice up to `--metadata-buffer-size` (default
+256 MiB, charging path length plus 128 bytes per entry). `neotape-archiver`
+copies the leading `ch_catalog` stream using a fixed 256 KiB buffer, and
+`neotape-extractor` writes `--catalog-output` frame by frame.
 
-### Plan files scale with the input
+## Shutdown and Warning Preservation
 
-A plan file grows with the number of entries, not with any configured buffer:
-a 5.3-million-entry tree produces a plan of roughly 700 MiB. No component may
-hold a whole plan, or any structure with one element per plan entry, in
-memory. The pax writer consumes the plan one record at a time through
-`PlanReader`, the archiver copies it into the leading `ch_catalog` stream
-through a fixed-size buffer, and the extractor writes catalog payloads out
-frame by frame. New consumers of the plan or the catalog must stream it the
-same way.
-
-`PlanReader` keeps one set of paths: the entries of the current slice that have
-a link count. `PlanReader` needs this set to check hardlink targets. The set is
-empty again at each slice start. `--metadata-buffer-size` limits the set.
-`PlanReader` counts the path and 128 bytes for each entry of the set.
-`neotape-plan` counts more than that for each entry of a slice, so a plan is
-readable with the limit of its planner.
-
-## Shutdown sequence
-
-1. Walker finishes walking and calls `PaxPipeline::finish_input()` — closes
-   `work_queue` and `order_queue`.
-2. Workers drain accepted work and exit when `work_queue` is closed and
-   drained.
-3. Serializer drains `order_queue`, takes any remaining `ResultStore` results
-   in order, then exits when `order_queue` is closed and drained.
-4. `PaxPipeline::join()` closes `ResultStore`, joins workers and serializer,
-   closes `bb1`, and joins the output thread.
-5. Any stored pipeline exception is rethrown after all threads are joined.
-6. Stats thread joined, BLAKE3 hash printed.
+1. `ActiveSlicePipeline::finish` drops `work_tx` and `order_tx` and joins all
+   worker threads.
+2. The serializer drains `order_rx`, flushes any pending `ResultStore` entries,
+   closes `bb1`, and returns its collected warnings.
+3. The output thread drains `bb1` and returns the `PaxSink` and BLAKE3 hasher.
+4. All collected warnings are forwarded to `PaxSink::warn` before returning any
+   recorded error or calling `PaxSink::end_slice`.
+5. On early cancellation, `ActiveSlicePipeline::abort` sets cancellation,
+   closes queues and buffers, joins all threads, and still drains collected
+   warnings to `PaxSink::warn`.

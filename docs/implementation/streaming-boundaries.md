@@ -1,53 +1,55 @@
-# Streaming and media boundaries
+# Streaming and Media Boundaries
 
-Status: implementation note. These boundaries come from the September 2026
-CLI and streaming refactor; its work log is in git history.
+Status: implementation note. This document describes module boundaries across
+the Rust crates (`neotape-core`, `neotape-media`, `neotape-pax`,
+`neotape-session`, and `neotape-cli`).
 
 ## Constraints
 
-- Bounded asynchronous output with ACK-based retention and back-pressure.
-- Writer exit codes 0/1/2/3 and the archiver's mbuffer-style progress line.
-- `TapeDevice` keeps the positioning the tools use (rewind, space to EOD,
+- Bounded asynchronous output with ACK-based frame retention and backpressure.
+- Consistent CLI exit codes (`0` success, `1` runtime/validation failure, `2`
+  usage error, `3` volume full on `neotape-write`).
+- `MediaDevice` retains full tape positioning (`rewind`, `space_to_eod`,
   forward/backward filemarks and records). `RecordSink` narrows streaming
-  writes only; it does not remove media control.
-- `neotape-scan` reads only the first record of each tape file. With
-  `--resume-output` it validates every record instead.
-- `neotape-dump` copies without validation.
-- Mechanisms are shared; validation and reporting policy stay with each tool.
+  writes only; callers retain positioning control.
+- `neotape-scan` reads only the first record of each tape file unless
+  `--resume-output` is set, in which case it validates every record.
+- `neotape-dump` copies raw records and filemarks without frame validation.
+- Mechanisms are shared; validation and reporting policy remain with each CLI.
 
-## Module boundaries
+## Module Boundaries
 
-| Component | Owns | Deliberately leaves to callers |
+| Component | Owns | Leaves to callers |
 | --- | --- | --- |
-| `writer.hpp` / `write_volume` | Validation, bounded queue, ordered record/filemark/archive-end writes, ACK, terminal result | Authentication before opening media, rewind/append, bundle installation, CLI exit mapping |
-| `RecordSink` | Streaming writes and capacity accounting; null discards through the same session | Tape positioning and ioctl controls remain on the caller-owned `TapeDevice` |
-| `tape.hpp` | `TapeDevice::read_record`: one record, filemark or EOD per call, for a drive or a spool directory; spool writing with ENOSPC as EOT | Archive validation, salvage policy, display |
-| `media.hpp` | Media locators, spool name grammar and ordering, `RecordReader` (opens the device for reading, tape-file skip) | Without `--resume-output`, scan reads only the first header per spool file |
-| `progress.hpp` | Timer lifetime, rates, count formatting and buffer ratio | Tool-specific mbuffer renderers and final diagnostics |
-| `plan.hpp` | NUL-LF framing, Plan v2 metadata codec | Traversal, slice packing, hardlink scope, filesystem metadata collection |
-| Pax archive session | Common resource cleanup, ordered slice pipeline, source discrepancy policy (`--strict`), end marker | Planned input builds deterministic headers from the plan; directory traversal uses `archive_read_disk` + link resolution |
+| `neotape_core::format` & `validate` | 512-byte header layout, single-pass BLAKE3 hashing, signify Ed25519 verification, `FrameValidator` state machine | Media reading, socket transport, CLI flags and exit codes |
+| `neotape_media::tape` (`MediaDevice`, `LinuxTapeDevice`, `RecordReader`) | Record-oriented tape I/O, `st` `ioctl` calls, EIO bad-block skip with forward proof, filemark/EOD reporting | Archive validation, salvage policy, formatting |
+| `neotape_media::spool` (`SpoolReader`, `SpoolWriter`) | `NT<file-num>.NTS` 8.3 grammar, direct `O_CREAT \| O_EXCL` writes, `sync_pending`, partial-record rollback/discard | Capacity policy, resume validation, CLI warnings |
+| `neotape_media::socket` | TCP/UDS bind and connect, `TCP_NODELAY`, TCP keepalive, `poll_two_readable`, wire framing | Protocol state machine and authentication policy |
+| `neotape_session::writer` (`write_volume`, `RecordSink`) | Frame validation, bounded queue, ordered record/filemark/`archive_end` writes, `ack_frame`, `VolumeFull` vs fatal error separation | Pre-write auth handshake, `--erase`/`--append`/`--resume` positioning, recovery bundle installation, exit-code mapping |
+| `neotape_session::volume_server` | `RetentionBuffer`, credit pipelining, 104-byte `auth_response` handshake, cross-volume replay, producer panic/error handling | Frame generation (`neotape-archiver` vs `neotape-raw-store`), resume log updates via `AckCallback` |
+| `neotape_session::extractor` | Multi-volume `neotape-read` serving, wrong-volume connection rejection without killing the server, salvage self-pipe signal stop | CLI argument parsing and output file opening |
+| `neotape_session::progress` | 1-second `PeriodicProgress` timer, `RateSampler`, synchronized stderr diagnostics | Tool-specific status line formatting |
+| `neotape_core::plan` | Streaming Plan v1 codec, single-pass `validate_and_hash_plan`, bounded hardlink checking | Traversal, slice packing, filesystem metadata collection |
+| `neotape_pax` | Pure-Rust POSIX PAX encoding, opaque path specs, parallel scanning, 5-role pipeline, `--strict` vs warning discrepancy handling | Frame framing (`neotape-archiver`) or file output (`mt-pax`) |
 
-The writer output thread is the sole ACK owner. A successfully written final
-record follows the same path as content; EOT/error wakes both bounded-queue
-waiters and a blocked socket receiver. Successful write is not a new durability
-guarantee: tape/spool persistence semantics remain those of the existing backend.
-Progress snapshots in the writer are taken under one state lock.
+## Writer and Positioning Rules
 
-`TapeDevice` keeps the positioning the tools use: `rewind`,
-`space_to_eod`, `space_fwd` (filemarks), `space_fwd_records`,
-`space_back_filemarks`, and `space_back_records`. Before committing writes under
-`--resume-mode` (unless `--force` is given), `verify_tape_resume_position` /
-`verify_spool_resume_position` inspects the records around the position. On
-tape it then returns to the start of the tape file and confirms the reported
-position. The archiver restores identity and sequence state from its resume
-file. The [CLI reference](cli-tooling.md#position-check) lists the accepted
-positions. Resume granularity
-is the slice; there is no checkpoint inside a slice.
+The writer output thread is the sole `ack_frame` owner. Only an uncommitted
+`write_record` `ENOSPC` transitions to `WriteStatus::VolumeFull` (exit `3`),
+and only after `sync_pending()` succeeds on previously ACKed spool records. Any
+`filemark()` or `fsync()` failure after ACKed frames is fatal (exit `1`).
 
-Tape readers start at the current position; `RecordReader` never rewinds.
+Before writing under `--resume` (unless `--skip-position-check` is set),
+`verify_tape_resume_position` or `verify_spool_resume_position` inspects the
+preceding record and probes non-EOD tape starts so existing data is not
+overwritten. On tape, it returns the head to the start of the target tape file
+and confirms the reported `(fileno, blkno)`. Resume granularity is one full
+slice; there is no checkpoint inside a slice. See
+[CLI reference](cli-tooling.md#position-check) for accepted positions.
 
-The archiver, raw store and extractor serve one client connection at a time
-and outlive it. Only `tcp::ConnectionError` (thrown by `read_message` and
-`write_message` for I/O failures and broken framing) ends a connection and
-lets the next client retry; every other exception is a local fault and
-terminates the process with its message.
+Tape readers start at the current tape position; `RecordReader` never rewinds.
+
+`neotape-archiver`, `neotape-raw-store`, and `neotape-extractor` serve one
+client connection at a time and outlive per-volume disconnects. Local I/O
+errors and producer failures terminate the server immediately instead of
+blocking for another client.
