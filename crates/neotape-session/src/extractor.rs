@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use neotape_core::format::{ChannelType, FIXED_HEADER_SIZE};
+use neotape_core::format::{ArchiveEndSideband, ChannelType, FIXED_HEADER_SIZE};
 use neotape_core::protocol::{Message, MessageType};
 use neotape_core::validate::{
     FrameDecision, FrameValidator, SignaturePolicy, SignatureStatus, ValidationMode,
@@ -142,11 +142,13 @@ enum SigWarningPolicy {
 
 struct ExtractorState {
     validator: FrameValidator,
+    mode: ValidationMode,
     sig_warning: SigWarningPolicy,
     debug: bool,
     saw_archive_end: bool,
     warned_sig_notice: bool,
     output_slice_seq: Option<u64>,
+    emitted_content_bytes: u64,
     processed_frames: u64,
     fatal_error: Option<String>,
 }
@@ -222,12 +224,24 @@ impl ExtractorState {
                 output
                     .write_all(payload)
                     .map_err(|e| format!("write output failed: {e}"))?;
+                self.emitted_content_bytes = self
+                    .emitted_content_bytes
+                    .saturating_add(u64::try_from(payload.len()).expect("payload fits in u64"));
                 self.output_slice_seq = Some(header.slice_seq_num);
             }
             ChannelType::ArchiveEnd => {
                 output
                     .flush()
                     .map_err(|e| format!("flush output failed: {e}"))?;
+                if self.mode == ValidationMode::Salvage
+                    && let Ok(sb) = ArchiveEndSideband::decode(&header.sideband_data)
+                    && self.emitted_content_bytes != sb.total_content_bytes
+                {
+                    write_diagnostic(&format!(
+                        "neotape-extractor: warning: SALVAGE MODE reached archive_end with content byte mismatch: emitted={} declared={}",
+                        self.emitted_content_bytes, sb.total_content_bytes
+                    ));
+                }
                 self.saw_archive_end = true;
             }
         }
@@ -548,11 +562,13 @@ pub fn run_tcp_extractor(
 
     let mut state = ExtractorState {
         validator,
+        mode,
         sig_warning,
         debug: opts.debug,
         saw_archive_end: false,
         warned_sig_notice: false,
         output_slice_seq: None,
+        emitted_content_bytes: 0,
         processed_frames: 0,
         fatal_error: None,
     };

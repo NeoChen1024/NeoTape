@@ -54,19 +54,16 @@ ALL_OBJS := $(BASE_OBJS) $(SIMD_OBJS)
 BLAKE3_HDRS := $(BLAKE3_DIR)/blake3.h $(BLAKE3_DIR)/blake3_impl.h
 
 # Invalidate stale objects whenever CC, CFLAGS, PORTABLE, or THREADS changes
-# (even across rapid rebuilds within the same filesystem timestamp tick).
+# via a recipe (not parse-time $(shell ...)) so `make -n` never deletes files.
 BUILD_FLAGS_FILE := .build-flags
 BUILD_FLAGS_SIG := $(CC)|$(COMMON_FLAGS)|$(THREAD_LDFLAGS)
-ifeq ($(filter clean,$(MAKECMDGOALS)),)
-_SYNC_FLAGS := $(shell printf '%s\n' '$(BUILD_FLAGS_SIG)' | cmp -s - $(BUILD_FLAGS_FILE) 2>/dev/null || { rm -f neotape_rescue *.o; printf '%s\n' '$(BUILD_FLAGS_SIG)' > $(BUILD_FLAGS_FILE); })
-endif
 
-.PHONY: all clean
+.PHONY: all clean force-flags
 
 all: neotape_rescue
 
-$(BUILD_FLAGS_FILE):
-	printf '%s\n' '$(BUILD_FLAGS_SIG)' > $@
+$(BUILD_FLAGS_FILE): force-flags
+	@printf '%s\n' '$(BUILD_FLAGS_SIG)' | cmp -s - $@ 2>/dev/null || { rm -f neotape_rescue *.o; printf '%s\n' '$(BUILD_FLAGS_SIG)' > $@; }
 
 neotape_rescue: $(ALL_OBJS)
 	$(CC) $(COMMON_FLAGS) $(ALL_OBJS) -o $@ $(THREAD_LDFLAGS)

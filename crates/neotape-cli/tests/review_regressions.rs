@@ -878,6 +878,19 @@ fn rescue_makefile_switches_portable_and_threads_cleanly_without_stale_objects()
     let tmp = TempDir::new().unwrap();
     let (bundle_dir, bin) = build_rescue_from_bundle(tmp.path());
 
+    // 0. Dry-run (`make -n`) with changed flags must NOT delete existing binary or objects (N4).
+    let dry = Command::new("make")
+        .current_dir(&bundle_dir)
+        .args(["-n", "PORTABLE=1", "THREADS=0", "CFLAGS=-O2 -Werror"])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(bin.exists(), "make -n deleted neotape_rescue");
+    assert!(
+        bundle_dir.join("blake3_dispatch.o").exists(),
+        "make -n deleted object files"
+    );
+
     // 1. Immediate switch from successful default build to PORTABLE=1 THREADS=0.
     let sw = Command::new("make")
         .current_dir(&bundle_dir)
@@ -997,4 +1010,30 @@ fn salvage_interrupts_idle_reader_and_rejects_zero_recovered_frames() {
         String::from_utf8_lossy(&res_b.stderr)
     );
     assert_eq!(fs::read(&out_b).unwrap(), b"");
+
+    // Case C (N2): spool with offset-0 corrupted content file followed by archive_end in
+    // next file -> salvage warns with both emitted=0 and declared=<payload.len()>.
+    let (records, payload) = build_four_frame_archive([0x74u8; 32], "n2-offset0");
+    let mut bad_magic_f1 = records[0].clone();
+    bad_magic_f1[0] ^= 0xFF;
+    let n2_spool = tmp.path().join("n2-spool");
+    fs::create_dir(&n2_spool).unwrap();
+    fs::write(
+        n2_spool.join("NT000000.NTS"),
+        [&bad_magic_f1[..], &records[1][..], &records[2][..]].concat(),
+    )
+    .unwrap();
+    fs::write(n2_spool.join("NT000001.NTS"), &records[3]).unwrap();
+    let out_c = tmp.path().join("n2.out");
+    let res_c = run_salvage_over_spools(&[&n2_spool], &out_c, false);
+    assert_eq!(res_c.status.code(), Some(0));
+    let err_c = String::from_utf8_lossy(&res_c.stderr);
+    let expected_warn = format!(
+        "content byte mismatch: emitted=0 declared={}",
+        payload.len()
+    );
+    assert!(
+        err_c.contains(&expected_warn),
+        "expected N2 mismatch warning ({expected_warn}) in stderr:\n{err_c}"
+    );
 }
