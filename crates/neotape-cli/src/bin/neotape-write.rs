@@ -7,7 +7,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser};
 use neotape_cli::{
-    CliError, EXIT_OK, EXIT_VOLUME_FULL, parse_block_size_kib_arg, parse_size_arg, run_cli,
+    CliError, CliProgressMode, EXIT_OK, EXIT_VOLUME_FULL, parse_block_size_kib_arg, parse_size_arg,
+    run_cli,
 };
 use neotape_core::signature::{TrustedKeyRing, load_signify_public_key};
 use neotape_core::validate::SignaturePolicy;
@@ -127,6 +128,10 @@ struct Cli {
     /// Trusted signify `.pub` key (repeatable; enables challenge-response auth and requires signed frames).
     #[arg(short = 'k', long = "verify-key", value_name = "FILE.pub")]
     verify_keys: Vec<PathBuf>,
+
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
 
     /// Enable internal protocol debug diagnostics.
     #[arg(long)]
@@ -395,6 +400,8 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
             buffer_capacity: cli.output_buffer_size,
             resume_mode: cli.mode.resume,
             before_first_write,
+            progress_mode: cli.progress.into(),
+            total_bytes: cli.max_volume_bytes,
             debug: cli.debug,
         },
     )

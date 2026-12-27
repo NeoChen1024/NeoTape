@@ -8,17 +8,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use clap::{ArgAction, Parser};
-use neotape_cli::{CliError, EXIT_OK, parse_size_arg, run_cli};
-use neotape_core::plan::DEFAULT_METADATA_BUFFER_BYTES;
+use neotape_cli::{
+    CliError, CliProgressMode, EXIT_OK, parse_size_arg, run_cli, start_pax_progress,
+};
+use neotape_core::plan::{DEFAULT_METADATA_BUFFER_BYTES, validate_and_summarize_plan};
 use neotape_pax::pipeline::{
     DEFAULT_PAX_BUFFER_BYTES, PaxProgressState, PaxSink, PaxWriterOptions, write_pax,
 };
 use neotape_session::progress::{
-    PeriodicProgress, RateSampler, buffer_percent, finish_progress_line, humanize_bytes,
-    write_diagnostic, write_progress,
+    ProgressRenderMode, finish_progress_line, humanize_bytes, resolve_progress_mode,
+    write_diagnostic,
 };
 
 fn parse_output_buffer_size(s: &str) -> Result<usize, String> {
@@ -111,9 +112,13 @@ struct Cli {
     )]
     metadata_buffer_size: usize,
 
-    /// Enable live progress output on stderr (`-v`, `-vv`).
+    /// Enable verbose diagnostics on stderr (`-v`, `-vv`).
     #[arg(short = 'v', long, action = ArgAction::Count)]
     verbose: u8,
+
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
 
     /// Source file or directory paths (required when `--plan` is omitted).
     #[arg(value_name = "PATH")]
@@ -189,28 +194,6 @@ impl PaxSink for LocalPaxSink {
     }
 }
 
-fn start_pax_progress(stats: Arc<PaxProgressState>) -> PeriodicProgress {
-    let mut sampler = RateSampler::new();
-    PeriodicProgress::start(move || {
-        let input = stats.input_bytes.load(Ordering::Relaxed);
-        let output = stats.output_bytes.load(Ordering::Relaxed);
-        let entries = stats.walked_entries.load(Ordering::Relaxed);
-        let slice = stats.current_slice.load(Ordering::Relaxed);
-        let used = stats.buffer_used.load(Ordering::Relaxed);
-        let cap = stats.buffer_capacity.load(Ordering::Relaxed);
-        let rates = sampler.sample(input, output, entries);
-        write_progress(&format!(
-            "in @ {:>6}/s, out @ {:>6}/s, files @ {:>6}/s, slice {:>6}, {:>6} total, buffer {:3}% full  ",
-            humanize_bytes(rates.input_bps),
-            humanize_bytes(rates.output_bps),
-            rates.items_per_sec,
-            slice,
-            humanize_bytes(output),
-            buffer_percent(used, cap),
-        ));
-    })
-}
-
 fn validate_cli(cli: &Cli) -> Result<LocalOutputMode, CliError> {
     let has_plan = cli.plan.is_some();
     let has_sources = !cli.sources.is_empty();
@@ -242,7 +225,19 @@ fn validate_cli(cli: &Cli) -> Result<LocalOutputMode, CliError> {
 }
 
 fn run(cli: &Cli) -> Result<u8, CliError> {
+    let _ = cli.verbose;
     let mode = validate_cli(cli)?;
+    let stdout_output = matches!(mode, LocalOutputMode::Stdout);
+    let render_mode = resolve_progress_mode(cli.progress.into(), stdout_output);
+    let plan_totals = if render_mode != ProgressRenderMode::Disabled
+        && let Some(ref plan_path) = cli.plan
+    {
+        validate_and_summarize_plan(plan_path, cli.metadata_buffer_size)
+            .ok()
+            .map(|s| (s.total_apparent_bytes, s.total_slices))
+    } else {
+        None
+    };
     let sink = LocalPaxSink::open(mode)?;
 
     let opts = PaxWriterOptions {
@@ -263,11 +258,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
 
     let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;
     let stats = Arc::new(PaxProgressState::default());
-    let progress = if cli.verbose > 0 {
-        Some(start_pax_progress(Arc::clone(&stats)))
-    } else {
-        None
-    };
+    let progress = start_pax_progress(Arc::clone(&stats), render_mode, plan_totals);
 
     let result = write_pax(&opts, &cwd, Box::new(sink), stats)
         .map_err(|e| CliError::runtime(e.to_string()));

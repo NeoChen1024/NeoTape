@@ -69,6 +69,9 @@ If an archive spans multiple cartridges on one drive, `--prompt-next` pauses on
 `/dev/tty` at end-of-data so the operator can load the next cartridge. Use
 `-B SIZE` (default `64M`, for example `-B 256M` on LTO-8/9) to adjust the
 total pipeline buffer budget, or `-B 0` to run synchronously on one thread.
+Use `--progress auto|always|never` (default `auto`) to control the 1-second
+stderr status line (rates, volume/slice/frame, elapsed time, buffer usage, and
+percentage/ETA when reading `--spool` directories).
 
 ## Restore from Spool Directories
 

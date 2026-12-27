@@ -7,14 +7,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use clap::{ArgAction, Parser, ValueEnum};
 use neotape_cli::{
-    CliError, EXIT_OK, UidSalt, current_utc_seconds, load_optional_signer,
+    CliError, CliProgressMode, EXIT_OK, UidSalt, current_utc_seconds, load_optional_signer,
     parse_block_size_kib_arg, parse_created_utc_cli, parse_size_arg, parse_uid_hex_arg,
-    parse_uid_salt_arg, resolve_archive_uid, run_cli,
+    parse_uid_salt_arg, resolve_archive_uid, run_cli, start_pax_progress,
 };
 use neotape_core::common::{
     CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode,
@@ -22,7 +21,9 @@ use neotape_core::common::{
 use neotape_core::format::{
     ARCHIVE_UID_SIZE, ArchiveUid, ChannelType, Hash, PayloadKind, encode_archive_name,
 };
-use neotape_core::plan::{DEFAULT_METADATA_BUFFER_BYTES, PlanHeader, validate_and_hash_plan};
+use neotape_core::plan::{
+    DEFAULT_METADATA_BUFFER_BYTES, PlanHeader, validate_and_summarize_plan,
+};
 use neotape_core::protocol::MAX_REPLAY_WINDOW;
 use neotape_core::resume::{
     ResumeHeader, ResumePoint, encode_resume_archive_end, encode_resume_header,
@@ -35,8 +36,7 @@ use neotape_pax::pipeline::{
 };
 use neotape_session::frame_builder::{FrameBuilder, FrameBuilderConfig};
 use neotape_session::progress::{
-    PeriodicProgress, RateSampler, buffer_percent, finish_progress_line, humanize_bytes,
-    write_diagnostic, write_progress,
+    ProgressRenderMode, finish_progress_line, resolve_progress_mode, write_diagnostic,
 };
 use neotape_session::volume_server::{
     AckCallback, VolumeQueueSender, VolumeServerOptions, run_volume_server,
@@ -181,9 +181,13 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     sign_passphrase_file: Option<PathBuf>,
 
-    /// Enable live progress output on stderr (`-v`, `-vv`).
+    /// Enable verbose diagnostics on stderr (`-v`, `-vv`).
     #[arg(short = 'v', long, action = ArgAction::Count)]
     verbose: u8,
+
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
 
     /// Enable internal protocol debug diagnostics.
     #[arg(long)]
@@ -631,28 +635,6 @@ fn stream_leading_catalog(
     Ok(())
 }
 
-fn start_archiver_progress(stats: Arc<PaxProgressState>) -> PeriodicProgress {
-    let mut sampler = RateSampler::new();
-    PeriodicProgress::start(move || {
-        let input = stats.input_bytes.load(Ordering::Relaxed);
-        let output = stats.output_bytes.load(Ordering::Relaxed);
-        let entries = stats.walked_entries.load(Ordering::Relaxed);
-        let slice = stats.current_slice.load(Ordering::Relaxed);
-        let used = stats.buffer_used.load(Ordering::Relaxed);
-        let cap = stats.buffer_capacity.load(Ordering::Relaxed);
-        let rates = sampler.sample(input, output, entries);
-        write_progress(&format!(
-            "in @ {:>6}/s, out @ {:>6}/s, files @ {:>6}/s, slice {:>6}, {:>6} total, buffer {:3}% full  ",
-            humanize_bytes(rates.input_bps),
-            humanize_bytes(rates.output_bps),
-            rates.items_per_sec,
-            slice,
-            humanize_bytes(output),
-            buffer_percent(used, cap),
-        ));
-    })
-}
-
 #[derive(Default)]
 struct PaxRunSummary {
     blake3_hex: String,
@@ -665,7 +647,8 @@ struct ArchiveProducerTask {
     pax_opts: PaxWriterOptions,
     cwd: PathBuf,
     write_leading_catalog: bool,
-    verbose: u8,
+    progress_render_mode: ProgressRenderMode,
+    plan_totals: Option<(u64, u64)>,
     pax_summary_out: Arc<Mutex<PaxRunSummary>>,
 }
 
@@ -686,11 +669,11 @@ fn produce_pax_archive(
     }
 
     let stats = Arc::new(PaxProgressState::default());
-    let progress = if task.verbose > 0 {
-        Some(start_archiver_progress(Arc::clone(&stats)))
-    } else {
-        None
-    };
+    let progress = start_pax_progress(
+        Arc::clone(&stats),
+        task.progress_render_mode,
+        task.plan_totals,
+    );
 
     let sink = ArchiverPaxSink {
         builder: Arc::clone(&builder),
@@ -726,13 +709,19 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         cli.sign_passphrase_file.as_deref(),
     )?;
 
-    let plan_info = match cli.plan.as_deref() {
+    let plan_summary = match cli.plan.as_deref() {
         Some(p) => Some(
-            validate_and_hash_plan(p, cli.metadata_buffer_size)
+            validate_and_summarize_plan(p, cli.metadata_buffer_size)
                 .map_err(|e| CliError::runtime(format!("validate plan {}: {e}", p.display())))?,
         ),
         None => None,
     };
+    let plan_info = plan_summary
+        .as_ref()
+        .map(|s| (s.header.clone(), s.hash));
+    let plan_totals = plan_summary
+        .as_ref()
+        .map(|s| (s.total_apparent_bytes, s.total_slices));
 
     let resolved = resolve_execution_state(cli, plan_info.as_ref(), signer.as_ref())?;
     let is_signed = signer.is_some();
@@ -784,16 +773,23 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         initial_volume_seq_num: resolved.initial_volume,
         frame_signer: signer,
         on_ack: resolved.ack_callback,
+        progress_counters: None,
         debug: cli.debug,
     };
 
     let pax_summary_out = Arc::new(Mutex::new(PaxRunSummary::default()));
+    let _ = cli.verbose;
     let task = ArchiveProducerTask {
         fb_cfg,
         pax_opts,
         cwd,
         write_leading_catalog: resolved.write_leading_catalog,
-        verbose: cli.verbose,
+        progress_render_mode: resolve_progress_mode(cli.progress.into(), false),
+        plan_totals: if resolved.first_slice == 1 {
+            plan_totals
+        } else {
+            None
+        },
         pax_summary_out: Arc::clone(&pax_summary_out),
     };
 

@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use neotape_core::common::{escape_bytes_for_diagnostic, hex_encode};
 use neotape_core::plan::{MAX_RDEV_COMPONENT, PlanDeviceNumber, PlanKind, PlanTimestamp};
@@ -223,6 +224,14 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<(File, Metadata)> {
 /// Compute the 64-character lowercase hexadecimal BLAKE3 digest of a regular file using
 /// `O_NOFOLLOW | O_CLOEXEC` streaming reads.
 pub fn compute_file_blake3_hex(path: &Path) -> io::Result<String> {
+    compute_file_blake3_hex_with_counter(path, None)
+}
+
+/// Streaming BLAKE3 helper that increments `bytes_hashed` on every read chunk for live progress.
+pub fn compute_file_blake3_hex_with_counter(
+    path: &Path,
+    bytes_hashed: Option<&AtomicU64>,
+) -> io::Result<String> {
     let (mut file, _) = open_regular_nofollow(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -231,6 +240,9 @@ pub fn compute_file_blake3_hex(path: &Path) -> io::Result<String> {
             Ok(0) => break,
             Ok(n) => {
                 hasher.update(&buf[..n]);
+                if let Some(counter) = bytes_hashed {
+                    counter.fetch_add(u64::try_from(n).expect("usize fits in u64"), Ordering::Relaxed);
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
@@ -300,6 +312,26 @@ pub fn stat_entry(
     hash_single_link_files: bool,
     root_device: Option<u64>,
 ) -> StatOutcome {
+    stat_entry_with_progress(
+        path,
+        spec,
+        one_file_system,
+        hash_single_link_files,
+        root_device,
+        None,
+    )
+}
+
+/// Like [`stat_entry`], incrementing `bytes_hashed` during streaming BLAKE3 hashing.
+#[must_use]
+pub fn stat_entry_with_progress(
+    path: &Path,
+    spec: &SourceSpec,
+    one_file_system: bool,
+    hash_single_link_files: bool,
+    root_device: Option<u64>,
+    bytes_hashed: Option<&AtomicU64>,
+) -> StatOutcome {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) => {
@@ -347,7 +379,7 @@ pub fn stat_entry(
 
     let mut warning = None;
     let blake3_hex = if hash_single_link_files && kind == PlanKind::Regular && meta.nlink() <= 1 {
-        match compute_file_blake3_hex(path) {
+        match compute_file_blake3_hex_with_counter(path, bytes_hashed) {
             Ok(h) => h,
             Err(err) => {
                 warning = Some(format!("hash {}: {err}", display_path(path)));

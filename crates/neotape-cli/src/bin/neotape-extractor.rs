@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use neotape_cli::{
-    CliError, EXIT_OK, load_signature_policy, open_output_writer, run_cli,
+    CliError, CliProgressMode, EXIT_OK, load_signature_policy, open_output_writer, run_cli,
 };
 use neotape_media::socket::parse_endpoint;
 use neotape_session::extractor::{ExtractorOptions, run_tcp_extractor};
@@ -44,6 +44,10 @@ struct Cli {
     #[arg(long)]
     salvage: bool,
 
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
+
     /// Enable internal protocol debug diagnostics.
     #[arg(long)]
     debug: bool,
@@ -70,11 +74,17 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         None
     };
 
+    let stdout_streams_text = cli
+        .output
+        .as_deref()
+        .is_none_or(|p| p.as_os_str() == "-");
     let opts = ExtractorOptions {
         listen_address: listen_addr,
         listen_display: cli.listen,
         sig_policy,
         salvage: cli.salvage,
+        progress_mode: cli.progress.into(),
+        stdout_streams_text,
         debug: cli.debug,
     };
 

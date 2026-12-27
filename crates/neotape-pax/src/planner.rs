@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -22,8 +23,8 @@ use crate::source_spec::{
     SourceSpec, SourceSpecError, make_source_spec, require_plan_path_names_source, resolve_base_dir,
 };
 use crate::walker::{
-    InodeKey, NameCache, ScannedEntry, StatOutcome, compute_file_blake3_hex, display_path,
-    sorted_children, stat_entry,
+    InodeKey, NameCache, ScannedEntry, StatOutcome, compute_file_blake3_hex_with_counter,
+    display_path, sorted_children, stat_entry_with_progress,
 };
 
 /// Default target slice apparent size (64 GiB).
@@ -32,6 +33,15 @@ pub const DEFAULT_SLICE_SIZE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const DIRECTORY_FRONTIER_CAPACITY: usize = 4096;
 /// Fixed per-entry metadata memory accounting floor (strictly exceeds `PlanReader`'s 128B).
 const PLANNER_ENTRY_OVERHEAD_BYTES: usize = 256;
+
+/// Shared lock-free progress counters updated during [`generate_plan`].
+#[derive(Debug, Default)]
+pub struct PlanProgressState {
+    pub entries_scanned: AtomicU64,
+    pub apparent_bytes: AtomicU64,
+    pub hashed_bytes: AtomicU64,
+    pub current_slice: AtomicU64,
+}
 
 /// Configuration for [`generate_plan`].
 #[derive(Debug, Clone)]
@@ -46,6 +56,7 @@ pub struct PlannerConfig {
     pub hash_files: bool,
     pub io_threads: usize,
     pub verbose: bool,
+    pub progress: Option<Arc<PlanProgressState>>,
 }
 
 impl Default for PlannerConfig {
@@ -61,6 +72,7 @@ impl Default for PlannerConfig {
             hash_files: false,
             io_threads: 1,
             verbose: false,
+            progress: None,
         }
     }
 }
@@ -138,6 +150,7 @@ struct SlicePacker<'a, W: Write, R: PlanReporter> {
     pending: VecDeque<SlicePlan>,
     total_allocated_bytes: usize,
     summary: PlanSummary,
+    progress: Option<Arc<PlanProgressState>>,
 }
 
 impl<'a, W: Write, R: PlanReporter> SlicePacker<'a, W, R> {
@@ -153,6 +166,7 @@ impl<'a, W: Write, R: PlanReporter> SlicePacker<'a, W, R> {
             pending: VecDeque::new(),
             total_allocated_bytes: 0,
             summary: PlanSummary::default(),
+            progress: cfg.progress.clone(),
         }
     }
 
@@ -226,6 +240,14 @@ impl<'a, W: Write, R: PlanReporter> SlicePacker<'a, W, R> {
         self.summary.total_entries += 1;
         self.summary.total_apparent_bytes =
             self.summary.total_apparent_bytes.saturating_add(entry_size);
+        if let Some(ref prog) = self.progress {
+            prog.entries_scanned.fetch_add(1, Ordering::Relaxed);
+            prog.apparent_bytes.fetch_add(entry_size, Ordering::Relaxed);
+            let active_slice = self
+                .next_slice_num
+                .saturating_add(u64::try_from(slice_idx).expect("usize fits in u64"));
+            prog.current_slice.store(active_slice, Ordering::Relaxed);
+        }
         slice.entries.push(entry);
         if slice.apparent_bytes >= self.slice_size {
             slice.sealed = true;
@@ -258,7 +280,8 @@ impl<'a, W: Write, R: PlanReporter> SlicePacker<'a, W, R> {
         // Multi-link regular files were skipped during parallel scan so hardlink records
         // do not waste I/O; hash the first link of this inode in the slice now.
         if self.hash_files && entry.kind == PlanKind::Regular && entry.nlink > 1 {
-            match compute_file_blake3_hex(&entry.source_path) {
+            let hash_counter = self.progress.as_deref().map(|p| &p.hashed_bytes);
+            match compute_file_blake3_hex_with_counter(&entry.source_path, hash_counter) {
                 Ok(h) => entry.blake3_hex = h,
                 Err(err) => {
                     self.reporter
@@ -322,7 +345,7 @@ struct LstatWorkerPool {
 }
 
 impl LstatWorkerPool {
-    fn new(worker_count: usize) -> Self {
+    fn new(worker_count: usize, progress: Option<&Arc<PlanProgressState>>) -> Self {
         let cap = (worker_count * 4).max(4);
         let (job_tx, job_rx) = bounded::<LstatJob>(cap);
         let (res_tx, res_rx) = bounded::<(usize, StatOutcome)>(cap);
@@ -330,14 +353,17 @@ impl LstatWorkerPool {
         for _ in 0..worker_count {
             let rx = job_rx.clone();
             let tx = res_tx.clone();
+            let prog = progress.cloned();
             workers.push(thread::spawn(move || {
+                let hash_counter = prog.as_deref().map(|p| &p.hashed_bytes);
                 while let Ok(job) = rx.recv() {
-                    let outcome = stat_entry(
+                    let outcome = stat_entry_with_progress(
                         &job.path,
                         &job.spec,
                         job.one_file_system,
                         job.hash_files,
                         job.root_device,
+                        hash_counter,
                     );
                     if tx.send((job.index, outcome)).is_err() {
                         break;
@@ -446,15 +472,17 @@ impl<W: Write, R: PlanReporter> Scanner<'_, W, R> {
                 dir.root_device,
             )
         } else {
+            let hash_counter = self.packer.progress.as_deref().map(|p| &p.hashed_bytes);
             children
                 .iter()
                 .map(|p| {
-                    stat_entry(
+                    stat_entry_with_progress(
                         p,
                         &dir.spec,
                         self.one_file_system,
                         self.hash_files,
                         dir.root_device,
+                        hash_counter,
                     )
                 })
                 .collect()
@@ -500,7 +528,15 @@ impl<W: Write, R: PlanReporter> Scanner<'_, W, R> {
     }
 
     fn scan_source(&mut self, spec: Arc<SourceSpec>) -> Result<(), PlannerError> {
-        let root = stat_entry(&spec.open_path, &spec, false, self.hash_files, None);
+        let hash_counter = self.packer.progress.as_deref().map(|p| &p.hashed_bytes);
+        let root = stat_entry_with_progress(
+            &spec.open_path,
+            &spec,
+            false,
+            self.hash_files,
+            None,
+            hash_counter,
+        );
         if let Some(w) = root.warning {
             if root.entry.is_none() {
                 return Err(PlannerError::InvalidConfig(w));
@@ -581,7 +617,7 @@ pub fn generate_plan<W: Write, R: PlanReporter>(
 
     let worker_count = cfg.io_threads.saturating_sub(1);
     let pool = if worker_count > 0 {
-        Some(LstatWorkerPool::new(worker_count))
+        Some(LstatWorkerPool::new(worker_count, cfg.progress.as_ref()))
     } else {
         None
     };
@@ -641,6 +677,7 @@ mod tests {
             hash_files: true,
             io_threads: 3,
             verbose: false,
+            progress: None,
         };
         let mut plan_bytes = Vec::new();
         let mut reporter = SilentReporter;

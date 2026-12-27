@@ -3,16 +3,20 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use clap::{Args, Parser};
-use neotape_cli::{CliError, EXIT_OK, run_cli};
+use neotape_cli::{
+    CliError, CliProgressMode, EXIT_OK, run_cli, spool_total_bytes, start_frame_read_progress,
+};
 use neotape_core::format::{ChannelType, has_frame_magic, verify_record_integrity};
 use neotape_core::protocol::{
     MAX_REPLAY_WINDOW, Message, MessageType, decode_ack_frame, decode_next_frame,
 };
 use neotape_media::socket::{SocketStream, parse_endpoint};
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
-use neotape_session::progress::write_diagnostic;
+use neotape_session::progress::{TransferCounters, resolve_progress_mode, write_diagnostic};
 
 #[derive(Debug, Args)]
 #[group(required = true, multiple = false)]
@@ -48,6 +52,10 @@ struct Cli {
     /// Extractor server socket address (`tcp://host:port` or `unix:///path`).
     #[arg(short = 'c', long, value_name = "ADDR", required = true)]
     connect: String,
+
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
 
     /// Enable internal protocol debug diagnostics.
     #[arg(long)]
@@ -182,6 +190,8 @@ impl ReadSession {
 struct ForwardedRecord {
     data: Vec<u8>,
     ack_seq: u64,
+    volume_seq: u64,
+    slice_seq: u64,
     verified_archive_end: bool,
 }
 
@@ -190,6 +200,7 @@ fn read_next_media_record(
     saw_neotape_frame: &mut bool,
     filemarks: &mut u64,
     skipped_prefix_records: &mut u64,
+    counters: &TransferCounters,
 ) -> Result<Option<ForwardedRecord>, CliError> {
     loop {
         match reader
@@ -201,6 +212,10 @@ fn read_next_media_record(
                 *filemarks += 1;
             }
             RecordEvent::Record { data, .. } => {
+                counters.input_bytes.fetch_add(
+                    u64::try_from(data.len()).expect("usize fits in u64"),
+                    Ordering::Relaxed,
+                );
                 if !*saw_neotape_frame && !has_frame_magic(&data) {
                     *skipped_prefix_records += 1;
                     continue;
@@ -210,16 +225,21 @@ fn read_next_media_record(
                 // normal mode fails with exact diagnostics and `--salvage` skips them
                 // instead of aborting on a damaged first frame or deadlocking on a bad
                 // `archive_end`. Only stop reading media on a hash-verified `archive_end`.
-                let (ack_seq, verified_archive_end) = match verify_record_integrity(&data) {
-                    Ok((hdr, _)) => (
-                        hdr.global_frame_seq_num,
-                        hdr.channel_type == ChannelType::ArchiveEnd,
-                    ),
-                    Err(_) => (raw_global_seq(&data), false),
-                };
+                let (ack_seq, volume_seq, slice_seq, verified_archive_end) =
+                    match verify_record_integrity(&data) {
+                        Ok((hdr, _)) => (
+                            hdr.global_frame_seq_num,
+                            hdr.volume_seq_num,
+                            hdr.slice_seq_num,
+                            hdr.channel_type == ChannelType::ArchiveEnd,
+                        ),
+                        Err(_) => (raw_global_seq(&data), 0, 0, false),
+                    };
                 return Ok(Some(ForwardedRecord {
                     data,
                     ack_seq,
+                    volume_seq,
+                    slice_seq,
                     verified_archive_end,
                 }));
             }
@@ -227,21 +247,12 @@ fn read_next_media_record(
     }
 }
 
-fn run(cli: Cli) -> Result<u8, CliError> {
-    let connect_addr = parse_endpoint(&cli.connect).map_err(|e| CliError::usage(e.to_string()))?;
-    let source = cli.media.into_source();
-    let mut reader = RecordReader::open(&source).map_err(|e| CliError::runtime(e.to_string()))?;
-    let mut stream =
-        SocketStream::connect(&connect_addr).map_err(|e| CliError::runtime(e.to_string()))?;
-
-    let mut session = ReadSession {
-        credits: 0,
-        pending_acks: VecDeque::new(),
-        state: MediaReadState::Reading {
-            ignore_archive_end_stop: false,
-        },
-        debug: cli.debug,
-    };
+fn forward_volume_loop(
+    reader: &mut RecordReader,
+    stream: &mut SocketStream,
+    session: &mut ReadSession,
+    counters: &TransferCounters,
+) -> Result<(u64, u64), CliError> {
     let mut record_count = 0u64;
     let mut filemark_count = 0u64;
     let mut skipped_prefix_records = 0u64;
@@ -249,7 +260,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     let max_window = usize::try_from(MAX_REPLAY_WINDOW).expect("1024 fits in usize");
 
     loop {
-        if session.drain_readable(&mut stream)? {
+        if session.drain_readable(stream)? {
             break;
         }
 
@@ -269,7 +280,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 }
                 return Err(session.fail_on_disconnect());
             };
-            session.handle_message(&mut stream, &msg)?;
+            session.handle_message(stream, &msg)?;
             continue;
         }
 
@@ -280,15 +291,16 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             let Some(msg) = msg else {
                 return Err(session.fail_on_disconnect());
             };
-            session.handle_message(&mut stream, &msg)?;
+            session.handle_message(stream, &msg)?;
             continue;
         }
 
         let next = read_next_media_record(
-            &mut reader,
+            reader,
             &mut saw_neotape_frame,
             &mut filemark_count,
             &mut skipped_prefix_records,
+            counters,
         )?;
         let Some(fwd) = next else {
             session.state = MediaReadState::DrainingAfterEof;
@@ -317,12 +329,49 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             session.state = MediaReadState::AwaitingArchiveEndClose;
             session.credits = 0;
         }
+        let fwd_len = u64::try_from(fwd.data.len()).expect("usize fits in u64");
         stream
             .write_message(&Message::frame_record(fwd.data))
             .map_err(|e| CliError::runtime(e.to_string()))?;
+        counters.output_bytes.fetch_add(fwd_len, Ordering::Relaxed);
+        counters.items.fetch_add(1, Ordering::Relaxed);
+        counters.volume.store(fwd.volume_seq, Ordering::Relaxed);
+        counters.slice.store(fwd.slice_seq, Ordering::Relaxed);
+        counters.frame.store(fwd.ack_seq, Ordering::Relaxed);
         record_count += 1;
     }
 
+    Ok((record_count, filemark_count))
+}
+
+fn run(cli: Cli) -> Result<u8, CliError> {
+    let connect_addr = parse_endpoint(&cli.connect).map_err(|e| CliError::usage(e.to_string()))?;
+    let source = cli.media.into_source();
+    let total_bytes = spool_total_bytes(std::slice::from_ref(&source));
+    let mut reader = RecordReader::open(&source).map_err(|e| CliError::runtime(e.to_string()))?;
+    let mut stream =
+        SocketStream::connect(&connect_addr).map_err(|e| CliError::runtime(e.to_string()))?;
+
+    let counters = Arc::new(TransferCounters::default());
+    let render_mode = resolve_progress_mode(cli.progress.into(), false);
+    let mut progress =
+        start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, true);
+
+    let mut session = ReadSession {
+        credits: 0,
+        pending_acks: VecDeque::new(),
+        state: MediaReadState::Reading {
+            ignore_archive_end_stop: false,
+        },
+        debug: cli.debug,
+    };
+
+    let (record_count, filemark_count) =
+        forward_volume_loop(&mut reader, &mut stream, &mut session, &counters)?;
+
+    if let Some(ref mut p) = progress {
+        p.stop();
+    }
     write_diagnostic(&format!(
         "neotape-read: volume complete: forwarded_frames={record_count} filemarks={filemark_count}"
     ));

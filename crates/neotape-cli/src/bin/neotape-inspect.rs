@@ -2,11 +2,13 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use clap::{Args, Parser};
 use neotape_cli::{
-    CliError, EXIT_ERROR, EXIT_OK, format_uid_or_none, load_signature_policy, payload_kind_name,
-    run_cli,
+    CliError, CliProgressMode, EXIT_ERROR, EXIT_OK, format_uid_or_none, load_signature_policy,
+    payload_kind_name, run_cli, spool_total_bytes, start_frame_read_progress,
 };
 use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode};
 use neotape_core::format::{
@@ -18,6 +20,7 @@ use neotape_core::validate::{
     ValidationMode,
 };
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
+use neotape_session::progress::{TransferCounters, resolve_progress_mode, write_diagnostic};
 
 #[derive(Debug, Args)]
 #[group(required = true, multiple = false)]
@@ -57,6 +60,10 @@ struct Cli {
     /// Reject unsigned or untrusted frames (requires at least one --verify-key).
     #[arg(long)]
     require_signed: bool,
+
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
 
     /// Enable internal debug diagnostics.
     #[arg(long)]
@@ -235,7 +242,7 @@ impl InspectSession {
                 ..
             }) => {
                 for w in warnings {
-                    eprintln!("neotape-inspect: warning: {w}");
+                    write_diagnostic(&format!("neotape-inspect: warning: {w}"));
                 }
                 if is_replay {
                     self.stats.replayed_frames += 1;
@@ -248,8 +255,8 @@ impl InspectSession {
                             && !self.sig_policy.requires_signed()
                             && self.stats.unsigned_frames == 1
                         {
-                            eprintln!(
-                                "neotape-inspect: warning: unsigned frame accepted because --require-signed is not set; pass --require-signed to require authentication"
+                            write_diagnostic(
+                                "neotape-inspect: warning: unsigned frame accepted because --require-signed is not set; pass --require-signed to require authentication",
                             );
                         }
                     }
@@ -331,7 +338,7 @@ impl InspectSession {
             self.stats.unsigned_frames += 1;
         }
         if self.debug {
-            eprintln!(
+            write_diagnostic(&format!(
                 "neotape-inspect: frame #{frame_num} file={file_num} gseq={} slice={} ch={:?} ch_seq={} vol={} payload={}",
                 header.global_frame_seq_num,
                 header.slice_seq_num,
@@ -339,7 +346,7 @@ impl InspectSession {
                 header.channel_frame_seq_num,
                 header.volume_seq_num,
                 header.frame_payload_size
-            );
+            ));
         }
 
         self.validate_and_tally(frame_num, data, &header);
@@ -362,8 +369,14 @@ impl InspectSession {
 fn run(cli: Cli) -> Result<u8, CliError> {
     let sig_policy = load_signature_policy(&cli.verify_keys, cli.require_signed)?;
     let source = cli.media.into_source();
+    let total_bytes = spool_total_bytes(std::slice::from_ref(&source));
     let mut reader = RecordReader::open(&source).map_err(|e| CliError::runtime(e.to_string()))?;
     let mut session = InspectSession::new(sig_policy, cli.debug);
+
+    let counters = Arc::new(TransferCounters::default());
+    let render_mode = resolve_progress_mode(cli.progress.into(), true);
+    let mut progress =
+        start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, false);
 
     println!("Source: {}", source.display_label());
     println!();
@@ -387,9 +400,29 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 );
             }
             RecordEvent::Record { data, file_num, .. } => {
+                counters.input_bytes.fetch_add(
+                    u64::try_from(data.len()).expect("usize fits in u64"),
+                    Ordering::Relaxed,
+                );
                 session.process_record(&data, file_num)?;
+                counters
+                    .items
+                    .store(session.stats.total_frames, Ordering::Relaxed);
+                if let Some(ref hdr) = session.last_header {
+                    counters
+                        .volume
+                        .store(hdr.volume_seq_num, Ordering::Relaxed);
+                    counters.slice.store(hdr.slice_seq_num, Ordering::Relaxed);
+                    counters
+                        .frame
+                        .store(hdr.global_frame_seq_num, Ordering::Relaxed);
+                }
             }
         }
+    }
+
+    if let Some(ref mut p) = progress {
+        p.stop();
     }
 
     if session.stats.total_frames == 0 {

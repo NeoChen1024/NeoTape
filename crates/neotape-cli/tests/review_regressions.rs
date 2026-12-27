@@ -1037,3 +1037,119 @@ fn salvage_interrupts_idle_reader_and_rejects_zero_recovered_frames() {
         "expected N2 mismatch warning ({expected_warn}) in stderr:\n{err_c}"
     );
 }
+
+#[test]
+fn cli_and_c99_rescue_progress_flags_emit_status_on_always_and_reject_invalid() {
+    // 1. Every one of the 11 Rust CLI binaries must expose --progress in --help.
+    let bins = [
+        env!("CARGO_BIN_EXE_mt-pax"),
+        env!("CARGO_BIN_EXE_neotape-plan"),
+        env!("CARGO_BIN_EXE_neotape-archiver"),
+        env!("CARGO_BIN_EXE_neotape-raw-store"),
+        env!("CARGO_BIN_EXE_neotape-write"),
+        env!("CARGO_BIN_EXE_neotape-read"),
+        env!("CARGO_BIN_EXE_neotape-extractor"),
+        env!("CARGO_BIN_EXE_neotape-inspect"),
+        env!("CARGO_BIN_EXE_neotape-scan"),
+        env!("CARGO_BIN_EXE_neotape-catalog"),
+        env!("CARGO_BIN_EXE_neotape-dump"),
+    ];
+    for bin in bins {
+        let out = Command::new(bin).arg("--help").output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{bin} --help failed");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("--progress"),
+            "{bin} --help missing --progress"
+        );
+    }
+
+    let tmp = TempDir::new().unwrap();
+
+    // 2. Rust `neotape-raw-store --progress=always` with a known-size input file paused >1.1s
+    //    must emit a 1-second mbuffer status line with `%` and `eta` on non-TTY stderr.
+    let src = tmp.path().join("raw.bin");
+    fs::write(&src, vec![0x55u8; 64 * 1024]).unwrap();
+    let sock = tmp.path().join("prog.sock");
+    let uri = format!("unix://{}", sock.display());
+    let mut store = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+            .args(["--listen", &uri, "-i"])
+            .arg(&src)
+            .args(["-b", "8K", "-n", "prog-test", "--progress=always"])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock, &mut store);
+    thread::sleep(Duration::from_millis(1250));
+    let w = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["--connect", &uri, "--null", "--progress=never"])
+        .output()
+        .unwrap();
+    assert_eq!(w.status.code(), Some(0));
+    let store_out = store.wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(store_out.status.code(), Some(0));
+    let store_err = String::from_utf8_lossy(&store_out.stderr);
+    assert!(
+        store_err.contains("in @") && store_err.contains("eta "),
+        "expected 1-second progress with ETA on neotape-raw-store stderr:\n{store_err}"
+    );
+}
+
+#[test]
+fn c99_rescue_progress_always_emits_status_and_rejects_invalid() {
+    let tmp = TempDir::new().unwrap();
+    let (_, rescue_bin) = build_rescue_from_bundle(tmp.path());
+    let mut fb = FrameBuilder::new(FrameBuilderConfig {
+        payload_kind: PayloadKind::Raw,
+        volume_block_size_kib: 64,
+        archive_name: "c99-prog".to_owned(),
+        archive_uid: [0x88u8; 32],
+        base_archive_uid: [0u8; 32],
+        created_utc: 1_718_400_000,
+        signed: false,
+        first_global_seq: 1,
+        initial_content_bytes: 0,
+        initial_archive_digest: [0u8; 32],
+    })
+    .unwrap();
+    fb.begin_content_slice(1).unwrap();
+    let mut frames_blob = Vec::new();
+    let payload = vec![0x7Au8; 512 * 1024];
+    for f in fb.feed(&payload).unwrap() {
+        frames_blob.extend_from_slice(&f.record);
+    }
+    frames_blob.extend_from_slice(&fb.finish_stream().unwrap().record);
+    frames_blob.extend_from_slice(&fb.build_archive_end().unwrap().record);
+    let spool = tmp.path().join("c99-spool");
+    fs::create_dir(&spool).unwrap();
+    fs::write(spool.join("NT000000.NTS"), &frames_blob).unwrap();
+
+    let bad = Command::new(&rescue_bin)
+        .args(["--progress=bogus", "--spool"])
+        .arg(&spool)
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    let mut child = Command::new(&rescue_bin)
+        .args(["-B", "2M", "--progress=always", "--spool"])
+        .arg(&spool)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Hold stdout unread >1.15s so the 1-second progress thread ticks while writer blocks on pipe.
+    thread::sleep(Duration::from_millis(1250));
+    let mut got = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut got).unwrap();
+    let c99_out = ChildGuard::new(child).wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(c99_out.status.code(), Some(0));
+    assert_eq!(got, payload);
+    let c99_err = String::from_utf8_lossy(&c99_out.stderr);
+    assert!(
+        c99_err.contains("in @") && c99_err.contains("eta ") && c99_err.contains("buf "),
+        "expected C99 1-second progress with ETA and buf on stderr:\n{c99_err}"
+    );
+}

@@ -4,10 +4,12 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use clap::Parser;
 use neotape_cli::{
-    CliError, EXIT_OK, UidSalt, current_utc_seconds, load_optional_signer,
+    CliError, CliProgressMode, EXIT_OK, UidSalt, current_utc_seconds, load_optional_signer,
     parse_block_size_kib_arg, parse_created_utc_cli, parse_uid_hex_arg, parse_uid_salt_arg,
     resolve_archive_uid, run_cli,
 };
@@ -16,7 +18,11 @@ use neotape_core::format::{ARCHIVE_UID_SIZE, ArchiveUid, PayloadKind};
 use neotape_core::protocol::MAX_REPLAY_WINDOW;
 use neotape_media::socket::parse_endpoint;
 use neotape_session::frame_builder::{FrameBuilder, FrameBuilderConfig};
-use neotape_session::progress::write_diagnostic;
+use neotape_session::progress::{
+    PeriodicProgress, ProgressRenderMode, RateSampler, TransferCounters, count_rate,
+    fmt_seq_or_dash, format_total_and_timing, humanize_bytes, resolve_progress_mode,
+    write_diagnostic, write_progress_rendered,
+};
 use neotape_session::volume_server::{
     VolumeQueueSender, VolumeServerOptions, run_volume_server,
 };
@@ -88,15 +94,48 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     sign_passphrase_file: Option<PathBuf>,
 
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
+
     /// Enable internal protocol debug diagnostics.
     #[arg(long)]
     debug: bool,
+}
+
+fn start_raw_store_progress(
+    counters: Arc<TransferCounters>,
+    render_mode: ProgressRenderMode,
+    total_bytes: Option<u64>,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let input = counters.input_bytes.load(Ordering::Relaxed);
+        let output = counters.output_bytes.load(Ordering::Relaxed);
+        let frames = counters.items.load(Ordering::Relaxed);
+        let vol = counters.volume.load(Ordering::Relaxed);
+        let gseq = counters.frame.load(Ordering::Relaxed);
+        let rates = sampler.sample(input, output, frames);
+        let timing = format_total_and_timing(input, total_bytes, sampler.elapsed());
+        write_progress_rendered(
+            render_mode,
+            &format!(
+                "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, frame {:>9}, {timing}",
+                humanize_bytes(rates.input_bps),
+                humanize_bytes(rates.output_bps),
+                count_rate(rates.items_per_sec),
+                fmt_seq_or_dash(vol),
+                fmt_seq_or_dash(gseq),
+            ),
+        );
+    })
 }
 
 fn produce_raw_stream(
     mut input: Box<dyn Read + Send>,
     cfg: FrameBuilderConfig,
     queue: &VolumeQueueSender,
+    counters: &TransferCounters,
 ) -> Result<(), String> {
     let mut builder = FrameBuilder::new(cfg).map_err(|e| e.to_string())?;
     builder.begin_content_slice(1).map_err(|e| e.to_string())?;
@@ -109,6 +148,9 @@ fn produce_raw_stream(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("read input failed: {e}")),
         };
+        counters
+            .input_bytes
+            .fetch_add(u64::try_from(n).expect("usize fits in u64"), Ordering::Relaxed);
         let frames = builder.feed(&buf[..n]).map_err(|e| e.to_string())?;
         for frame in frames {
             queue.send_frame(frame)?;
@@ -141,12 +183,19 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         created_utc,
     )?;
 
-    let input: Box<dyn Read + Send> = if cli.input.as_os_str() == "-" {
-        Box::new(io::stdin())
+    let (input, total_bytes): (Box<dyn Read + Send>, Option<u64>) = if cli.input.as_os_str() == "-"
+    {
+        (Box::new(io::stdin()), None)
     } else {
         let f = File::open(&cli.input)
             .map_err(|e| CliError::runtime(format!("open {}: {e}", cli.input.display())))?;
-        Box::new(f)
+        let total = f
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len())
+            .filter(|&len| len > 0);
+        (Box::new(f), total)
     };
 
     let is_signed = signer.is_some();
@@ -168,6 +217,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         hex_encode(&archive_uid)
     ));
 
+    let counters = Arc::new(TransferCounters::default());
     let server_opts = VolumeServerOptions {
         listen_address: listen_addr,
         listen_display: cli.listen,
@@ -180,13 +230,20 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         initial_volume_seq_num: 1,
         frame_signer: signer,
         on_ack: None,
+        progress_counters: Some(Arc::clone(&counters)),
         debug: cli.debug,
     };
 
+    let render_mode = resolve_progress_mode(cli.progress.into(), false);
+    let mut progress = start_raw_store_progress(Arc::clone(&counters), render_mode, total_bytes);
+    let prod_counters = Arc::clone(&counters);
     let summary = run_volume_server(server_opts, move |queue| {
-        produce_raw_stream(input, fb_cfg, &queue)
+        produce_raw_stream(input, fb_cfg, &queue, &prod_counters)
     })
     .map_err(|e| CliError::runtime(e.to_string()))?;
+    if let Some(ref mut p) = progress {
+        p.stop();
+    }
 
     write_diagnostic(&format!(
         "neotape-raw-store: archive complete: volumes={} committed_frames={} frame_transmissions={} connections={} uncommitted_disconnects={}",

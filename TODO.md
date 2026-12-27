@@ -18,6 +18,33 @@ implemented. Normative format and protocol rules remain in
   sanity check, without modifying drive settings; see
   [docs/spec/08-security.md](docs/spec/08-security.md)).
 
+## CLI Usability Improvements
+
+- [ ] **Interactive multi-volume prompting on `neotape-write` and `neotape-read`**
+  Add `--prompt-next` (with optional `--eject`) to `neotape-write` and
+  `neotape-read` so multi-cartridge runs do not require a manual shell loop or
+  repeated `mt` invocations.
+- [ ] **Summary-only mode for `neotape-inspect`**
+  Add `--summary` (or `-q`) to omit the per-frame table on large tapes while
+  printing the archive summary and compliance result (enabling inline stderr
+  progress even when stdout is a terminal).
+- [ ] **Cleaner `--help` layout, human-readable defaults, and shell completions**
+  Display byte-size defaults in `--help` as `64G` / `256M` instead of raw
+  decimal integers, group options with `clap` `help_heading` sections and
+  `after_help` examples, and add shell completion generation (`bash`, `zsh`,
+  `fish`).
+- [ ] **Human-readable and machine-readable listing formats**
+  Add `-H` / `--human-readable` sizes and optional `--json` output to
+  `neotape-catalog` and `neotape-inspect`.
+- [ ] **Consistent `-v` verbosity semantics across `neotape-plan`, `mt-pax`, and `neotape-archiver`**
+  Align `-v` and `-vv` levels now that periodic progress is controlled
+  independently by `--progress`.
+- [ ] **Actionable client-side error propagation and permission preservation**
+  Surface producer `error` frames cleanly on `neotape-write` instead of
+  reporting `Broken pipe`, add recovery hints to common media/position errors,
+  and preserve existing file permissions (for example `0600`) when
+  `AtomicOutputWriter` replaces a regular file.
+
 ## Workflow & Tooling Extensions
 
 - [ ] **Off-Media Archive Summary Report**

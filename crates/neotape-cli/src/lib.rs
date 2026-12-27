@@ -4,10 +4,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::ArgMatches;
+use clap::{ArgMatches, ValueEnum};
 use neotape_core::common::{
     hex_decode_fixed, hex_decode_lower, hex_encode, parse_byte_size, parse_created_utc_arg,
 };
@@ -20,13 +21,159 @@ use neotape_core::signature::{
     read_passphrase_file,
 };
 use neotape_core::validate::SignaturePolicy;
+use neotape_media::spool::scan_spool_files;
 use neotape_media::tape::MediaSource;
+use neotape_pax::pipeline::PaxProgressState;
+use neotape_session::progress::{
+    PeriodicProgress, ProgressMode, ProgressRenderMode, RateSampler, TransferCounters,
+    buffer_percent, count_rate, fmt_seq_or_dash, format_total_and_timing, humanize_bytes,
+    write_progress_rendered,
+};
 
 /// Shared exit status codes matching the NeoTape CLI contract.
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_VOLUME_FULL: u8 = 3;
+
+/// Shared `--progress <auto|always|never>` CLI flag enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum CliProgressMode {
+    /// Show 1-second progress on stderr when stderr is a TTY and stdout is not conflicting.
+    #[default]
+    Auto,
+    /// Always show 1-second progress (inline on TTY, newline-terminated otherwise).
+    Always,
+    /// Disable periodic progress output.
+    Never,
+}
+
+impl From<CliProgressMode> for ProgressMode {
+    fn from(value: CliProgressMode) -> Self {
+        match value {
+            CliProgressMode::Auto => Self::Auto,
+            CliProgressMode::Always => Self::Always,
+            CliProgressMode::Never => Self::Never,
+        }
+    }
+}
+
+/// Sum total byte size across `.NTS` spool files when all `sources` are spools (for % / ETA).
+/// Returns `None` if any source is a tape device or the total size is 0.
+#[must_use]
+pub fn spool_total_bytes(sources: &[MediaSource]) -> Option<u64> {
+    if sources.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    for src in sources {
+        let MediaSource::Spool(dir) = src else {
+            return None;
+        };
+        let Ok(scan) = scan_spool_files(dir) else {
+            return None;
+        };
+        for (_, path) in scan.files {
+            if let Ok(meta) = fs::metadata(path) {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// Start a 1-second mbuffer-style progress reporter for PAX producers (`mt-pax`, `neotape-archiver`).
+///
+/// When `plan_totals` is `Some((total_apparent_bytes, total_slices))`, reports `slice N/M`,
+/// percentage, and ETA against `input_bytes` (matching apparent source file size).
+#[must_use]
+pub fn start_pax_progress(
+    stats: Arc<PaxProgressState>,
+    render_mode: ProgressRenderMode,
+    plan_totals: Option<(u64, u64)>,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let input = stats.input_bytes.load(Ordering::Relaxed);
+        let output = stats.output_bytes.load(Ordering::Relaxed);
+        let entries = stats.walked_entries.load(Ordering::Relaxed);
+        let slice = stats.current_slice.load(Ordering::Relaxed);
+        let used = stats.buffer_used.load(Ordering::Relaxed);
+        let cap = stats.buffer_capacity.load(Ordering::Relaxed);
+        let rates = sampler.sample(input, output, entries);
+        let (slice_label, timing) = match plan_totals {
+            Some((total_bytes, total_slices)) if total_bytes > 0 => {
+                let sl = if total_slices > 0 {
+                    format!("{slice}/{total_slices}")
+                } else {
+                    slice.to_string()
+                };
+                (
+                    sl,
+                    format_total_and_timing(input, Some(total_bytes), sampler.elapsed()),
+                )
+            }
+            _ => (
+                slice.to_string(),
+                format_total_and_timing(output, None, sampler.elapsed()),
+            ),
+        };
+        write_progress_rendered(
+            render_mode,
+            &format!(
+                "in @ {:>6}/s, out @ {:>6}/s, files @ {:>6}/s, slice {:>6}, {timing}, buf {:3}%",
+                humanize_bytes(rates.input_bps),
+                humanize_bytes(rates.output_bps),
+                count_rate(rates.items_per_sec),
+                slice_label,
+                buffer_percent(used, cap),
+            ),
+        );
+    })
+}
+
+/// Start a 1-second mbuffer-style progress reporter for frame-reading tools
+/// (`neotape-read`, `neotape-inspect`, `neotape-scan --resume-output`).
+#[must_use]
+pub fn start_frame_read_progress(
+    counters: Arc<TransferCounters>,
+    render_mode: ProgressRenderMode,
+    total_bytes: Option<u64>,
+    show_output_rate: bool,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let input = counters.input_bytes.load(Ordering::Relaxed);
+        let output = counters.output_bytes.load(Ordering::Relaxed);
+        let frames = counters.items.load(Ordering::Relaxed);
+        let vol = counters.volume.load(Ordering::Relaxed);
+        let slice = counters.slice.load(Ordering::Relaxed);
+        let gseq = counters.frame.load(Ordering::Relaxed);
+        let rates = sampler.sample(input, output, frames);
+        let timing = format_total_and_timing(input, total_bytes, sampler.elapsed());
+        let line = if show_output_rate {
+            format!(
+                "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, slice {:>4}, frame {:>9}, {timing}",
+                humanize_bytes(rates.input_bps),
+                humanize_bytes(rates.output_bps),
+                count_rate(rates.items_per_sec),
+                fmt_seq_or_dash(vol),
+                fmt_seq_or_dash(slice),
+                fmt_seq_or_dash(gseq),
+            )
+        } else {
+            format!(
+                "read @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, slice {:>4}, frame {:>9}, {timing}",
+                humanize_bytes(rates.input_bps),
+                count_rate(rates.items_per_sec),
+                fmt_seq_or_dash(vol),
+                fmt_seq_or_dash(slice),
+                fmt_seq_or_dash(gseq),
+            )
+        };
+        write_progress_rendered(render_mode, &line);
+    })
+}
 
 /// Structured CLI error distinguishing exit status 2 (usage) from status 1 (runtime).
 #[derive(Debug)]

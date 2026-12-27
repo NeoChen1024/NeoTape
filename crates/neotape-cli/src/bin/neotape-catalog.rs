@@ -4,16 +4,23 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use neotape_cli::{
-    AtomicOutputWriter, CliError, EXIT_OK, collect_ordered_media_sources, load_signature_policy,
-    parse_size_arg, run_cli,
+    AtomicOutputWriter, CliError, CliProgressMode, EXIT_OK, collect_ordered_media_sources,
+    load_signature_policy, parse_size_arg, run_cli,
 };
 use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601};
 use neotape_core::plan::{DEFAULT_METADATA_BUFFER_BYTES, HardlinkBudgetPolicy, PlanReader};
 use neotape_media::tape::MediaSource;
 use neotape_session::catalog::CatalogReader;
+use neotape_session::progress::{
+    PeriodicProgress, ProgressRenderMode, RateSampler, TransferCounters, count_rate,
+    format_total_and_timing, humanize_bytes, resolve_progress_mode, write_diagnostic,
+    write_progress_rendered,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CatalogFormat {
@@ -78,6 +85,10 @@ struct Cli {
     /// Reject unsigned or untrusted catalog frames (requires --verify-key; media mode only).
     #[arg(long)]
     require_signed: bool,
+
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
 }
 
 fn format_owner(name: &[u8], id: Option<u32>) -> String {
@@ -92,7 +103,7 @@ fn format_owner(name: &[u8], id: Option<u32>) -> String {
 
 fn emit_plan_warnings(warnings: Vec<String>) {
     for w in warnings {
-        eprintln!("neotape-catalog: warning: {w}");
+        write_diagnostic(&format!("neotape-catalog: warning: {w}"));
     }
 }
 
@@ -200,7 +211,7 @@ struct WarningDrainingCatalog {
 impl WarningDrainingCatalog {
     fn emit_warnings(&mut self) {
         for w in self.inner.take_warnings() {
-            eprintln!("neotape-catalog: warning: {w}");
+            write_diagnostic(&format!("neotape-catalog: warning: {w}"));
         }
     }
 }
@@ -219,6 +230,46 @@ impl Drop for WarningDrainingCatalog {
     }
 }
 
+struct CountingReader<R> {
+    inner: R,
+    counters: Arc<TransferCounters>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.counters
+            .input_bytes
+            .fetch_add(u64::try_from(n).expect("usize fits in u64"), Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+fn start_catalog_progress(
+    counters: Arc<TransferCounters>,
+    render_mode: ProgressRenderMode,
+    total_bytes: Option<u64>,
+    media_mode: bool,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let input = counters.input_bytes.load(Ordering::Relaxed);
+        let frames = counters.items.load(Ordering::Relaxed);
+        let rates = sampler.sample(input, 0, frames);
+        let timing = format_total_and_timing(input, total_bytes, sampler.elapsed());
+        let line = if media_mode {
+            format!(
+                "read @ {:>6}/s, frames @ {:>6}/s, {timing}",
+                humanize_bytes(rates.input_bps),
+                count_rate(rates.items_per_sec),
+            )
+        } else {
+            format!("read @ {:>6}/s, {timing}", humanize_bytes(rates.input_bps))
+        };
+        write_progress_rendered(render_mode, &line);
+    })
+}
+
 fn run(cli: Cli, sources: Vec<MediaSource>) -> Result<u8, CliError> {
     let has_media = !sources.is_empty();
     let has_plan = cli.plan.is_some();
@@ -233,19 +284,46 @@ fn run(cli: Cli, sources: Vec<MediaSource>) -> Result<u8, CliError> {
         ));
     }
 
+    let stdout_output = cli
+        .output
+        .as_deref()
+        .is_none_or(|p| p.as_os_str() == "-");
+    let render_mode = resolve_progress_mode(cli.progress.into(), stdout_output);
+    let counters = Arc::new(TransferCounters::default());
+
     let mut output = AtomicOutputWriter::open(cli.output.as_deref())
         .map_err(|e| CliError::runtime(format!("open output failed: {e}")))?;
 
     if let Some(plan_path) = cli.plan {
         let file = File::open(&plan_path)
             .map_err(|e| CliError::runtime(format!("open {}: {e}", plan_path.display())))?;
-        process_stream(cli.format, cli.metadata_buffer_size, file, &mut output)?;
+        let total_bytes = file
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len())
+            .filter(|&n| n > 0);
+        let mut progress =
+            start_catalog_progress(Arc::clone(&counters), render_mode, total_bytes, false);
+        let counting = CountingReader {
+            inner: file,
+            counters: Arc::clone(&counters),
+        };
+        process_stream(cli.format, cli.metadata_buffer_size, counting, &mut output)?;
+        if let Some(ref mut p) = progress {
+            p.stop();
+        }
     } else {
         let sig_policy = load_signature_policy(&cli.verify_keys, cli.require_signed)?;
         let cat = CatalogReader::from_sources(sources, sig_policy)
-            .map_err(|e| CliError::runtime(e.to_string()))?;
+            .map_err(|e| CliError::runtime(e.to_string()))?
+            .with_progress_counters(Arc::clone(&counters));
+        let mut progress = start_catalog_progress(Arc::clone(&counters), render_mode, None, true);
         let wrapped = WarningDrainingCatalog { inner: cat };
         process_stream(cli.format, cli.metadata_buffer_size, wrapped, &mut output)?;
+        if let Some(ref mut p) = progress {
+            p.stop();
+        }
     }
 
     output

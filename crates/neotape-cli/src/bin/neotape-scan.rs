@@ -5,11 +5,14 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 use neotape_cli::{
-    CliError, EXIT_ERROR, EXIT_OK, channel_type_name, collect_ordered_media_sources,
-    payload_kind_name, run_cli,
+    CliError, CliProgressMode, EXIT_ERROR, EXIT_OK, channel_type_name,
+    collect_ordered_media_sources, payload_kind_name, run_cli, spool_total_bytes,
+    start_frame_read_progress,
 };
 use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode};
 use neotape_core::format::{ArchiveUid, ChannelType, FrameHeader, decode_header, has_frame_magic};
@@ -20,6 +23,10 @@ use neotape_core::signature::signature_key_id;
 use neotape_core::validate::{FrameDecision, FrameValidator, SignaturePolicy, ValidationMode};
 use neotape_media::spool::{read_spool_file_prefix, scan_spool_files};
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
+use neotape_session::progress::{
+    PeriodicProgress, ProgressRenderMode, RateSampler, TransferCounters, count_rate,
+    format_duration, resolve_progress_mode, write_diagnostic, write_progress_rendered,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,6 +50,10 @@ struct Cli {
     /// Print every tape file's first frame and whether it starts a new archive.
     #[arg(short = 'v', long)]
     verbose: bool,
+
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
 }
 
 struct ScanAccumulator {
@@ -64,11 +75,11 @@ impl ScanAccumulator {
         self.tapefiles_scanned += 1;
         let is_new = self.seen_uids.insert(header.archive_uid);
         if is_new && header.has_base_archive() {
-            eprintln!(
+            write_diagnostic(&format!(
                 "neotape-scan: warning: archive {} depends on parent base_archive_uid={}",
                 hex_encode(&header.archive_uid),
                 hex_encode(&header.base_archive_uid)
-            );
+            ));
         }
 
         let uid_hex = hex_encode(&header.archive_uid);
@@ -98,14 +109,37 @@ impl ScanAccumulator {
     }
 }
 
+fn start_fast_scan_progress(
+    counters: Arc<TransferCounters>,
+    render_mode: ProgressRenderMode,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let tapefiles = counters.items.load(Ordering::Relaxed);
+        let archives = counters.frame.load(Ordering::Relaxed);
+        let rates = sampler.sample(0, 0, tapefiles);
+        let elapsed = format_duration(sampler.elapsed().as_secs());
+        write_progress_rendered(
+            render_mode,
+            &format!(
+                "tapefiles {:>6} ({:>6}/s), archives {:>4}, {elapsed}",
+                count_rate(tapefiles),
+                count_rate(rates.items_per_sec),
+                archives,
+            ),
+        );
+    })
+}
+
 fn scan_spool_fast(
     root: &Path,
     acc: &mut ScanAccumulator,
     verbose: bool,
+    counters: &TransferCounters,
 ) -> Result<Vec<String>, CliError> {
     let scan = scan_spool_files(root).map_err(|e| CliError::runtime(e.to_string()))?;
     for w in scan.warnings {
-        eprintln!("neotape-scan: warning: {w}");
+        write_diagnostic(&format!("neotape-scan: warning: {w}"));
     }
     let mut issues = Vec::new();
     let mut saw_frame = false;
@@ -133,7 +167,14 @@ fn scan_spool_fast(
         }
         saw_frame = true;
         match decode_header(&prefix) {
-            Ok(hdr) => acc.record_first_frame(file_num, &hdr),
+            Ok(hdr) => {
+                acc.record_first_frame(file_num, &hdr);
+                counters.items.store(acc.tapefiles_scanned, Ordering::Relaxed);
+                counters.frame.store(
+                    u64::try_from(acc.seen_uids.len()).expect("usize fits in u64"),
+                    Ordering::Relaxed,
+                );
+            }
             Err(e) => issues.push(format!("tapefile #{file_num} ({name}): {e}")),
         }
     }
@@ -144,6 +185,7 @@ fn scan_tape_fast(
     dev: &Path,
     acc: &mut ScanAccumulator,
     verbose: bool,
+    counters: &TransferCounters,
 ) -> Result<Vec<String>, CliError> {
     let mut reader = RecordReader::open(&MediaSource::Tape(dev.to_path_buf()))
         .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -172,7 +214,14 @@ fn scan_tape_fast(
                 }
                 saw_frame = true;
                 match decode_header(&data) {
-                    Ok(hdr) => acc.record_first_frame(file_num, &hdr),
+                    Ok(hdr) => {
+                        acc.record_first_frame(file_num, &hdr);
+                        counters.items.store(acc.tapefiles_scanned, Ordering::Relaxed);
+                        counters.frame.store(
+                            u64::try_from(acc.seen_uids.len()).expect("usize fits in u64"),
+                            Ordering::Relaxed,
+                        );
+                    }
                     Err(e) => issues.push(format!("tapefile #{file_num} ({source_name}): {e}")),
                 }
                 reader
@@ -245,6 +294,7 @@ fn scan_volume_for_resume(
     state: &mut ResumeScanState,
     acc: &mut ScanAccumulator,
     verbose: bool,
+    counters: &TransferCounters,
 ) -> Result<(), CliError> {
     println!("Source: {}", source.display_label());
     let mut reader = RecordReader::open(source).map_err(|e| CliError::runtime(e.to_string()))?;
@@ -265,6 +315,10 @@ fn scan_volume_for_resume(
                 file_num,
                 source_name,
             } => {
+                counters.input_bytes.fetch_add(
+                    u64::try_from(data.len()).expect("usize fits in u64"),
+                    Ordering::Relaxed,
+                );
                 if !saw_frame_on_volume && !has_frame_magic(&data) {
                     if verbose && first_in_file {
                         println!("Tapefile #{file_num}: non-NeoTape prefix");
@@ -302,8 +356,18 @@ fn scan_volume_for_resume(
                         ..
                     }) => {
                         for w in warnings {
-                            eprintln!("neotape-scan: warning: {w}");
+                            write_diagnostic(&format!("neotape-scan: warning: {w}"));
                         }
+                        counters.items.fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .volume
+                            .store(header.volume_seq_num, Ordering::Relaxed);
+                        counters
+                            .slice
+                            .store(header.slice_seq_num, Ordering::Relaxed);
+                        counters
+                            .frame
+                            .store(header.global_frame_seq_num, Ordering::Relaxed);
                         if first_in_file {
                             acc.record_first_frame(file_num, &header);
                             first_in_file = false;
@@ -333,12 +397,13 @@ fn scan_for_resume(
     sources: &[MediaSource],
     acc: &mut ScanAccumulator,
     verbose: bool,
+    counters: &TransferCounters,
 ) -> Result<ResumeScanState, CliError> {
     let mut validator = FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly)
         .map_err(|e| CliError::runtime(e.to_string()))?;
     let mut state = ResumeScanState::new();
     for source in sources {
-        scan_volume_for_resume(source, &mut validator, &mut state, acc, verbose)?;
+        scan_volume_for_resume(source, &mut validator, &mut state, acc, verbose, counters)?;
     }
     Ok(state)
 }
@@ -399,20 +464,33 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
         ));
     }
 
+    let counters = Arc::new(TransferCounters::default());
+    let render_mode = resolve_progress_mode(cli.progress.into(), true);
     let mut acc = ScanAccumulator::new(cli.verbose);
     let issues = if let Some(ref resume_path) = cli.resume_output {
-        let state = scan_for_resume(sources, &mut acc, cli.verbose)?;
+        let total_bytes = spool_total_bytes(sources);
+        let mut progress =
+            start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, false);
+        let state = scan_for_resume(sources, &mut acc, cli.verbose, &counters)?;
+        if let Some(ref mut p) = progress {
+            p.stop();
+        }
         if state.issues.is_empty() {
             write_resume_output(resume_path, &state, acc.seen_uids.len())?;
         }
         state.issues
     } else {
+        let mut progress = start_fast_scan_progress(Arc::clone(&counters), render_mode);
         let source = &sources[0];
         println!("Source: {}", source.display_label());
-        match source {
-            MediaSource::Spool(root) => scan_spool_fast(root, &mut acc, cli.verbose)?,
-            MediaSource::Tape(dev) => scan_tape_fast(dev, &mut acc, cli.verbose)?,
+        let res = match source {
+            MediaSource::Spool(root) => scan_spool_fast(root, &mut acc, cli.verbose, &counters)?,
+            MediaSource::Tape(dev) => scan_tape_fast(dev, &mut acc, cli.verbose, &counters)?,
+        };
+        if let Some(ref mut p) = progress {
+            p.stop();
         }
+        res
     };
 
     println!("Unique archives found: {}", acc.seen_uids.len());

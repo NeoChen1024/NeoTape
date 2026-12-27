@@ -4,6 +4,7 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use neotape_core::format::{ArchiveEndSideband, ChannelType, FIXED_HEADER_SIZE};
@@ -16,7 +17,11 @@ use neotape_media::socket::{
 };
 use thiserror::Error;
 
-use crate::progress::write_diagnostic;
+use crate::progress::{
+    PeriodicProgress, ProgressMode, ProgressRenderMode, RateSampler, TransferCounters, count_rate,
+    fmt_seq_or_dash, format_total_and_timing, humanize_bytes, resolve_progress_mode,
+    write_diagnostic, write_progress_rendered,
+};
 
 const INITIAL_CREDITS: u32 = 16;
 const OFF_GLOBAL_FRAME_SEQ_NUM: usize = 192;
@@ -120,6 +125,8 @@ pub struct ExtractorOptions {
     pub listen_display: String,
     pub sig_policy: SignaturePolicy,
     pub salvage: bool,
+    pub progress_mode: ProgressMode,
+    pub stdout_streams_text: bool,
     pub debug: bool,
 }
 
@@ -151,6 +158,7 @@ struct ExtractorState {
     emitted_content_bytes: u64,
     processed_frames: u64,
     fatal_error: Option<String>,
+    counters: Arc<TransferCounters>,
 }
 
 enum RecordOutcome {
@@ -227,6 +235,10 @@ impl ExtractorState {
                 self.emitted_content_bytes = self
                     .emitted_content_bytes
                     .saturating_add(u64::try_from(payload.len()).expect("payload fits in u64"));
+                self.counters.output_bytes.fetch_add(
+                    u64::try_from(payload.len()).expect("payload fits in u64"),
+                    Ordering::Relaxed,
+                );
                 self.output_slice_seq = Some(header.slice_seq_num);
             }
             ChannelType::ArchiveEnd => {
@@ -262,6 +274,11 @@ impl ExtractorState {
         match decision {
             FrameDecision::SalvageSkipped { warning } => {
                 write_diagnostic(&format!("neotape-extractor: {warning}"));
+                self.counters.input_bytes.fetch_add(
+                    u64::try_from(data.len()).expect("usize fits in u64"),
+                    Ordering::Relaxed,
+                );
+                self.counters.skipped.fetch_add(1, Ordering::Relaxed);
                 RecordOutcome::Accepted {
                     global_seq: raw_global_seq(data),
                     emitted_new: false,
@@ -270,6 +287,20 @@ impl ExtractorState {
             FrameDecision::AdvisoryCatalogDropped { header, warning } => {
                 write_diagnostic(&format!("neotape-extractor: warning: {warning}"));
                 self.processed_frames += 1;
+                self.counters.input_bytes.fetch_add(
+                    u64::try_from(data.len()).expect("usize fits in u64"),
+                    Ordering::Relaxed,
+                );
+                self.counters.items.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .volume
+                    .store(header.volume_seq_num, Ordering::Relaxed);
+                self.counters
+                    .slice
+                    .store(header.slice_seq_num, Ordering::Relaxed);
+                self.counters
+                    .frame
+                    .store(header.global_frame_seq_num, Ordering::Relaxed);
                 RecordOutcome::Accepted {
                     global_seq: header.global_frame_seq_num,
                     emitted_new: true,
@@ -286,6 +317,10 @@ impl ExtractorState {
                     write_diagnostic(&format!("neotape-extractor: warning: {w}"));
                 }
                 self.maybe_warn_signature(signature_status);
+                self.counters.input_bytes.fetch_add(
+                    u64::try_from(data.len()).expect("usize fits in u64"),
+                    Ordering::Relaxed,
+                );
                 if is_replay {
                     write_diagnostic(&format!(
                         "neotape-extractor: suppressed replay global_seq={}",
@@ -298,6 +333,16 @@ impl ExtractorState {
                 }
 
                 self.processed_frames += 1;
+                self.counters.items.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .volume
+                    .store(header.volume_seq_num, Ordering::Relaxed);
+                self.counters
+                    .slice
+                    .store(header.slice_seq_num, Ordering::Relaxed);
+                self.counters
+                    .frame
+                    .store(header.global_frame_seq_num, Ordering::Relaxed);
                 let payload_len = usize::try_from(header.frame_payload_size)
                     .expect("frame_payload_size fits in usize");
                 let payload = &data[FIXED_HEADER_SIZE..FIXED_HEADER_SIZE + payload_len];
@@ -532,6 +577,41 @@ pub struct ExtractorSummary {
     pub reached_archive_end: bool,
 }
 
+fn start_extractor_progress(
+    counters: Arc<TransferCounters>,
+    render_mode: ProgressRenderMode,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let input = counters.input_bytes.load(Ordering::Relaxed);
+        let output = counters.output_bytes.load(Ordering::Relaxed);
+        let frames = counters.items.load(Ordering::Relaxed);
+        let vol = counters.volume.load(Ordering::Relaxed);
+        let slice = counters.slice.load(Ordering::Relaxed);
+        let gseq = counters.frame.load(Ordering::Relaxed);
+        let skipped = counters.skipped.load(Ordering::Relaxed);
+        let rates = sampler.sample(input, output, frames);
+        let timing = format_total_and_timing(output, None, sampler.elapsed());
+        let skip_suffix = if skipped > 0 {
+            format!(", skipped {skipped}")
+        } else {
+            String::new()
+        };
+        write_progress_rendered(
+            render_mode,
+            &format!(
+                "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, slice {:>4}, frame {:>9}, {timing}{skip_suffix}",
+                humanize_bytes(rates.input_bps),
+                humanize_bytes(rates.output_bps),
+                count_rate(rates.items_per_sec),
+                fmt_seq_or_dash(vol),
+                fmt_seq_or_dash(slice),
+                fmt_seq_or_dash(gseq),
+            ),
+        );
+    })
+}
+
 /// Listen for sequential `neotape-read` connections until clean `archive_end` (or
 /// `SIGINT`/`SIGTERM` in salvage mode), returning an [`ExtractorSummary`].
 pub fn run_tcp_extractor(
@@ -560,6 +640,7 @@ pub fn run_tcp_extractor(
     let validator = FrameValidator::new(mode, opts.sig_policy)
         .map_err(|e| ExtractorError::Validation(e.to_string()))?;
 
+    let counters = Arc::new(TransferCounters::default());
     let mut state = ExtractorState {
         validator,
         mode,
@@ -571,7 +652,11 @@ pub fn run_tcp_extractor(
         emitted_content_bytes: 0,
         processed_frames: 0,
         fatal_error: None,
+        counters: Arc::clone(&counters),
     };
+
+    let render_mode = resolve_progress_mode(opts.progress_mode, opts.stdout_streams_text);
+    let mut _progress = start_extractor_progress(counters, render_mode);
 
     let salvage_guard = if opts.salvage {
         let guard = SalvageSignalGuard::install()?;

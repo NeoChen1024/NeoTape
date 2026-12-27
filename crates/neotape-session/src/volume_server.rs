@@ -9,6 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -27,7 +28,7 @@ use neotape_media::socket::{
 use thiserror::Error;
 
 use crate::frame_builder::BuiltFrame;
-use crate::progress::write_diagnostic;
+use crate::progress::{TransferCounters, write_diagnostic};
 
 /// Errors returned by [`run_volume_server`].
 #[derive(Debug, Error)]
@@ -77,6 +78,7 @@ pub struct VolumeServerOptions {
     pub initial_volume_seq_num: u64,
     pub frame_signer: Option<SignifySecretKey>,
     pub on_ack: Option<AckCallback>,
+    pub progress_counters: Option<Arc<TransferCounters>>,
     pub debug: bool,
 }
 
@@ -501,9 +503,16 @@ impl ClientSession<'_> {
                 self.opts.log_label
             ));
         }
+        let rec_len = u64::try_from(record.len()).expect("usize fits in u64");
         self.client
             .write_message(&Message::frame_record(record))
             .map_err(|e| e.to_string())?;
+        if let Some(ref counters) = self.opts.progress_counters {
+            counters.output_bytes.fetch_add(rec_len, Ordering::Relaxed);
+            counters.items.fetch_add(1, Ordering::Relaxed);
+            counters.volume.store(vol, Ordering::Relaxed);
+            counters.frame.store(gseq, Ordering::Relaxed);
+        }
         self.frames_served += 1;
         self.next_send_seq += 1;
         Ok(())
@@ -912,6 +921,7 @@ mod tests {
             initial_volume_seq_num: 1,
             frame_signer: None,
             on_ack: None,
+            progress_counters: None,
             debug: false,
         }
     }

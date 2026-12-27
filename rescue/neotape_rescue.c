@@ -31,6 +31,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef NEOTAPE_RESCUE_NO_THREADS
@@ -521,6 +522,9 @@ typedef struct {
   uint64_t cur_slice;
   uint64_t next_ch_seq;
   uint64_t last_slice;
+  uint64_t last_vol_seq;
+  uint64_t last_slice_seq;
+  uint64_t last_global_seq;
 
   uint64_t total_content_bytes;
   uint8_t digest_chain[NT_HASH_SIZE];
@@ -845,6 +849,9 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
     *content_len_out = (size_t)hdr.frame_payload_size;
     st->total_content_bytes += hdr.frame_payload_size;
     st->content_frames++;
+    st->last_vol_seq = hdr.volume_seq_num;
+    st->last_slice_seq = hdr.slice_seq_num;
+    st->last_global_seq = hdr.global_frame_seq_num;
     chain_archive_digest(st->digest_chain, logical_hash);
     record_replay_entry(st, hdr.global_frame_seq_num, logical_hash, false);
     st->next_global_seq++;
@@ -886,6 +893,9 @@ static bool process_neotape_record(RescueState *st, const uint8_t *rec,
   }
 
   record_replay_entry(st, hdr.global_frame_seq_num, logical_hash, false);
+  st->last_vol_seq = hdr.volume_seq_num;
+  st->last_slice_seq = hdr.slice_seq_num;
+  st->last_global_seq = hdr.global_frame_seq_num;
   st->next_global_seq++;
   st->phase = PHASE_CLOSED;
   return true;
@@ -1192,11 +1202,191 @@ static bool byte_queue_should_stop(ByteQueue *q, bool *aborted_out) {
   return stop;
 }
 
+static size_t byte_queue_queued_bytes(ByteQueue *q) {
+  pthread_mutex_lock(&q->mu);
+  size_t bytes = q->queued_bytes;
+  pthread_mutex_unlock(&q->mu);
+  return bytes;
+}
+
 #endif /* !NEOTAPE_RESCUE_NO_THREADS */
 
+/* ---- Periodic 1-second mbuffer-style progress reporting ---- */
+
+typedef enum {
+  PROG_MODE_AUTO = 0,
+  PROG_MODE_ALWAYS = 1,
+  PROG_MODE_NEVER = 2
+} ProgressMode;
+
+typedef enum {
+  PROG_RENDER_DISABLED = 0,
+  PROG_RENDER_INLINE_TTY = 1,
+  PROG_RENDER_LINE_PER_TICK = 2
+} ProgressRenderMode;
+
+static bool parse_progress_mode(const char *s, ProgressMode *out) {
+  if (strcmp(s, "auto") == 0) {
+    *out = PROG_MODE_AUTO;
+    return true;
+  }
+  if (strcmp(s, "always") == 0) {
+    *out = PROG_MODE_ALWAYS;
+    return true;
+  }
+  if (strcmp(s, "never") == 0) {
+    *out = PROG_MODE_NEVER;
+    return true;
+  }
+  return false;
+}
+
+static ProgressRenderMode resolve_progress_mode(ProgressMode mode,
+                                                bool stdout_is_output) {
+  bool stderr_tty = isatty(STDERR_FILENO) != 0;
+  if (mode == PROG_MODE_NEVER) {
+    return PROG_RENDER_DISABLED;
+  }
+  if (mode == PROG_MODE_AUTO) {
+    if (stderr_tty && !(stdout_is_output && isatty(STDOUT_FILENO) != 0)) {
+      return PROG_RENDER_INLINE_TTY;
+    }
+    return PROG_RENDER_DISABLED;
+  }
+  return stderr_tty ? PROG_RENDER_INLINE_TTY : PROG_RENDER_LINE_PER_TICK;
+}
+
+static double monotonic_seconds(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return 0.0;
+  }
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void humanize_bytes_c(uint64_t bytes, char *out, size_t cap) {
+  static const char *const units[5] = {"B", "K", "M", "G", "T"};
+  double val = (double)bytes;
+  size_t idx = 0;
+  while (val >= 1024.0 && idx + 1 < 5) {
+    val /= 1024.0;
+    idx++;
+  }
+  if (idx == 0) {
+    snprintf(out, cap, "%" PRIu64 "%s", bytes, units[idx]);
+  } else if (val >= 100.0) {
+    snprintf(out, cap, "%.0f%s", val, units[idx]);
+  } else {
+    snprintf(out, cap, "%.1f%s", val, units[idx]);
+  }
+}
+
+static void count_rate_c(uint64_t n, char *out, size_t cap) {
+  if (n < 1000U) {
+    snprintf(out, cap, "%" PRIu64, n);
+  } else if (n < 1000000U) {
+    snprintf(out, cap, "%.1fk", (double)n / 1000.0);
+  } else {
+    snprintf(out, cap, "%.1fM", (double)n / 1000000.0);
+  }
+}
+
+static void format_duration_c(uint64_t secs, char *out, size_t cap) {
+  uint64_t hours = secs / 3600U;
+  uint64_t mins = (secs % 3600U) / 60U;
+  uint64_t rem = secs % 60U;
+  if (hours > 0) {
+    snprintf(out, cap, "%" PRIu64 ":%02" PRIu64 ":%02" PRIu64, hours, mins, rem);
+  } else {
+    snprintf(out, cap, "%02" PRIu64 ":%02" PRIu64, mins, rem);
+  }
+}
+
+static void format_total_and_timing_c(uint64_t done_bytes, uint64_t total_bytes,
+                                      double elapsed_secs, char *out,
+                                      size_t cap) {
+  uint64_t elapsed_u = (elapsed_secs > 0.0) ? (uint64_t)elapsed_secs : 0U;
+  char elapsed_buf[32];
+  format_duration_c(elapsed_u, elapsed_buf, sizeof(elapsed_buf));
+  char done_buf[24];
+  humanize_bytes_c(done_bytes, done_buf, sizeof(done_buf));
+
+  if (total_bytes == 0) {
+    snprintf(out, cap, "%6s total, %s", done_buf, elapsed_buf);
+    return;
+  }
+
+  uint64_t clamped = (done_bytes < total_bytes) ? done_bytes : total_bytes;
+  double pct = ((double)clamped * 100.0) / (double)total_bytes;
+  if (pct < 0.0) {
+    pct = 0.0;
+  } else if (pct > 100.0) {
+    pct = 100.0;
+  }
+  unsigned pct_tenths = (unsigned)(pct * 10.0 + 0.5);
+  if (pct_tenths > 1000U) {
+    pct_tenths = 1000U;
+  }
+  char total_buf[24];
+  humanize_bytes_c(total_bytes, total_buf, sizeof(total_buf));
+  char eta_buf[32];
+  if (done_bytes >= total_bytes) {
+    snprintf(eta_buf, sizeof(eta_buf), "00:00");
+  } else if (done_bytes > 0 && elapsed_secs >= 0.5) {
+    double avg_bps = (double)done_bytes / elapsed_secs;
+    double rem = (double)(total_bytes - done_bytes) / avg_bps;
+    if (rem >= 0.0 && rem < 360000.0) {
+      format_duration_c((uint64_t)(rem + 0.5), eta_buf, sizeof(eta_buf));
+    } else {
+      snprintf(eta_buf, sizeof(eta_buf), "--:--");
+    }
+  } else {
+    snprintf(eta_buf, sizeof(eta_buf), "--:--");
+  }
+  snprintf(out, cap, "%s/%s (%2u.%u%%), %s eta %s", done_buf, total_buf,
+           pct_tenths / 10U, pct_tenths % 10U, elapsed_buf, eta_buf);
+}
+
+static void format_seq_or_dash(uint64_t val, char *out, size_t cap) {
+  if (val > 0) {
+    snprintf(out, cap, "%" PRIu64, val);
+  } else {
+    snprintf(out, cap, "-");
+  }
+}
+
 typedef struct {
+  ProgressRenderMode render_mode;
+  uint64_t total_expected_bytes;
+  size_t buffer_cap;
+  double start_sec;
+  double prev_sec;
+  uint64_t prev_in;
+  uint64_t prev_out;
+  uint64_t prev_frames;
+
+  uint64_t input_bytes;
+  uint64_t output_bytes;
+  uint64_t frames;
+  uint64_t last_vol;
+  uint64_t last_slice;
+  uint64_t last_gseq;
+  bool visible;
+  bool paused;
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  bool use_monotonic_cond;
+  bool stop;
+  bool thread_started;
+  pthread_t tid;
+#endif
+} RescueProgress;
+
+typedef struct RescuePipeline {
   RescueState *st;
   bool threaded;
+  RescueProgress prog;
 #ifndef NEOTAPE_RESCUE_NO_THREADS
   BufferPool pool;
   ByteQueue raw_q;
@@ -1209,6 +1399,273 @@ typedef struct {
 #endif
 } RescuePipeline;
 
+static void progress_render_snapshot(RescueProgress *p, size_t buf_used,
+                                     double now) {
+  double dt = now - p->prev_sec;
+  uint64_t in_bps = 0;
+  uint64_t out_bps = 0;
+  uint64_t fps = 0;
+  if (dt > 0.0) {
+    if (p->input_bytes >= p->prev_in) {
+      in_bps = (uint64_t)((double)(p->input_bytes - p->prev_in) / dt);
+    }
+    if (p->output_bytes >= p->prev_out) {
+      out_bps = (uint64_t)((double)(p->output_bytes - p->prev_out) / dt);
+    }
+    if (p->frames >= p->prev_frames) {
+      fps = (uint64_t)((double)(p->frames - p->prev_frames) / dt);
+    }
+  }
+  p->prev_sec = now;
+  p->prev_in = p->input_bytes;
+  p->prev_out = p->output_bytes;
+  p->prev_frames = p->frames;
+
+  char in_s[24], out_s[24], fps_s[24], vol_s[24], slice_s[24], frame_s[24];
+  char timing_s[160];
+  humanize_bytes_c(in_bps, in_s, sizeof(in_s));
+  humanize_bytes_c(out_bps, out_s, sizeof(out_s));
+  count_rate_c(fps, fps_s, sizeof(fps_s));
+  format_seq_or_dash(p->last_vol, vol_s, sizeof(vol_s));
+  format_seq_or_dash(p->last_slice, slice_s, sizeof(slice_s));
+  format_seq_or_dash(p->last_gseq, frame_s, sizeof(frame_s));
+  uint64_t done_bytes =
+      (p->total_expected_bytes > 0) ? p->input_bytes : p->output_bytes;
+  format_total_and_timing_c(done_bytes, p->total_expected_bytes,
+                            now - p->start_sec, timing_s, sizeof(timing_s));
+
+  char line[512];
+  if (p->buffer_cap > 0) {
+    unsigned pct = 0;
+    if (buf_used >= p->buffer_cap) {
+      pct = 100U;
+    } else {
+      pct = (unsigned)(((double)buf_used * 100.0) / (double)p->buffer_cap);
+    }
+    snprintf(line, sizeof(line),
+             "in @ %6s/s, out @ %6s/s, frames @ %6s/s, vol %4s, slice %4s, "
+             "frame %9s, %s, buf %3u%%",
+             in_s, out_s, fps_s, vol_s, slice_s, frame_s, timing_s, pct);
+  } else {
+    snprintf(line, sizeof(line),
+             "in @ %6s/s, out @ %6s/s, frames @ %6s/s, vol %4s, slice %4s, "
+             "frame %9s, %s",
+             in_s, out_s, fps_s, vol_s, slice_s, frame_s, timing_s);
+  }
+
+  if (p->render_mode == PROG_RENDER_INLINE_TTY) {
+    fprintf(stderr, "\r%s\x1b[K", line);
+    fflush(stderr);
+    p->visible = true;
+  } else if (p->render_mode == PROG_RENDER_LINE_PER_TICK) {
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+  }
+}
+
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+static void *progress_thread_main(void *arg) {
+  RescuePipeline *pipe = (RescuePipeline *)arg;
+  RescueProgress *p = &pipe->prog;
+  for (;;) {
+    struct timespec ts;
+    clockid_t clk = p->use_monotonic_cond ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    if (clock_gettime(clk, &ts) != 0) {
+      break;
+    }
+    ts.tv_sec += 1;
+
+    pthread_mutex_lock(&p->mu);
+    while (!p->stop) {
+      int rc = pthread_cond_timedwait(&p->cv, &p->mu, &ts);
+      if (rc == ETIMEDOUT) {
+        break;
+      }
+    }
+    bool stopping = p->stop;
+    bool paused = p->paused;
+    pthread_mutex_unlock(&p->mu);
+
+    if (stopping) {
+      break;
+    }
+    if (paused) {
+      continue;
+    }
+
+    size_t buf_used = 0;
+    if (pipe->threaded) {
+      buf_used = byte_queue_queued_bytes(&pipe->raw_q) +
+                 byte_queue_queued_bytes(&pipe->out_q);
+    }
+
+    double now = monotonic_seconds();
+    pthread_mutex_lock(&p->mu);
+    if (!p->stop && !p->paused) {
+      progress_render_snapshot(p, buf_used, now);
+    }
+    pthread_mutex_unlock(&p->mu);
+  }
+  return NULL;
+}
+#endif
+
+static void progress_init(RescuePipeline *pipe, ProgressRenderMode render_mode,
+                          uint64_t total_expected_bytes, size_t buffer_cap) {
+  RescueProgress *p = &pipe->prog;
+  memset(p, 0, sizeof(*p));
+  p->render_mode = render_mode;
+  p->total_expected_bytes = total_expected_bytes;
+  p->buffer_cap = buffer_cap;
+  p->start_sec = monotonic_seconds();
+  p->prev_sec = p->start_sec;
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (render_mode != PROG_RENDER_DISABLED) {
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0) {
+      p->use_monotonic_cond = true;
+    }
+    pthread_cond_init(&p->cv, &attr);
+    pthread_condattr_destroy(&attr);
+    if (pipe->threaded) {
+      if (pthread_create(&p->tid, NULL, progress_thread_main, pipe) == 0) {
+        p->thread_started = true;
+      }
+    }
+  }
+#endif
+}
+
+static void progress_add_input(RescuePipeline *pipe, size_t bytes) {
+  RescueProgress *p = &pipe->prog;
+  if (p->render_mode == PROG_RENDER_DISABLED) {
+    return;
+  }
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (p->thread_started) {
+    pthread_mutex_lock(&p->mu);
+    p->input_bytes += (uint64_t)bytes;
+    pthread_mutex_unlock(&p->mu);
+    return;
+  }
+#endif
+  p->input_bytes += (uint64_t)bytes;
+}
+
+static void progress_record_frame(RescuePipeline *pipe, uint64_t vol,
+                                  uint64_t slice, uint64_t gseq) {
+  RescueProgress *p = &pipe->prog;
+  if (p->render_mode == PROG_RENDER_DISABLED) {
+    return;
+  }
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (p->thread_started) {
+    pthread_mutex_lock(&p->mu);
+    p->frames += 1;
+    p->last_vol = vol;
+    p->last_slice = slice;
+    p->last_gseq = gseq;
+    pthread_mutex_unlock(&p->mu);
+    return;
+  }
+#endif
+  p->frames += 1;
+  p->last_vol = vol;
+  p->last_slice = slice;
+  p->last_gseq = gseq;
+}
+
+static void progress_add_output(RescuePipeline *pipe, size_t bytes) {
+  RescueProgress *p = &pipe->prog;
+  if (p->render_mode == PROG_RENDER_DISABLED) {
+    return;
+  }
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (p->thread_started) {
+    pthread_mutex_lock(&p->mu);
+    p->output_bytes += (uint64_t)bytes;
+    pthread_mutex_unlock(&p->mu);
+    return;
+  }
+#endif
+  p->output_bytes += (uint64_t)bytes;
+}
+
+static void progress_maybe_tick_sync(RescuePipeline *pipe) {
+  RescueProgress *p = &pipe->prog;
+  if (p->render_mode == PROG_RENDER_DISABLED) {
+    return;
+  }
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (p->thread_started) {
+    return;
+  }
+#endif
+  double now = monotonic_seconds();
+  if (now - p->prev_sec >= 1.0) {
+    progress_render_snapshot(p, 0, now);
+  }
+}
+
+static void progress_set_paused(RescuePipeline *pipe, bool paused) {
+  RescueProgress *p = &pipe->prog;
+  if (p->render_mode == PROG_RENDER_DISABLED) {
+    return;
+  }
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (p->thread_started) {
+    pthread_mutex_lock(&p->mu);
+    p->paused = paused;
+    if (paused && p->visible) {
+      fprintf(stderr, "\n");
+      fflush(stderr);
+      p->visible = false;
+    }
+    pthread_mutex_unlock(&p->mu);
+    return;
+  }
+#endif
+  p->paused = paused;
+  if (paused && p->visible) {
+    fprintf(stderr, "\n");
+    fflush(stderr);
+    p->visible = false;
+  }
+}
+
+static void progress_stop(RescuePipeline *pipe) {
+  RescueProgress *p = &pipe->prog;
+  if (p->render_mode == PROG_RENDER_DISABLED) {
+    return;
+  }
+#ifndef NEOTAPE_RESCUE_NO_THREADS
+  if (p->thread_started) {
+    pthread_mutex_lock(&p->mu);
+    p->stop = true;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    pthread_join(p->tid, NULL);
+    p->thread_started = false;
+  }
+  if (p->visible) {
+    fprintf(stderr, "\n");
+    fflush(stderr);
+    p->visible = false;
+  }
+  pthread_cond_destroy(&p->cv);
+  pthread_mutex_destroy(&p->mu);
+#else
+  if (p->visible) {
+    fprintf(stderr, "\n");
+    fflush(stderr);
+    p->visible = false;
+  }
+#endif
+  p->render_mode = PROG_RENDER_DISABLED;
+}
+
 #ifndef NEOTAPE_RESCUE_NO_THREADS
 
 static void *writer_thread_main(void *arg) {
@@ -1218,7 +1675,8 @@ static void *writer_thread_main(void *arg) {
     if (c == NULL) {
       break;
     }
-    bool ok = write_all(pipe->st->out_fd, c->buf + c->off, c->len);
+    size_t write_len = c->len;
+    bool ok = write_all(pipe->st->out_fd, c->buf + c->off, write_len);
     buffer_pool_release(&pipe->pool, c);
     if (!ok) {
       pipe->writer_failed = true;
@@ -1226,6 +1684,7 @@ static void *writer_thread_main(void *arg) {
       byte_queue_abort(&pipe->raw_q);
       return NULL;
     }
+    progress_add_output(pipe, write_len);
   }
   return NULL;
 }
@@ -1251,6 +1710,8 @@ static void *verifier_thread_main(void *arg) {
       byte_queue_close(&pipe->out_q);
       return NULL;
     }
+    progress_record_frame(pipe, pipe->st->last_vol_seq,
+                          pipe->st->last_slice_seq, pipe->st->last_global_seq);
     if (content_len > 0) {
       c->off = NT_HEADER_SIZE;
       c->len = content_len;
@@ -1275,16 +1736,19 @@ static void *verifier_thread_main(void *arg) {
 #endif /* !NEOTAPE_RESCUE_NO_THREADS */
 
 static bool pipeline_init(RescuePipeline *pipe, RescueState *st,
-                          size_t buffer_bytes) {
+                          size_t buffer_bytes, ProgressRenderMode render_mode,
+                          uint64_t total_expected_bytes) {
   memset(pipe, 0, sizeof(*pipe));
   pipe->st = st;
 #ifdef NEOTAPE_RESCUE_NO_THREADS
   (void)buffer_bytes;
   pipe->threaded = false;
+  progress_init(pipe, render_mode, total_expected_bytes, 0);
   return true;
 #else
   if (buffer_bytes == 0) {
     pipe->threaded = false;
+    progress_init(pipe, render_mode, total_expected_bytes, 0);
     return true;
   }
   size_t half = buffer_bytes / 2U;
@@ -1295,8 +1759,12 @@ static bool pipeline_init(RescuePipeline *pipe, RescueState *st,
   byte_queue_init(&pipe->raw_q, half, &pipe->pool);
   byte_queue_init(&pipe->out_q, half, &pipe->pool);
 
+  pipe->threaded = true;
+  progress_init(pipe, render_mode, total_expected_bytes, half * 2U);
+
   if (pthread_create(&pipe->writer_tid, NULL, writer_thread_main, pipe) != 0) {
     fprintf(stderr, "neotape_rescue: failed to start writer thread\n");
+    progress_stop(pipe);
     byte_queue_destroy(&pipe->out_q);
     byte_queue_destroy(&pipe->raw_q);
     buffer_pool_destroy(&pipe->pool);
@@ -1307,12 +1775,12 @@ static bool pipeline_init(RescuePipeline *pipe, RescueState *st,
     fprintf(stderr, "neotape_rescue: failed to start verifier thread\n");
     byte_queue_abort(&pipe->out_q);
     pthread_join(pipe->writer_tid, NULL);
+    progress_stop(pipe);
     byte_queue_destroy(&pipe->out_q);
     byte_queue_destroy(&pipe->raw_q);
     buffer_pool_destroy(&pipe->pool);
     return false;
   }
-  pipe->threaded = true;
   pipe->started = true;
   return true;
 #endif
@@ -1340,6 +1808,7 @@ static void pipeline_release_chunk(RescuePipeline *pipe, Chunk *c) {
 }
 
 static bool pipeline_submit_chunk(RescuePipeline *pipe, Chunk *c) {
+  progress_add_input(pipe, c->len);
   if (!byte_queue_push(&pipe->raw_q, c)) {
     bool aborted = false;
     (void)byte_queue_should_stop(&pipe->raw_q, &aborted);
@@ -1363,14 +1832,20 @@ static bool pipeline_submit_copy(RescuePipeline *pipe, const uint8_t *data,
     return pipeline_submit_chunk(pipe, c);
   }
 #endif
+  progress_add_input(pipe, len);
   size_t content_len = 0;
   if (!process_neotape_record(pipe->st, data, len, &content_len)) {
     return false;
   }
-  if (content_len > 0 &&
-      !write_all(pipe->st->out_fd, data + NT_HEADER_SIZE, content_len)) {
-    return false;
+  progress_record_frame(pipe, pipe->st->last_vol_seq, pipe->st->last_slice_seq,
+                        pipe->st->last_global_seq);
+  if (content_len > 0) {
+    if (!write_all(pipe->st->out_fd, data + NT_HEADER_SIZE, content_len)) {
+      return false;
+    }
+    progress_add_output(pipe, content_len);
   }
+  progress_maybe_tick_sync(pipe);
   return true;
 }
 
@@ -1378,7 +1853,12 @@ static bool pipeline_volume_barrier(RescuePipeline *pipe,
                                     bool *archive_closed_out) {
 #ifndef NEOTAPE_RESCUE_NO_THREADS
   if (pipe->threaded) {
-    return byte_queue_barrier(&pipe->raw_q, archive_closed_out);
+    bool ok = byte_queue_barrier(&pipe->raw_q, archive_closed_out);
+    if (ok && !*archive_closed_out) {
+      progress_set_paused(pipe, true);
+      progress_set_paused(pipe, false);
+    }
+    return ok;
   }
 #endif
   *archive_closed_out = (pipe->st->phase == PHASE_CLOSED);
@@ -1388,6 +1868,7 @@ static bool pipeline_volume_barrier(RescuePipeline *pipe,
 static bool pipeline_finish(RescuePipeline *pipe, bool reader_ok) {
 #ifndef NEOTAPE_RESCUE_NO_THREADS
   if (!pipe->started) {
+    progress_stop(pipe);
     return reader_ok;
   }
   /* Close (never abort) raw_q so any already-read valid records are verified and flushed
@@ -1395,6 +1876,7 @@ static bool pipeline_finish(RescuePipeline *pipe, bool reader_ok) {
   byte_queue_close(&pipe->raw_q);
   pthread_join(pipe->verifier_tid, NULL);
   pthread_join(pipe->writer_tid, NULL);
+  progress_stop(pipe);
   bool ok = reader_ok && !pipe->verifier_failed && !pipe->writer_failed;
   byte_queue_destroy(&pipe->out_q);
   byte_queue_destroy(&pipe->raw_q);
@@ -1402,7 +1884,7 @@ static bool pipeline_finish(RescuePipeline *pipe, bool reader_ok) {
   pipe->started = false;
   return ok;
 #else
-  (void)pipe;
+  progress_stop(pipe);
   return reader_ok;
 #endif
 }
@@ -2019,6 +2501,46 @@ typedef struct {
   const char *path;
 } VolumeSpec;
 
+static uint64_t compute_spools_total_bytes(const VolumeSpec *volumes,
+                                           size_t vol_count, bool prompt_next) {
+  if (prompt_next || vol_count == 0) {
+    return 0;
+  }
+  uint64_t total = 0;
+  for (size_t v = 0; v < vol_count; v++) {
+    if (volumes[v].kind != VOL_SPOOL) {
+      return 0;
+    }
+    DIR *dp = opendir(volumes[v].path);
+    if (dp == NULL) {
+      return 0;
+    }
+    size_t dir_len = strlen(volumes[v].path);
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+      uint64_t num = 0;
+      if (!parse_spool_filename(ent->d_name, &num)) {
+        continue;
+      }
+      size_t name_len = strlen(ent->d_name);
+      char *full = malloc(dir_len + 1 + name_len + 1);
+      if (full == NULL) {
+        continue;
+      }
+      memcpy(full, volumes[v].path, dir_len);
+      full[dir_len] = '/';
+      memcpy(full + dir_len + 1, ent->d_name, name_len + 1);
+      struct stat sb;
+      if (stat(full, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size > 0) {
+        total += (uint64_t)sb.st_size;
+      }
+      free(full);
+    }
+    closedir(dp);
+  }
+  return total;
+}
+
 static void print_usage(FILE *out) {
   fprintf(
       out,
@@ -2041,6 +2563,8 @@ static void print_usage(FILE *out) {
       "downgrading them\n"
       "  -B, --buffer-size S  Total pipeline buffer size (`2M`..`2G`, default "
       "`64M`, `0` = single-threaded)\n"
+      "  --progress MODE      1-second progress display (`auto`, `always`, or "
+      "`never`, default `auto`)\n"
       "  -o, --output F       Write verified ch_content to F instead of "
       "stdout ('-' = stdout)\n"
       "  -h, --help           Show this help text and exit 0\n");
@@ -2054,6 +2578,7 @@ int main(int argc, char **argv) {
   bool prompt_next = false;
   bool strict = false;
   size_t buffer_bytes = NT_DEFAULT_BUFFER_SIZE;
+  ProgressMode progress_mode = PROG_MODE_AUTO;
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
@@ -2086,6 +2611,26 @@ int main(int argc, char **argv) {
       prompt_next = true;
     } else if (strcmp(arg, "--strict") == 0) {
       strict = true;
+    } else if (strcmp(arg, "--progress") == 0 ||
+               strncmp(arg, "--progress=", 11) == 0) {
+      const char *val = NULL;
+      if (arg[10] == '=') {
+        val = arg + 11;
+      } else {
+        if (i + 1 >= argc) {
+          fprintf(stderr, "neotape_rescue: --progress requires a value\n");
+          free(volumes);
+          return 2;
+        }
+        val = argv[++i];
+      }
+      if (!parse_progress_mode(val, &progress_mode)) {
+        fprintf(stderr,
+                "neotape_rescue: invalid --progress value (expected auto, "
+                "always, or never)\n");
+        free(volumes);
+        return 2;
+      }
     } else if (strcmp(arg, "-B") == 0 || strcmp(arg, "--buffer-size") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "neotape_rescue: %s requires a value\n", arg);
@@ -2157,8 +2702,15 @@ int main(int argc, char **argv) {
   RescueState st;
   rescue_state_init(&st, out_fd, strict);
 
+  ProgressRenderMode render_mode =
+      resolve_progress_mode(progress_mode, !close_out);
+  uint64_t total_expected =
+      (render_mode != PROG_RENDER_DISABLED)
+          ? compute_spools_total_bytes(volumes, vol_count, prompt_next)
+          : 0;
+
   RescuePipeline pipe;
-  if (!pipeline_init(&pipe, &st, buffer_bytes)) {
+  if (!pipeline_init(&pipe, &st, buffer_bytes, render_mode, total_expected)) {
     if (close_out) {
       close(out_fd);
     }
@@ -2182,7 +2734,10 @@ int main(int argc, char **argv) {
 
   while (ok && prompt_next && !archive_closed) {
     const char *dev = volumes[vol_count - 1].path;
-    if (!prompt_next_cartridge(dev)) {
+    progress_set_paused(&pipe, true);
+    bool cont = prompt_next_cartridge(dev);
+    progress_set_paused(&pipe, false);
+    if (!cont) {
       fprintf(stderr, "neotape_rescue: aborted before archive_end\n");
       ok = false;
       break;

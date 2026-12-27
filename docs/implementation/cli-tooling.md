@@ -32,8 +32,9 @@ across all NeoTape tools:
 | `-B` | `--output-buffer-size` | Output buffer capacity. | `mt-pax`, `archiver`, `write` |
 
 All media selectors (`--tape`, `--spool`, `--null`), destructive modes,
-security flags, and advanced options are long-only. `--debug` enables internal
-protocol and validation diagnostics separately from `-v, --verbose`.
+security flags, `--progress <auto|always|never>`, and advanced options are
+long-only. `--debug` enables internal protocol and validation diagnostics
+separately from `-v, --verbose`.
 
 ### Media and Socket Options
 
@@ -463,10 +464,23 @@ Frame counters use explicit names:
 - `processed_frames`: records handled by the extractor, excluding suppressed
   replays.
 
-While `neotape-write` runs, it updates a status line once per second:
+All 11 tools accept `--progress <auto|always|never>` (default `auto`). In
+`auto` mode, each tool updates an mbuffer-style status line on stderr once per
+second when stderr is a terminal and stdout does not stream conflicting output
+to a terminal; non-terminal stderr stays silent. `--progress=always` emits
+in-place updates on a terminal or one newline-terminated line per second
+otherwise; `--progress=never` disables periodic status lines.
+
+Status lines include elapsed time (`MM:SS` or `H:MM:SS`). When the total input
+or volume size is known (for example `--plan` runs on `neotape-archiver` and
+`mt-pax`, regular-file `-i` on `neotape-raw-store`, `--spool` reads on
+`neotape-read` / `neotape-inspect` / `neotape-scan --resume-output`, or
+`--max-volume-bytes` on `neotape-write`), the line also shows completion
+percentage and ETA:
 
 ```text
-in @   136M/s, out @   133M/s, frames @     33/s, volume      4, slice     21, frame    1107012,   1.4T total, buffer  82% full
+in @   136M/s, out @   133M/s, frames @    133/s, vol    4, slice   21, frame   1107012,   1.4T total, 04:12, buf  82%
+in @   140M/s, out @   138M/s, files @   1.2k/s, slice   4/12, 33.4G/75.0G (44.5%), 04:12 eta 05:18, buf  94%
 ```
 
 Paths in diagnostics and listings keep printable ASCII and valid UTF-8 as-is,

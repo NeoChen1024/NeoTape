@@ -639,11 +639,22 @@ impl<R: Read> Read for PlanHashingReader<R> {
     }
 }
 
-/// Stream-validate an entire Plan v1 file in a single pass and return its header and BLAKE3 hash.
-pub fn validate_and_hash_plan(
+/// Summary returned by [`validate_and_summarize_plan`].
+#[derive(Debug, Clone)]
+pub struct PlanValidationSummary {
+    pub header: PlanHeader,
+    pub hash: Hash,
+    pub total_slices: u64,
+    pub total_entries: u64,
+    pub total_apparent_bytes: u64,
+}
+
+/// Stream-validate an entire Plan v1 file in a single pass, returning its header, BLAKE3 hash,
+/// and total slice/entry/apparent-byte counts for progress and ETA reporting.
+pub fn validate_and_summarize_plan(
     path: &Path,
     metadata_buffer_size: usize,
-) -> Result<(PlanHeader, Hash), PlanError> {
+) -> Result<PlanValidationSummary, PlanError> {
     let file = File::open(path)?;
     let hr = PlanHashingReader {
         inner: file,
@@ -655,14 +666,36 @@ pub fn validate_and_hash_plan(
         HardlinkBudgetPolicy::Reject,
     )?;
     let header = reader.header().clone();
-    while reader.next_entry()?.is_some() {}
+    let mut total_slices = 0u64;
+    let mut total_entries = 0u64;
+    let mut total_apparent_bytes = 0u64;
+    while let Some(entry) = reader.next_entry()? {
+        total_slices = total_slices.max(entry.slice);
+        total_entries += 1;
+        total_apparent_bytes = total_apparent_bytes.saturating_add(entry.size);
+    }
     let hash = *reader
         .into_inner()
         .into_inner()
         .hasher
         .finalize()
         .as_bytes();
-    Ok((header, hash))
+    Ok(PlanValidationSummary {
+        header,
+        hash,
+        total_slices,
+        total_entries,
+        total_apparent_bytes,
+    })
+}
+
+/// Stream-validate an entire Plan v1 file in a single pass and return its header and BLAKE3 hash.
+pub fn validate_and_hash_plan(
+    path: &Path,
+    metadata_buffer_size: usize,
+) -> Result<(PlanHeader, Hash), PlanError> {
+    let summary = validate_and_summarize_plan(path, metadata_buffer_size)?;
+    Ok((summary.header, summary.hash))
 }
 
 fn parse_blake3_field(raw: &[u8], kind: PlanKind) -> Result<String, PlanError> {

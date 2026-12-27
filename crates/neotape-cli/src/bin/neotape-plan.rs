@@ -5,20 +5,26 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use clap::Parser;
 use neotape_cli::{
-    AtomicOutputWriter, CliError, EXIT_OK, current_utc_seconds, parse_created_utc_cli,
-    parse_size_arg, run_cli,
+    AtomicOutputWriter, CliError, CliProgressMode, EXIT_OK, current_utc_seconds,
+    parse_created_utc_cli, parse_size_arg, run_cli,
 };
 use neotape_core::common::{CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic};
 use neotape_core::format::encode_archive_name;
 use neotape_core::plan::DEFAULT_METADATA_BUFFER_BYTES;
 use neotape_pax::planner::{
-    DEFAULT_SLICE_SIZE_BYTES, PlanReporter, PlannerConfig, generate_plan,
+    DEFAULT_SLICE_SIZE_BYTES, PlanProgressState, PlanReporter, PlannerConfig, generate_plan,
 };
 use neotape_pax::walker::{ScannedEntry, display_path};
-use neotape_session::progress::{humanize_bytes, write_diagnostic};
+use neotape_session::progress::{
+    PeriodicProgress, ProgressRenderMode, RateSampler, count_rate, fmt_seq_or_dash,
+    format_duration, humanize_bytes, resolve_progress_mode, write_diagnostic,
+    write_progress_rendered,
+};
 
 fn parse_slice_size(s: &str) -> Result<u64, String> {
     parse_size_arg(s, "slice size", 1, u64::MAX)
@@ -97,6 +103,10 @@ struct Cli {
     #[arg(short = 'v', long)]
     verbose: bool,
 
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
+
     /// Source file or directory paths to scan.
     #[arg(value_name = "PATH", required = true)]
     sources: Vec<OsString>,
@@ -130,6 +140,41 @@ impl PlanReporter for CliPlanReporter {
     }
 }
 
+fn start_plan_progress(
+    state: Arc<PlanProgressState>,
+    render_mode: ProgressRenderMode,
+    hash_files: bool,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let entries = state.entries_scanned.load(Ordering::Relaxed);
+        let apparent = state.apparent_bytes.load(Ordering::Relaxed);
+        let hashed = state.hashed_bytes.load(Ordering::Relaxed);
+        let slice = state.current_slice.load(Ordering::Relaxed);
+        let rates = sampler.sample(hashed, apparent, entries);
+        let elapsed = format_duration(sampler.elapsed().as_secs());
+        let line = if hash_files {
+            format!(
+                "entries {:>6} ({:>6}/s), hash @ {:>6}/s, slice {:>4}, {:>6} total, {elapsed}",
+                count_rate(entries),
+                count_rate(rates.items_per_sec),
+                humanize_bytes(rates.input_bps),
+                fmt_seq_or_dash(slice),
+                humanize_bytes(apparent),
+            )
+        } else {
+            format!(
+                "entries {:>6} ({:>6}/s), slice {:>4}, {:>6} total, {elapsed}",
+                count_rate(entries),
+                count_rate(rates.items_per_sec),
+                fmt_seq_or_dash(slice),
+                humanize_bytes(apparent),
+            )
+        };
+        write_progress_rendered(render_mode, &line);
+    })
+}
+
 fn run(cli: &Cli) -> Result<u8, CliError> {
     if let Some(ref name) = cli.archive_name {
         if name.is_empty() {
@@ -149,6 +194,11 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         .as_ref()
         .map(|d| d.as_os_str().as_bytes().to_vec());
 
+    let stdout_output = cli.output.as_os_str() == "-";
+    let render_mode = resolve_progress_mode(cli.progress.into(), stdout_output);
+    let progress_state = (render_mode != ProgressRenderMode::Disabled)
+        .then(|| Arc::new(PlanProgressState::default()));
+
     let cfg = PlannerConfig {
         archive_name: cli.archive_name.clone(),
         created_utc,
@@ -160,15 +210,21 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         hash_files: cli.hash,
         io_threads: cli.io_threads,
         verbose: cli.verbose,
+        progress: progress_state.clone(),
     };
 
     let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;
     let mut writer = AtomicOutputWriter::open(Some(&cli.output))
         .map_err(|e| CliError::runtime(format!("create {}: {e}", cli.output.display())))?;
 
+    let mut progress = progress_state
+        .and_then(|st| start_plan_progress(st, render_mode, cli.hash));
     let mut reporter = CliPlanReporter;
     let summary = generate_plan(&cfg, &cwd, &mut writer, &mut reporter)
         .map_err(|e| CliError::runtime(e.to_string()))?;
+    if let Some(ref mut p) = progress {
+        p.stop();
+    }
     writer
         .finish()
         .map_err(|e| CliError::runtime(format!("publish {}: {e}", cli.output.display())))?;

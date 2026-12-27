@@ -4,11 +4,18 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use clap::Parser;
-use neotape_cli::{CliError, EXIT_OK, run_cli};
+use neotape_cli::{CliError, CliProgressMode, EXIT_OK, run_cli};
 use neotape_media::spool::spool_final_path;
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
+use neotape_session::progress::{
+    PeriodicProgress, ProgressRenderMode, RateSampler, TransferCounters, count_rate,
+    format_total_and_timing, humanize_bytes, resolve_progress_mode, write_diagnostic,
+    write_progress_rendered,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,6 +35,10 @@ struct Cli {
     /// Print each completed spool file as it is written.
     #[arg(short = 'v', long)]
     verbose: bool,
+
+    /// Periodic 1-second progress display mode.
+    #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+    progress: CliProgressMode,
 }
 
 fn prepare_empty_target(target: &Path) -> Result<(), CliError> {
@@ -50,10 +61,36 @@ fn prepare_empty_target(target: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+fn start_dump_progress(
+    counters: Arc<TransferCounters>,
+    render_mode: ProgressRenderMode,
+) -> Option<PeriodicProgress> {
+    let mut sampler = RateSampler::new();
+    PeriodicProgress::start_if_enabled(render_mode, move || {
+        let input = counters.input_bytes.load(Ordering::Relaxed);
+        let output = counters.output_bytes.load(Ordering::Relaxed);
+        let records = counters.items.load(Ordering::Relaxed);
+        let file_num = counters.slice.load(Ordering::Relaxed);
+        let rates = sampler.sample(input, output, records);
+        let timing = format_total_and_timing(output, None, sampler.elapsed());
+        write_progress_rendered(
+            render_mode,
+            &format!(
+                "in @ {:>6}/s, out @ {:>6}/s, records @ {:>6}/s, file {:>4}, {timing}",
+                humanize_bytes(rates.input_bps),
+                humanize_bytes(rates.output_bps),
+                count_rate(rates.items_per_sec),
+                file_num,
+            ),
+        );
+    })
+}
+
 fn dump_reader_to_spool(
     reader: &mut RecordReader,
     target: &Path,
     verbose: bool,
+    counters: Option<&TransferCounters>,
 ) -> Result<(u64, u64, u64), CliError> {
     let mut file_num = 0u64;
     let mut tape_files = 0u64;
@@ -71,11 +108,19 @@ fn dump_reader_to_spool(
             .map_err(|e| CliError::runtime(e.to_string()))?
         {
             RecordEvent::Record { data, .. } => {
+                let n = u64::try_from(data.len()).expect("usize fits in u64");
+                if let Some(c) = counters {
+                    c.input_bytes.fetch_add(n, Ordering::Relaxed);
+                }
                 output.write_all(&data).map_err(|e| {
                     CliError::runtime(format!("write {}: {e}", current_path.display()))
                 })?;
+                if let Some(c) = counters {
+                    c.output_bytes.fetch_add(n, Ordering::Relaxed);
+                    c.items.fetch_add(1, Ordering::Relaxed);
+                    c.slice.store(file_num, Ordering::Relaxed);
+                }
                 records += 1;
-                let n = u64::try_from(data.len()).expect("usize fits in u64");
                 bytes += n;
                 current_file_bytes += n;
             }
@@ -86,7 +131,7 @@ fn dump_reader_to_spool(
                 drop(output);
                 tape_files += 1;
                 if verbose {
-                    eprintln!("neotape-dump: wrote {}", current_path.display());
+                    write_diagnostic(&format!("neotape-dump: wrote {}", current_path.display()));
                 }
                 file_num += 1;
                 current_path = spool_final_path(target, file_num);
@@ -105,7 +150,7 @@ fn dump_reader_to_spool(
                 } else {
                     tape_files += 1;
                     if verbose {
-                        eprintln!("neotape-dump: wrote {}", current_path.display());
+                        write_diagnostic(&format!("neotape-dump: wrote {}", current_path.display()));
                     }
                 }
                 break;
@@ -119,10 +164,17 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     prepare_empty_target(&cli.spool)?;
     let mut reader = RecordReader::open(&MediaSource::Tape(cli.tape))
         .map_err(|e| CliError::runtime(e.to_string()))?;
-    let (records, bytes, tape_files) = dump_reader_to_spool(&mut reader, &cli.spool, cli.verbose)?;
-    eprintln!(
+    let counters = Arc::new(TransferCounters::default());
+    let render_mode = resolve_progress_mode(cli.progress.into(), false);
+    let mut progress = start_dump_progress(Arc::clone(&counters), render_mode);
+    let (records, bytes, tape_files) =
+        dump_reader_to_spool(&mut reader, &cli.spool, cli.verbose, Some(&counters))?;
+    if let Some(ref mut p) = progress {
+        p.stop();
+    }
+    write_diagnostic(&format!(
         "neotape-dump: dump complete: records={records} bytes={bytes} tape_files={tape_files}"
-    );
+    ));
     Ok(EXIT_OK)
 }
 
@@ -221,7 +273,8 @@ mod tests {
             ]),
         };
         let mut reader = RecordReader::from_device(Box::new(mock));
-        let (records, bytes, tape_files) = dump_reader_to_spool(&mut reader, &target, false).unwrap();
+        let (records, bytes, tape_files) =
+            dump_reader_to_spool(&mut reader, &target, false, None).unwrap();
         assert_eq!(records, 3);
         assert_eq!(bytes, 17 + 5 + 5);
         assert_eq!(tape_files, 2);

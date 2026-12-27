@@ -28,7 +28,9 @@ use neotape_media::tape::{MediaDevice, MediaError, RecordEvent};
 use thiserror::Error;
 
 use crate::progress::{
-    PeriodicProgress, RateSampler, buffer_percent, humanize_bytes, write_diagnostic, write_progress,
+    PeriodicProgress, ProgressMode, ProgressRenderMode, RateSampler, buffer_percent, count_rate,
+    format_total_and_timing, humanize_bytes, resolve_progress_mode, write_diagnostic,
+    write_progress_rendered,
 };
 
 /// Errors returned by authentication, resume checks, or volume writing.
@@ -695,6 +697,8 @@ pub struct WriteVolumeOptions {
     pub buffer_capacity: usize,
     pub resume_mode: bool,
     pub before_first_write: Option<BeforeFirstWrite>,
+    pub progress_mode: ProgressMode,
+    pub total_bytes: Option<u64>,
     pub debug: bool,
 }
 
@@ -880,10 +884,15 @@ fn discard_until_close(rx: &mut SocketStream) {
     }
 }
 
-fn start_writer_progress(shared: &Arc<SharedSession>, capacity: usize) -> PeriodicProgress {
+fn start_writer_progress(
+    shared: &Arc<SharedSession>,
+    capacity: usize,
+    render_mode: ProgressRenderMode,
+    total_bytes: Option<u64>,
+) -> Option<PeriodicProgress> {
     let progress_shared = Arc::clone(shared);
     let mut sampler = RateSampler::new();
-    PeriodicProgress::start(move || {
+    PeriodicProgress::start_if_enabled(render_mode, move || {
         let (input, output, frames, queued, vol, slice, gseq) = {
             let st = progress_shared
                 .state
@@ -907,17 +916,20 @@ fn start_writer_progress(shared: &Arc<SharedSession>, capacity: usize) -> Period
                 "-".to_owned()
             }
         };
-        write_progress(&format!(
-            "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, volume {:>6}, slice {:>6}, frame {:>10}, {:>6} total, buffer {:3}% full  ",
-            humanize_bytes(rates.input_bps),
-            humanize_bytes(rates.output_bps),
-            rates.items_per_sec,
-            fmt_or_dash(vol),
-            fmt_or_dash(slice),
-            fmt_or_dash(gseq),
-            humanize_bytes(output),
-            buffer_percent(queued, capacity)
-        ));
+        let timing = format_total_and_timing(output, total_bytes, sampler.elapsed());
+        write_progress_rendered(
+            render_mode,
+            &format!(
+                "in @ {:>6}/s, out @ {:>6}/s, frames @ {:>6}/s, vol {:>4}, slice {:>4}, frame {:>9}, {timing}, buf {:3}%",
+                humanize_bytes(rates.input_bps),
+                humanize_bytes(rates.output_bps),
+                count_rate(rates.items_per_sec),
+                fmt_or_dash(vol),
+                fmt_or_dash(slice),
+                fmt_or_dash(gseq),
+                buffer_percent(queued, capacity)
+            ),
+        );
     })
 }
 
@@ -1139,7 +1151,9 @@ pub fn write_volume(
         tx: Mutex::new(tx_stream),
     });
 
-    let mut progress = start_writer_progress(&shared, opts.buffer_capacity);
+    let render_mode = resolve_progress_mode(opts.progress_mode, false);
+    let mut progress =
+        start_writer_progress(&shared, opts.buffer_capacity, render_mode, opts.total_bytes);
     let out_shared = Arc::clone(&shared);
     let capacity = opts.buffer_capacity;
     let before_first = opts.before_first_write;
@@ -1169,7 +1183,9 @@ pub fn write_volume(
     let returned_sink = out_handle
         .join()
         .map_err(|_| WriterError::Runtime("output thread panicked".to_owned()))?;
-    progress.stop();
+    if let Some(ref mut p) = progress {
+        p.stop();
+    }
 
     let (status, out_err, frames, final_global_seq) = {
         let mut st = shared
@@ -1373,6 +1389,8 @@ mod tests {
                 sig_policy: SignaturePolicy::IntegrityOnly,
                 pinned_uid: None,
                 resume_mode: false,
+                progress_mode: ProgressMode::Never,
+                total_bytes: None,
                 debug: false,
                 before_first_write: None,
             },

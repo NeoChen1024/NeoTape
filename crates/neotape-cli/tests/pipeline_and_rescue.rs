@@ -645,6 +645,7 @@ fn spawn_resumed_slice_server(
                 initial_volume_seq_num: 1,
                 frame_signer: None,
                 on_ack: None,
+                progress_counters: None,
                 debug: false,
             },
             move |q| {

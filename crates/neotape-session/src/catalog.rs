@@ -2,6 +2,8 @@
 
 use std::fmt;
 use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use neotape_core::format::{ChannelType, FIXED_HEADER_SIZE, decode_header, has_frame_magic};
 use neotape_core::validate::{
@@ -10,6 +12,8 @@ use neotape_core::validate::{
 };
 use neotape_media::tape::{MediaError, MediaSource, RecordEvent, RecordReader};
 use thiserror::Error;
+
+use crate::progress::TransferCounters;
 
 /// Errors returned while locating, validating, or streaming an archive's leading catalog.
 #[derive(Debug, Error)]
@@ -45,6 +49,7 @@ pub struct CatalogReader {
     saw_frame_on_volume: bool,
     warned_unverified: bool,
     warnings: Vec<String>,
+    progress_counters: Option<Arc<TransferCounters>>,
 }
 
 impl fmt::Debug for CatalogReader {
@@ -97,12 +102,36 @@ impl CatalogReader {
             saw_frame_on_volume: false,
             warned_unverified: false,
             warnings: Vec::new(),
+            progress_counters: None,
         })
+    }
+
+    /// Attach optional progress counters updated on every validated catalog frame.
+    #[must_use]
+    pub fn with_progress_counters(mut self, counters: Arc<TransferCounters>) -> Self {
+        self.progress_counters = Some(counters);
+        self
     }
 
     /// Drain non-fatal warnings (such as `base_archive_uid` notices or unverified signatures).
     pub fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
+    }
+
+    fn record_frame_progress(&self, record_len: usize, payload_len: usize, vol: u64, gseq: u64) {
+        if let Some(ref counters) = self.progress_counters {
+            counters.input_bytes.fetch_add(
+                u64::try_from(record_len).expect("usize fits in u64"),
+                Ordering::Relaxed,
+            );
+            counters.output_bytes.fetch_add(
+                u64::try_from(payload_len).expect("usize fits in u64"),
+                Ordering::Relaxed,
+            );
+            counters.items.fetch_add(1, Ordering::Relaxed);
+            counters.volume.store(vol, Ordering::Relaxed);
+            counters.frame.store(gseq, Ordering::Relaxed);
+        }
     }
 
     fn load_next_frame(&mut self) -> Result<(), CatalogError> {
@@ -200,6 +229,12 @@ impl CatalogReader {
                     }
                     let payload_len = usize::try_from(header.frame_payload_size)
                         .expect("frame_payload_size fits in usize");
+                    self.record_frame_progress(
+                        data.len(),
+                        payload_len,
+                        header.volume_seq_num,
+                        header.global_frame_seq_num,
+                    );
                     self.record = data;
                     self.payload_pos = FIXED_HEADER_SIZE;
                     self.payload_end = FIXED_HEADER_SIZE + payload_len;
