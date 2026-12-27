@@ -7,16 +7,17 @@ implemented. Normative format and protocol rules remain in
 
 ## Near-Term Implementation & Verification
 
-- [ ] **Physical LTO-5 hardware regression for the Rust `header_version = 1` rewrite**
-  Run [tests/hardware/run_lto5.py](tests/hardware/run_lto5.py) and
-  [tests/hardware/audit_run.py](tests/hardware/audit_run.py) against an LTO-5
-  test tape with release binaries (`target/release/`), covering:
-  - Multi-volume signed Plan v1 archiving with BOT `RECOVERY.TAR` extraction
-    and live compilation of `rescue/neotape_rescue.c` on the restored bundle.
-  - TCP credit pipelining, lost-ACK replay suppression, and real EOT retry.
-  - `--resume` position guard (`MTBSF 1` -> `MTBSR 1` -> `read_record` ->
-    `MTFSF 1`) and `--skip-position-check` against real Linux `st` driver
-    positioning.
+- [x] **Physical LTO-5 hardware regression for the Rust `header_version = 1` rewrite**
+  Completed on 2026-12-27 across four LTO-5 cartridges over 10 GbE TCP
+  ([report](docs/implementation/lto5-hardware-regression-2026-12-27.md)):
+  - Multi-volume signed Plan v1 archiving (75.04 GiB, 12 slices) with BOT
+    `RECOVERY.TAR` extraction and live C99 `neotape_rescue` compilation and
+    four-cartridge readback (both scalar and AVX2 + 3-stage `pthread` builds).
+  - TCP credit pipelining, withheld-ACK replay suppression, and two real EOT
+    boundaries.
+  - Physical Linux `st` `--resume` position guard (`MTBSF`/`MTBSR`) verified
+    by [tests/hardware/test_tape_resume.py](tests/hardware/test_tape_resume.py)
+    (`--skip-position-check` remains covered by automated tests only).
   - Multi-volume `neotape-catalog`, `neotape-inspect`, and `neotape-scan`.
 - [ ] **Intra-volume `volume_seq_num` change warning**
   Implement the advisory check from

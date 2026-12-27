@@ -112,8 +112,10 @@ treating each successful `read()` as one physical tape record.
 
 ## Production-pipeline regression
 
-The [IBM LTO-5 regression report](lto5-hardware-regression-2026-10-02.md)
-records a four-volume signed round trip through a small LTFS Partition 0,
-including two real EOT boundaries with retried final records, withheld-ACK
-replay and full source comparison. It distinguishes physical observations
-from SSD-only fault injection.
+The [2026-12-27 LTO-5 regression report](lto5-hardware-regression-2026-12-27.md)
+records a four-cartridge signed round trip for the Rust `header_version = 1`
+implementation over 10 GbE TCP, including two real EOT boundaries, withheld-ACK
+replay, Linux `st` `--resume` position guards, and four-cartridge C99
+`neotape_rescue` readback. The earlier
+[2026-10-02 report](lto5-hardware-regression-2026-10-02.md) covers the retired
+C++20 implementation.

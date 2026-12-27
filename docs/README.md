@@ -35,7 +35,8 @@ docs/
     build-system.md                 Cargo workspace, rescue C99 build, and tests
     cli-tooling.md                  CLI reference and workflow examples
     lto-behavior-notes.md           Empirical LTO EOT/EOM observations
-    lto5-hardware-regression-2026-10-02.md  Historical LTO-5 regression report
+    lto5-hardware-regression-2026-10-02.md  Historical C++20 LTO-5 report
+    lto5-hardware-regression-2026-12-27.md  Rust v1 LTO-5 regression report
     mt-pax-architecture.md          mt-pax thread roles, queues, and bounds
     path-pitfalls.md                Opaque pathname handling conventions
     recovery-bundle.md              BOT recovery bundle packaging strategy

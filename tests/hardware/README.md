@@ -57,8 +57,8 @@ Each run performs these checks:
 3. Reads each written volume back into a persistent `neotape-extractor` (also
    capturing `--catalog-output`), runs `neotape-inspect`, `neotape-scan`, and
    `neotape-catalog` on Volume 1 (plus `inspect` and `scan` on the final
-   volume), and extracts `recovery.tar` from tape to compile `neotape_rescue.c`
-   with `cc -O2 -std=c99 -Wall -Wextra -Werror`.
+   volume), and extracts `recovery.tar` from tape to compile `neotape_rescue`
+   with `make CFLAGS='-O2 -Werror'`.
 4. Loops across remaining volumes (prompting for the next cartridge when
    `--prompt-cartridge` is set) until `archive_end`.
 5. Unpacks `restored.pax` with `LC_ALL=C.UTF-8 bsdtar -xpf`, compares every
