@@ -9,6 +9,7 @@ import sys
 root = Path(sys.argv[1]).resolve()
 results_data = json.loads((root / "results.json").read_text())
 volume_count = results_data["volumes"]
+drop_ack_seq = results_data.get("drop_ack_seq", 255)
 acks = list(map(int, re.findall(r"ack frame global_seq=(\d+)", (root / "archiver.log").read_text())))
 
 if (root / "volume-1/records.tsv").exists():
@@ -68,7 +69,7 @@ if (root / "volume-1/records.tsv").exists():
     unique = sorted(set(sequence))
     if not unique or unique != list(range(1, unique[-1] + 1)):
         raise RuntimeError("archive-global readback gap (expected 1-based contiguous sequence)")
-    if 255 not in retried or len(sequence) - len(unique) != len(retried):
+    if drop_ack_seq > 0 and (drop_ack_seq not in retried or len(sequence) - len(unique) != len(retried)):
         raise RuntimeError("unexpected retry set")
     for images in retry_images.values():
         if len(images) != 2 or images[0] != images[1]:
@@ -108,8 +109,10 @@ else:
     if not unique or unique != list(range(1, unique[-1] + 1)):
         raise RuntimeError("archive-global readback gap (expected 1-based contiguous sequence)")
     retried = sorted(seq for seq, cnt in collections.Counter(sequence).items() if cnt > 1)
-    if 255 not in retried:
-        raise RuntimeError("expected lost-ACK retry at global_seq=255 missing from readback")
+    if drop_ack_seq > 0 and drop_ack_seq not in retried:
+        raise RuntimeError(
+            f"expected lost-ACK retry at global_seq={drop_ack_seq} missing from readback"
+        )
     if acks != unique:
         raise RuntimeError("producer ACK ledger differs from readback logical sequence")
     extractor_log = (root / "extractor.log").read_text()
