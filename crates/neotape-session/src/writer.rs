@@ -1047,53 +1047,23 @@ impl ReceiverContext {
     }
 }
 
-/// Wait in bounded 200ms slices for incoming data so a protocol write failure in
-/// `output_thread_main` wakes `receive_loop` promptly even against a misbehaving peer that
-/// never closes its write half (m1), while still allowing normal slow-source pauses.
-/// Returns `Ok(true)` when data is readable and `Ok(false)` when the session is no longer running.
-fn wait_for_readable_or_stop(
-    shared: &SharedSession,
-    rx_stream: &SocketStream,
-) -> Result<bool, WriterError> {
-    loop {
-        match rx_stream.poll_readable_ms(200) {
-            Ok(true) => return Ok(true),
-            Ok(false) => {
-                let st = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if st.status != SessionStatus::Running {
-                    // Return to write_volume, which performs one bounded probe for any
-                    // queued producer Error message when out_err is a Protocol error.
-                    return Ok(false);
-                }
-            }
-            Err(err) => {
-                let st = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if st.status != SessionStatus::Running {
-                    return Ok(false);
-                }
-                return Err(WriterError::Protocol(err.to_string()));
-            }
-        }
-    }
-}
-
-/// Wait for the next wire message, exiting cleanly with `Ok(None)` when `output_thread_main`
-/// already ended the session, and surfacing producer `MessageType::Error` frames even if the
-/// output thread transitioned to `Failed` (M1c).
+/// Wait for the next wire message using the active 200ms socket `SO_RCVTIMEO`, exiting cleanly
+/// with `Ok(None)` when `output_thread_main` already ended the session (including if a stray or
+/// misbehaving peer stalls mid-message — m1 / Nit 2), aborting stalled incomplete messages after
+/// 30s of zero progress, and surfacing producer `MessageType::Error` frames even if the output
+/// thread transitioned to `Failed` (M1c).
 fn read_next_message_or_stop(
     shared: &SharedSession,
     rx_stream: &mut SocketStream,
 ) -> Result<Option<Message>, WriterError> {
-    if !wait_for_readable_or_stop(shared, rx_stream)? {
-        return Ok(None);
-    }
-    let msg = match rx_stream.read_message() {
+    const MID_MSG_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    let msg = match rx_stream.read_message_with_active_timeout(MID_MSG_IDLE_TIMEOUT, || {
+        let st = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.status != SessionStatus::Running
+    }) {
         Ok(m) => m,
         Err(err) => {
             let st = shared
@@ -1131,6 +1101,19 @@ fn read_next_message_or_stop(
 }
 
 fn receive_loop(
+    shared: &Arc<SharedSession>,
+    rx_stream: &mut SocketStream,
+    ctx: &mut ReceiverContext,
+) -> Result<(), WriterError> {
+    // Configure a 200ms SO_RCVTIMEO once for the session so both pre-message waits and partial
+    // mid-message stalls wake promptly without per-frame setsockopt/poll overhead.
+    let _ = rx_stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    let res = receive_loop_inner(shared, rx_stream, ctx);
+    let _ = rx_stream.set_read_timeout(None);
+    res
+}
+
+fn receive_loop_inner(
     shared: &Arc<SharedSession>,
     rx_stream: &mut SocketStream,
     ctx: &mut ReceiverContext,
@@ -1831,60 +1814,69 @@ mod tests {
 
     #[test]
     fn misbehaving_peer_closing_read_half_only_does_not_hang_writer() {
-        let dir = TempDir::new().unwrap();
-        let sock = dir.path().join("half-close-hang.sock");
-        let listener = SocketListener::bind(&EndpointAddress::Unix(sock.clone())).unwrap();
-        let (f1, _, _) = make_frame(
-            [0xABu8; 32],
-            ChannelType::Content,
-            1,
-            1,
-            FLAG_END,
-            b"one-frame",
-            [0u8; 128],
-        );
-        let done = Arc::new(AtomicBool::new(false));
-        let done_srv = Arc::clone(&done);
-        let server = thread::spawn(move || {
-            let mut client = listener.accept().unwrap();
-            let req = client.read_message().unwrap().unwrap();
-            assert_eq!(req.msg_type, MessageType::NextFrame);
-            client.write_message(&Message::frame_record(f1)).unwrap();
-            // Close ONLY the server's read half so writer's AckFrame hits EPIPE while the
-            // server intentionally keeps its write half open (m1 regression).
-            client.shutdown_read().unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !done_srv.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
-                thread::sleep(std::time::Duration::from_millis(20));
-            }
-        });
+        use std::io::Write;
 
-        let stream = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
-        let sink = RecordSink::new(Box::new(neotape_media::null::NullDevice::new()), false, None, 0)
-            .unwrap();
-        let start = std::time::Instant::now();
-        let res = write_volume(
-            stream,
-            sink,
-            WriteVolumeOptions {
-                sig_policy: SignaturePolicy::IntegrityOnly,
-                pinned_uid: None,
-                buffer_capacity: 64 * 1024,
-                resume_mode: false,
-                before_first_write: None,
-                progress_mode: ProgressMode::Never,
-                total_bytes: None,
-                debug: false,
-            },
-        );
-        let elapsed = start.elapsed();
-        done.store(true, Ordering::Relaxed);
-        server.join().unwrap();
+        for trailing_partial in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let sock = dir.path().join("half-close-hang.sock");
+            let listener = SocketListener::bind(&EndpointAddress::Unix(sock.clone())).unwrap();
+            let (f1, _, _) = make_frame(
+                [0xABu8; 32],
+                ChannelType::Content,
+                1,
+                1,
+                FLAG_END,
+                b"one-frame",
+                [0u8; 128],
+            );
+            let done = Arc::new(AtomicBool::new(false));
+            let done_srv = Arc::clone(&done);
+            let server = thread::spawn(move || {
+                let mut client = listener.accept().unwrap();
+                let req = client.read_message().unwrap().unwrap();
+                assert_eq!(req.msg_type, MessageType::NextFrame);
+                client.write_message(&Message::frame_record(f1)).unwrap();
+                // Close ONLY the server's read half so writer's AckFrame hits EPIPE while the
+                // server intentionally keeps its write half open (m1) and optionally sends a
+                // valid-type partial 3-byte header and stalls (Nit 2).
+                client.shutdown_read().unwrap();
+                if trailing_partial {
+                    let _ = client.write_all(&[MessageType::FrameRecord as u8, 0x00, 0x10]);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !done_srv.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
 
-        assert!(
-            elapsed < std::time::Duration::from_secs(3),
-            "writer hung for {elapsed:?} against half-closed misbehaving peer"
-        );
-        assert!(matches!(res, Err(WriterError::Protocol(_))));
+            let stream = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+            let sink =
+                RecordSink::new(Box::new(neotape_media::null::NullDevice::new()), false, None, 0)
+                    .unwrap();
+            let start = std::time::Instant::now();
+            let res = write_volume(
+                stream,
+                sink,
+                WriteVolumeOptions {
+                    sig_policy: SignaturePolicy::IntegrityOnly,
+                    pinned_uid: None,
+                    buffer_capacity: 64 * 1024,
+                    resume_mode: false,
+                    before_first_write: None,
+                    progress_mode: ProgressMode::Never,
+                    total_bytes: None,
+                    debug: false,
+                },
+            );
+            let elapsed = start.elapsed();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "trailing_partial={trailing_partial}: writer hung for {elapsed:?}"
+            );
+            assert!(matches!(res, Err(WriterError::Protocol(_))));
+        }
     }
 }

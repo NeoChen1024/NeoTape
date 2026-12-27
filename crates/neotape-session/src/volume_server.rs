@@ -445,6 +445,7 @@ impl ClientSession<'_> {
         let _ = self.client.shutdown_write();
 
         let deadline = Instant::now() + DRAIN_DEADLINE;
+        let mut on_ack_failed = false;
         while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
             let poll_ms = i32::try_from(rem.as_millis()).unwrap_or(200).min(200);
             match self.client.poll_readable_ms(poll_ms) {
@@ -466,9 +467,15 @@ impl ClientSession<'_> {
                             self.volume_committed = true;
                             self.state.last_acked_global_frame = Some(gseq);
                             if let Some(meta) = self.retention.ack(gseq)
+                                && !on_ack_failed
                                 && let Some(ref mut cb) = self.opts.on_ack
+                                && let Err(err) = cb(&meta, self.state.next_volume_seq_num)
                             {
-                                let _ = cb(&meta, self.state.next_volume_seq_num);
+                                on_ack_failed = true;
+                                write_diagnostic(&format!(
+                                    "{}: warning: ack callback failed during shutdown drain: {err}",
+                                    self.opts.log_label
+                                ));
                             }
                         }
                     }
@@ -607,8 +614,14 @@ impl ClientSession<'_> {
         }
     }
 
+    fn read_client_message(&mut self) -> Result<Option<Message>, neotape_core::protocol::ProtocolError> {
+        const MID_MSG_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+        self.client
+            .read_message_with_active_timeout(MID_MSG_IDLE_TIMEOUT, || false)
+    }
+
     fn read_and_handle_one(&mut self) -> Result<RequestOutcome, ClientServeResult> {
-        match self.client.read_message() {
+        match self.read_client_message() {
             Ok(None) => Err(self.finish(false, String::new())),
             Err(e) => {
                 let done = self.drain_received_acks();
@@ -725,7 +738,10 @@ impl ClientSession<'_> {
     }
 
     fn run(mut self) -> ClientServeResult {
-        match self.client.read_message() {
+        // Bound mid-message stalls from stray peers without timing out legitimate waits before
+        // byte 0 (such as tape rewind / --append positioning).
+        let _ = self.client.set_read_timeout(Some(Duration::from_secs(5)));
+        match self.read_client_message() {
             Ok(None) => return self.finish(false, String::new()),
             Err(e) => return self.finish(false, e.to_string()),
             Ok(Some(first)) => {
@@ -1245,5 +1261,83 @@ mod tests {
         drop(client);
         let srv_res = tcp_srv.join().unwrap();
         assert!(matches!(srv_res, Err(VolumeServerError::Producer(_))));
+    }
+
+    #[test]
+    fn shutdown_drain_stops_calling_on_ack_after_first_callback_error() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("drain-ack-err.sock");
+        let uid = [0x66u8; 32];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+
+        let mut opts = test_opts(sock.clone(), uid);
+        opts.queue_capacity = 2;
+        opts.replay_window = 16;
+        opts.on_ack = Some(Box::new(move |meta, _vol| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            if meta.global_frame_seq_num == 2 {
+                Err("simulated resume log write failure".to_owned())
+            } else {
+                Ok(())
+            }
+        }));
+
+        let srv = thread::spawn(move || {
+            run_volume_server(opts, move |q| {
+                let mut b = FrameBuilder::new(FrameBuilderConfig {
+                    payload_kind: PayloadKind::Raw,
+                    volume_block_size_kib: 4,
+                    archive_name: "drain-cb".to_owned(),
+                    archive_uid: uid,
+                    base_archive_uid: [0u8; 32],
+                    created_utc: 1_718_400_000,
+                    signed: false,
+                    first_global_seq: 1,
+                    initial_content_bytes: 0,
+                    initial_archive_digest: [0u8; 32],
+                })
+                .map_err(|e| e.to_string())?;
+                b.begin_content_slice(1).map_err(|e| e.to_string())?;
+                // FrameBuilder holds the final full chunk pending FLAG_END, so 5 chunks emit 4 frames.
+                let chunk = vec![0x33u8; 5 * 3584];
+                for frame in b.feed(&chunk).map_err(|e| e.to_string())? {
+                    q.send_frame(frame)?;
+                }
+                Err("producer strict failure".to_owned())
+            })
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut client = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+        client.write_message(&Message::next_frame(16)).unwrap();
+        // Read all 4 frames plus the trailing producer Error BEFORE ACKing frames 1..=3 so
+        // ACKs 1, 2, 3 all arrive during send_error_and_drain().
+        for _ in 0..4 {
+            assert_eq!(
+                client.read_message().unwrap().unwrap().msg_type,
+                MessageType::FrameRecord
+            );
+        }
+        assert_eq!(
+            client.read_message().unwrap().unwrap().msg_type,
+            MessageType::Error
+        );
+        client.write_message(&Message::ack_frame(1)).unwrap();
+        client.write_message(&Message::ack_frame(2)).unwrap();
+        client.write_message(&Message::ack_frame(3)).unwrap();
+        client.shutdown_write().unwrap();
+        drop(client);
+
+        let res = srv.join().unwrap();
+        assert!(matches!(res, Err(VolumeServerError::Producer(_))));
+        // Callback must run for frame 1 (Ok) and frame 2 (Err), and STOP before frame 3.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

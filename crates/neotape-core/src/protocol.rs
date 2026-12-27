@@ -201,6 +201,7 @@ pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> Result<(), Prot
 pub fn read_message<R: Read>(reader: &mut R) -> Result<Option<Message>, ProtocolError> {
     let mut header = [0u8; 9];
     let mut read_so_far = 0usize;
+    let mut msg_type = None;
     while read_so_far < header.len() {
         match reader.read(&mut header[read_so_far..]) {
             Ok(0) => {
@@ -209,13 +210,20 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Option<Message>, Protocol
                 }
                 return Err(ProtocolError::UnexpectedEof);
             }
-            Ok(n) => read_so_far += n,
+            Ok(n) => {
+                if read_so_far == 0 {
+                    // Reject unrecognized message types on the first byte so a stray non-NeoTape
+                    // peer sending a short banner (< 9 bytes) fails immediately.
+                    msg_type = Some(MessageType::try_from(header[0])?);
+                }
+                read_so_far += n;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(ProtocolError::Io(e)),
         }
     }
 
-    let msg_type = MessageType::try_from(header[0])?;
+    let msg_type = msg_type.expect("header[0] validated on first byte");
     let payload_len = u64::from_le_bytes(header[1..9].try_into().expect("8 bytes"));
     if payload_len > MAX_MESSAGE_PAYLOAD_SIZE {
         return Err(ProtocolError::PayloadTooLarge(payload_len));
@@ -284,6 +292,13 @@ mod tests {
         assert!(matches!(
             read_message(&mut cur),
             Err(ProtocolError::PayloadTooLarge(_))
+        ));
+
+        // Short foreign banner (< 9 bytes) must fail on byte 0 rather than waiting for 9 bytes.
+        let mut short_banner = Cursor::new(&b"OK\n"[..]);
+        assert!(matches!(
+            read_message(&mut short_banner),
+            Err(ProtocolError::UnknownMessageType(b'O'))
         ));
     }
 }

@@ -283,6 +283,27 @@ impl SocketStream {
         read_message(self)
     }
 
+    /// Read one framed wire message assuming the caller configured `SO_RCVTIMEO` on this socket.
+    ///
+    /// On each `WouldBlock`/`TimedOut` slice, checks `should_abort()`; once at least one byte
+    /// of a message has arrived, also aborts if no further bytes arrive for `mid_msg_idle_timeout`.
+    /// Waiting before byte 0 (such as tape rewind or slow producer startup) does not trigger
+    /// `mid_msg_idle_timeout`.
+    pub fn read_message_with_active_timeout(
+        &mut self,
+        mid_msg_idle_timeout: Duration,
+        should_abort: impl FnMut() -> bool,
+    ) -> Result<Option<Message>, ProtocolError> {
+        let mut reader = StallCheckingReader {
+            stream: self,
+            mid_msg_idle_timeout,
+            should_abort,
+            started_message: false,
+            last_progress: Instant::now(),
+        };
+        read_message(&mut reader)
+    }
+
     /// Write one framed NeoTape wire message.
     pub fn write_message(&mut self, msg: &Message) -> Result<(), ProtocolError> {
         write_message(self, msg)
@@ -326,6 +347,52 @@ impl SocketStream {
         }
         let _ = self.set_read_timeout(None);
         found
+    }
+}
+
+struct StallCheckingReader<'a, F> {
+    stream: &'a mut SocketStream,
+    mid_msg_idle_timeout: Duration,
+    should_abort: F,
+    started_message: bool,
+    last_progress: Instant,
+}
+
+impl<F: FnMut() -> bool> Read for StallCheckingReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.stream.read(buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.started_message = true;
+                        self.last_progress = Instant::now();
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if (self.should_abort)() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "aborted while waiting on wire message",
+                        ));
+                    }
+                    if self.started_message && self.last_progress.elapsed() >= self.mid_msg_idle_timeout
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for remaining bytes of wire message",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -543,5 +610,81 @@ mod tests {
             matches!(err, SocketError::Io { ref source, .. } if source.kind() == io::ErrorKind::AlreadyExists)
         );
         assert_eq!(fs::read(&regular).unwrap(), b"do-not-delete");
+    }
+
+    #[test]
+    fn active_timeout_rejects_short_foreign_banner_immediately_and_bounds_mid_message_stall() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = SocketListener::bind(&EndpointAddress::Tcp {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+        })
+        .unwrap();
+        let port = listener.local_tcp_port().unwrap();
+        let addr = EndpointAddress::Tcp {
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+
+        // 1. Short non-NeoTape banner ("OK\n") without closing must fail on byte 0 immediately.
+        let done1 = Arc::new(AtomicBool::new(false));
+        let done1_c = Arc::clone(&done1);
+        let a1 = addr.clone();
+        let peer1 = thread::spawn(move || {
+            let mut c = SocketStream::connect(&a1).unwrap();
+            c.write_all(b"OK\n").unwrap();
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !done1_c.load(Ordering::Relaxed) && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let mut srv1 = listener.accept().unwrap();
+        srv1.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let t0 = Instant::now();
+        let err1 = srv1
+            .read_message_with_active_timeout(Duration::from_secs(5), || false)
+            .unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "banner check stalled: {:?}",
+            t0.elapsed()
+        );
+        assert!(matches!(err1, ProtocolError::UnknownMessageType(b'O')));
+        done1.store(true, Ordering::Relaxed);
+        peer1.join().unwrap();
+
+        // 2. Valid-type partial header that stalls mid-message must time out at mid_msg_idle_timeout.
+        let done2 = Arc::new(AtomicBool::new(false));
+        let done2_c = Arc::clone(&done2);
+        let peer2 = thread::spawn(move || {
+            let mut c = SocketStream::connect(&addr).unwrap();
+            c.write_all(&[MessageType::FrameRecord as u8, 0x00, 0x10])
+                .unwrap();
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !done2_c.load(Ordering::Relaxed) && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let mut srv2 = listener.accept().unwrap();
+        srv2.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let t1 = Instant::now();
+        let err2 = srv2
+            .read_message_with_active_timeout(Duration::from_millis(150), || false)
+            .unwrap_err();
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "mid-message stall did not time out: {:?}",
+            t1.elapsed()
+        );
+        assert!(
+            matches!(err2, ProtocolError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut),
+            "unexpected error: {err2:?}"
+        );
+        done2.store(true, Ordering::Relaxed);
+        peer2.join().unwrap();
     }
 }

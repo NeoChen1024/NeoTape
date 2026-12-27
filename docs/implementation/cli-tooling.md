@@ -91,9 +91,10 @@ only when that fixed block size equals every record size used.
     but eject failed.
   - `7`: (`neotape-write` with `--eject`) volume capacity reached, but eject
     failed (`3 | 4`).
-  Bit `4` marks an eject failure on a valid volume result. Scripts must compare
-  exact exit codes, not `rc & 3`. For example, `SIGTERM` exits with `143`, whose
-  low two bits also equal `3`.
+
+Bit `4` marks an eject failure on a valid volume result. Scripts must compare
+exact exit codes, not `rc & 3`. For example, `SIGTERM` exits with `143`, whose
+low two bits also equal `3`.
 
 ## TCP Archive Pipeline
 
