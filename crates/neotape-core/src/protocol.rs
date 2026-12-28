@@ -90,7 +90,7 @@ impl SliceSelection {
         Ok(Self { ranges: merged })
     }
 
-    /// Construct from already-canonical strictly increasing, non-overlapping ranges.
+    /// Construct from already-canonical strictly increasing, non-adjacent ranges.
     pub fn from_canonical_ranges(ranges: Vec<SliceRange>) -> Result<Self, &'static str> {
         if ranges.is_empty() {
             return Err("slice selection must contain at least one range");
@@ -103,8 +103,8 @@ impl SliceSelection {
             if r.start == 0 || r.start > r.end {
                 return Err("slice range must satisfy 1 <= start <= end");
             }
-            if prev_end > 0 && r.start <= prev_end {
-                return Err("slice ranges must be strictly increasing and non-overlapping");
+            if prev_end > 0 && r.start <= prev_end.saturating_add(1) {
+                return Err("slice ranges must be strictly increasing and non-adjacent");
             }
             prev_end = r.end;
         }
@@ -467,6 +467,12 @@ pub fn decode_select_slices(payload: &[u8]) -> Result<SelectSlicesRequest, Proto
         });
     }
     let slices = if all_slices {
+        if !has_uid {
+            return Err(ProtocolError::InvalidPayload {
+                name: "select_slices",
+                reason: "ALL_SLICES flag requires HAS_UID flag",
+            });
+        }
         if range_count != 0 {
             return Err(ProtocolError::InvalidPayload {
                 name: "select_slices",
@@ -656,12 +662,23 @@ mod tests {
         let m2 = read_message(&mut cur).unwrap().unwrap();
         assert_eq!(decode_select_slices(&m2.payload).unwrap(), all_req);
 
-        // Reject malformed select_slices payloads (unknown flag, zero uid with HAS_UID, unsorted ranges).
+        // Reject malformed select_slices payloads (unknown flag, zero uid with HAS_UID,
+        // ALL_SLICES without HAS_UID, and adjacent unmerged slice ranges).
         let mut bad_flag = m1.payload.clone();
         bad_flag[0] |= 0x80;
         assert!(decode_select_slices(&bad_flag).is_err());
         let mut zero_uid = m2.payload.clone();
         zero_uid[1..33].fill(0);
         assert!(decode_select_slices(&zero_uid).is_err());
+        let mut all_without_uid = vec![0u8; 37];
+        all_without_uid[0] = 0x02; // ALL_SLICES=1, HAS_UID=0
+        assert!(decode_select_slices(&all_without_uid).is_err());
+        let mut adjacent = vec![0u8; 37 + 32];
+        adjacent[33..37].copy_from_slice(&2u32.to_le_bytes());
+        adjacent[37..45].copy_from_slice(&1u64.to_le_bytes());
+        adjacent[45..53].copy_from_slice(&2u64.to_le_bytes());
+        adjacent[53..61].copy_from_slice(&3u64.to_le_bytes());
+        adjacent[61..69].copy_from_slice(&3u64.to_le_bytes());
+        assert!(decode_select_slices(&adjacent).is_err());
     }
 }

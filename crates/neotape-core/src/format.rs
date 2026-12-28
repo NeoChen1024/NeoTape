@@ -514,6 +514,18 @@ pub fn has_frame_magic(bytes: &[u8]) -> bool {
     bytes.len() >= MAGIC.len() && bytes[..MAGIC.len()] == MAGIC
 }
 
+/// Extract the unverified 32-byte `archive_uid` bytes at header offset `80..112` when `bytes`
+/// starts with the NeoTape magic and is long enough.
+#[must_use]
+pub fn raw_header_archive_uid(bytes: &[u8]) -> Option<&[u8; ARCHIVE_UID_SIZE]> {
+    if !has_frame_magic(bytes) || bytes.len() < OFF_ARCHIVE_UID + ARCHIVE_UID_SIZE {
+        return None;
+    }
+    bytes[OFF_ARCHIVE_UID..OFF_ARCHIVE_UID + ARCHIVE_UID_SIZE]
+        .try_into()
+        .ok()
+}
+
 /// Inspect the 12-byte common prefix (`magic`, `header_version`, `payload_kind`,
 /// `volume_block_size_kib`) to quickly identify a NeoTape record and its byte length.
 pub fn parse_common_prefix(bytes: &[u8]) -> Result<(PayloadKind, u16), FormatError> {

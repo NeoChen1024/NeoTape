@@ -234,27 +234,77 @@ pub fn format_utc_iso8601(epoch_sec: i64) -> String {
     if epoch_sec == CREATED_UTC_UNSPECIFIED {
         return String::from("unspecified");
     }
-    match jiff::Timestamp::from_second(epoch_sec) {
-        Ok(ts) => ts.to_string(),
-        Err(_) => epoch_sec.to_string(),
+    let days = epoch_sec.div_euclid(86_400);
+    let secs_of_day = u32::try_from(epoch_sec.rem_euclid(86_400)).expect("0..86400 fits in u32");
+    if let Ok(day_span) = jiff::Span::new().try_days(days)
+        && let Ok(date) = jiff::civil::Date::constant(1970, 1, 1).checked_add(day_span)
+    {
+        let hour = secs_of_day / 3600;
+        let minute = (secs_of_day % 3600) / 60;
+        let second = secs_of_day % 60;
+        let year = date.year();
+        let month = date.month();
+        let day = date.day();
+        return if year < 0 {
+            format!(
+                "-{:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z",
+                year.unsigned_abs()
+            )
+        } else {
+            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+        };
     }
+    epoch_sec.to_string()
 }
 
-/// Parse a whole-second UTC `YYYY-MM-DDTHH:MM:SSZ` timestamp into Unix epoch seconds.
+/// Parse a whole-second UTC `YYYY-MM-DDTHH:MM:SSZ` (or `-YYYY-MM-DDTHH:MM:SSZ`) timestamp
+/// into Unix epoch seconds.
 pub fn parse_utc_iso8601(text: &str) -> Result<i64, CommonError> {
     let err = || CommonError::InvalidTimestamp(text.to_owned());
-    let Some((_, time_part)) = text.split_once('T') else {
-        return Err(err());
+    let (neg, rest) = match text.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, text),
     };
-    let Some(hms) = time_part.strip_suffix('Z') else {
-        return Err(err());
-    };
-    // Require exact HH:MM:SSZ (8 bytes before 'Z', no fractional seconds or non-UTC offsets).
-    if hms.len() != 8 || hms.as_bytes()[2] != b':' || hms.as_bytes()[5] != b':' {
+    let b = rest.as_bytes();
+    // Exact grammar: YYYY-MM-DDTHH:MM:SSZ (20 ASCII bytes after optional '-').
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+        || !b[..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+        || !b[11..13].iter().all(u8::is_ascii_digit)
+        || !b[14..16].iter().all(u8::is_ascii_digit)
+        || !b[17..19].iter().all(u8::is_ascii_digit)
+    {
         return Err(err());
     }
-    let ts: jiff::Timestamp = text.parse().map_err(|_| err())?;
-    let sec = ts.as_second();
+    let year_abs: i16 = rest[0..4].parse().map_err(|_| err())?;
+    let year = if neg { -year_abs } else { year_abs };
+    let month: i8 = rest[5..7].parse().map_err(|_| err())?;
+    let day: i8 = rest[8..10].parse().map_err(|_| err())?;
+    let hour: i8 = rest[11..13].parse().map_err(|_| err())?;
+    let minute: i8 = rest[14..16].parse().map_err(|_| err())?;
+    let second: i8 = rest[17..19].parse().map_err(|_| err())?;
+    let date = jiff::civil::Date::new(year, month, day).map_err(|_| err())?;
+    let _time = jiff::civil::Time::new(hour, minute, second, 0).map_err(|_| err())?;
+    let days = i64::from(
+        date.since(jiff::civil::Date::constant(1970, 1, 1))
+            .map_err(|_| err())?
+            .get_days(),
+    );
+    let sec = days
+        .checked_mul(86_400)
+        .and_then(|d| {
+            d.checked_add(
+                i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second),
+            )
+        })
+        .ok_or_else(err)?;
     if sec == CREATED_UTC_UNSPECIFIED {
         return Err(err());
     }
@@ -400,9 +450,16 @@ mod tests {
         assert!(parse_created_utc_arg("-9223372036854775808").is_err());
         assert!(parse_utc_iso8601("2023-02-29T00:00:00Z").is_err());
         assert!(parse_utc_iso8601("2024-02-29T00:00:00Z").is_ok());
+        assert_eq!(parse_utc_iso8601("9999-12-31T23:59:59Z").unwrap(), 253_402_300_799);
+        assert_eq!(format_utc_iso8601(253_402_300_799), "9999-12-31T23:59:59Z");
+        assert_eq!(parse_utc_iso8601("0000-01-01T00:00:00Z").unwrap(), -62_167_219_200);
+        assert_eq!(format_utc_iso8601(-62_167_219_200), "0000-01-01T00:00:00Z");
         assert!(parse_utc_iso8601("2024-06-14T21:20Z").is_err());
         assert!(parse_utc_iso8601("2024-06-14T21:20:00.5Z").is_err());
         assert!(parse_utc_iso8601("2024-06-14T21:20:00+08:00").is_err());
+        assert!(parse_utc_iso8601("2024-06-14T23:59:60Z").is_err());
+        assert!(parse_utc_iso8601("20240614T21:20:00Z").is_err());
+        assert!(parse_utc_iso8601("+002024-06-14T21:20:00Z").is_err());
         // Regression: extreme years must return Err rather than panicking on i64 overflow.
         assert!(parse_utc_iso8601("9223372036854775807-01-01T00:00:00Z").is_err());
         assert!(parse_utc_iso8601("-9223372036854775808-01-01T00:00:00Z").is_err());

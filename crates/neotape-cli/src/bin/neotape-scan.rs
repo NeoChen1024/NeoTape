@@ -10,9 +10,9 @@ use std::sync::atomic::Ordering;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 use neotape_cli::{
     AtomicOutputWriter, CliError, CliProgressMode, CliShell, EXIT_ERROR, EXIT_OK,
-    channel_type_name, collect_ordered_media_sources, format_media_error_with_hint,
-    handle_completions_if_requested, payload_kind_name, run_cli, spool_total_bytes,
-    start_frame_read_progress, validate_summary_output_path, write_summary_report,
+    SummaryOutputHandle, channel_type_name, collect_ordered_media_sources,
+    format_media_error_with_hint, handle_completions_if_requested, payload_kind_name, run_cli,
+    spool_total_bytes, start_frame_read_progress, validate_summary_output_path,
 };
 use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode};
 use neotape_core::format::{
@@ -539,7 +539,7 @@ fn write_resume_output(
 }
 
 fn write_scan_summary_output(
-    path: &Path,
+    handle: SummaryOutputHandle,
     state: FullScanState,
     archive_count: usize,
 ) -> Result<(), CliError> {
@@ -559,11 +559,9 @@ fn write_scan_summary_output(
     let report = tracker
         .finish(sb.total_slices, sb.total_content_bytes, sb.archive_digest)
         .map_err(CliError::runtime)?;
-    write_summary_report(path, &report)?;
-    write_diagnostic(&format!(
-        "neotape-scan: wrote summary report {}",
-        path.display()
-    ));
+    let display_path = handle.path().display().to_string();
+    handle.finish(&report, false)?;
+    write_diagnostic(&format!("neotape-scan: wrote summary report {display_path}"));
     Ok(())
 }
 
@@ -590,6 +588,7 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
         ));
     }
     validate_summary_output_path(cli.summary_output.as_deref())?;
+    let summary_handle = SummaryOutputHandle::open(cli.summary_output.as_deref())?;
 
     let counters = Arc::new(TransferCounters::default());
     let render_mode = resolve_progress_mode(cli.progress.into(), true);
@@ -611,8 +610,8 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
             if let Some(ref resume_path) = cli.resume_output {
                 write_resume_output(resume_path, &state, acc.seen_uids.len())?;
             }
-            if let Some(ref summary_path) = cli.summary_output {
-                write_scan_summary_output(summary_path, state, acc.seen_uids.len())?;
+            if let Some(handle) = summary_handle {
+                write_scan_summary_output(handle, state, acc.seen_uids.len())?;
             }
         }
         issues

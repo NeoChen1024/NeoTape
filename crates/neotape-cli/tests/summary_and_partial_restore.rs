@@ -406,6 +406,11 @@ fn partial_restore_multi_volume_fast_skip_native_tar_wrong_volume_and_missing_sl
         &vec![0i32; s3_end_vol],
     );
     assert_eq!(ext2.status.code(), Some(0), "ext2 stderr:\n{}", String::from_utf8_lossy(&ext2.stderr));
+    let raw_pax = fs::read(&pax_out).unwrap();
+    assert!(
+        raw_pax.len() >= 1024 && raw_pax[raw_pax.len() - 1024..].iter().all(|&b| b == 0),
+        "partial payload_pax stream must end with synthetic 1024-byte zero EOA marker"
+    );
     verify_tar_unpack(&pax_out, &tmp.path().join("src_part"), &s3_files, &s2_files);
 
     // 3. Requesting far-out-of-range slice 99 on a 6-slice archive recovers overshot archive_end and fails.
@@ -678,4 +683,195 @@ for sr, ss in zip(r['slices'], s['slices']):
         .status()
         .unwrap();
     assert!(py.success());
+}
+
+#[test]
+fn partial_restore_archive_end_total_slices_distinguishes_missing_vs_wrong_volume() {
+    let tmp = TempDir::new().unwrap();
+    let (_plan, _sum, spools) =
+        build_multi_slice_signed_archive(tmp.path(), "ae", 6, "4K", Some("24K"), None);
+    assert!(spools.len() >= 3, "expected >=3 volumes, got {}", spools.len());
+
+    // (a) Multi-volume --slices 1,53 on a 6-slice archive: after slice 1 completes on Vol 1,
+    //     reaching archive_end (total_slices=6 < 53) must fail immediately rather than waiting.
+    let sock_a = tmp.path().join("ext_1_53.sock");
+    let mut ext_a = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &format!("unix://{}", sock_a.display()), "-o"])
+            .arg(tmp.path().join("a.pax"))
+            .args(["--slices", "1,53"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock_a, &mut ext_a);
+    for sp in &spools {
+        let _ = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+            .args(["-c", &format!("unix://{}", sock_a.display()), "--spool"])
+            .arg(sp)
+            .output()
+            .unwrap();
+    }
+    let out_a = ext_a.wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(out_a.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_a.stderr).contains("53"),
+        "expected fatal missing-slice error, got:\n{}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    // (b) Requesting existing slice 6: load Vol 1 (forwarded_frames=0), then wrong final volume
+    //     containing archive_end (total_slices=6 >= 6); extractor rejects wrong final volume
+    //     and still succeeds when the real volumes are fed next.
+    let dst_b = tmp.path().join("dst_s6");
+    let sock_b = tmp.path().join("ext_s6.sock");
+    let mut ext_b = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &format!("unix://{}", sock_b.display()), "--extract-dir"])
+            .arg(&dst_b)
+            .args(["--slices", "6"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock_b, &mut ext_b);
+    let r_v1 = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+        .args(["-c", &format!("unix://{}", sock_b.display()), "--spool"])
+        .arg(&spools[0])
+        .output()
+        .unwrap();
+    assert_eq!(r_v1.status.code(), Some(0));
+    // Construct a synthetic volume holding only archive_end (same archive_end record as last spool).
+    let end_only = tmp.path().join("end_only_vol");
+    fs::create_dir(&end_only).unwrap();
+    let mut last_files: Vec<PathBuf> = fs::read_dir(spools.last().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    last_files.sort();
+    fs::copy(last_files.last().unwrap(), end_only.join("NT000000.NTS")).unwrap();
+    let r_wrong_end = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+        .args(["-c", &format!("unix://{}", sock_b.display()), "--spool"])
+        .arg(&end_only)
+        .output()
+        .unwrap();
+    assert_eq!(r_wrong_end.status.code(), Some(1));
+    // Now feed remaining real volumes; slice 6 must complete cleanly.
+    for sp in &spools[1..] {
+        let r = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+            .args(["-c", &format!("unix://{}", sock_b.display()), "--spool"])
+            .arg(sp)
+            .output()
+            .unwrap();
+        assert_eq!(r.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&r.stderr));
+    }
+    let out_b = ext_b.wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(out_b.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&out_b.stderr));
+    assert!(String::from_utf8_lossy(&out_b.stderr).contains("waiting for correct volume"));
+    assert_eq!(fs::read_dir(&dst_b).unwrap().count(), 1);
+}
+
+#[test]
+fn partial_salvage_sigterm_names_truncated_file_and_bad_summary_fails_early() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Summary output in nonexistent directory fails immediately at startup (exit 1).
+    let bad_sum = tmp.path().join("no_such_dir").join("sum.json");
+    let raw_fail = Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+        .args(["-l", &format!("unix://{}", tmp.path().join("unused.sock").display())])
+        .args(["-i", "/dev/null", "--summary-output"])
+        .arg(&bad_sum)
+        .output()
+        .unwrap();
+    assert_eq!(raw_fail.status.code(), Some(1));
+    assert!(!tmp.path().join("unused.sock").exists());
+
+    // 2. Salvage --slices stopped via SIGTERM with corrupt END frame reports the truncated file name
+    //    rather than silently absorbing the synthetic 1024-byte PAX EOA marker as file data.
+    let (plan_s, _sum_s, salv_spools) =
+        build_multi_slice_signed_archive(tmp.path(), "term", 3, "4K", None, None);
+    let sp = &salv_spools[0];
+    let s2_name = list_slice_bin_files(&plan_s, 2).pop().unwrap();
+    // Copy only slice 2 (with its END frame corrupted) so extractor waits for next volume until SIGTERM.
+    let truncated_vol = tmp.path().join("trunc_vol");
+    fs::create_dir(&truncated_vol).unwrap();
+    let mut s2_bytes = fs::read(sp.join("NT000002.NTS")).unwrap();
+    let last_frame_off = s2_bytes.len() - 4096;
+    s2_bytes[last_frame_off + 512] ^= 0xFF;
+    fs::write(truncated_vol.join("NT000000.NTS"), &s2_bytes).unwrap();
+
+    let sock_t = tmp.path().join("term.sock");
+    let dst_t = tmp.path().join("dst_term");
+    let mut ext_t = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &format!("unix://{}", sock_t.display()), "--extract-dir"])
+            .arg(&dst_t)
+            .args(["--salvage", "--slices", "2"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock_t, &mut ext_t);
+    let rt = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+        .args(["-c", &format!("unix://{}", sock_t.display()), "--spool"])
+        .arg(&truncated_vol)
+        .output()
+        .unwrap();
+    assert_eq!(rt.status.code(), Some(0));
+    let pid = ext_t.0.as_ref().unwrap().id();
+    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    let ext_t_out = ext_t.wait_with_timeout(Duration::from_secs(10));
+    let ext_t_stderr = String::from_utf8_lossy(&ext_t_out.stderr);
+    assert_eq!(ext_t_out.status.code(), Some(0), "stderr:\n{ext_t_stderr}");
+    assert!(
+        ext_t_stderr.contains(&s2_name),
+        "expected truncated file name {s2_name} in salvage stderr, got:\n{ext_t_stderr}"
+    );
+}
+
+#[test]
+fn partial_restore_archive_uid_skips_corrupt_earlier_foreign_archive() {
+    let tmp = TempDir::new().unwrap();
+    let shared = tmp.path().join("corrupt_foreign_spool");
+    let write_one = |tag: &str, append: bool| -> (String, PathBuf) {
+        let src = tmp.path().join(format!("cf_{tag}"));
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join(format!("{tag}.bin")), vec![0x5Au8; 2048]).unwrap();
+        let sock = tmp.path().join(format!("cf_{tag}.sock"));
+        let sum = tmp.path().join(format!("cf_{tag}.json"));
+        let mut srv = ChildGuard::new(
+            Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+                .args(["-l", &format!("unix://{}", sock.display()), "-C"]).arg(&src)
+                .args(["-b", "4K", "--summary-output"]).arg(&sum).arg(".")
+                .stderr(Stdio::piped()).spawn().unwrap(),
+        );
+        wait_for_socket(&sock, &mut srv);
+        let mut w = Command::new(env!("CARGO_BIN_EXE_neotape-write"));
+        w.args(["-c", &format!("unix://{}", sock.display()), "--spool"]).arg(&shared);
+        if append {
+            w.arg("--append");
+        }
+        assert_eq!(w.status().unwrap().code(), Some(0));
+        assert_eq!(srv.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+        let u = Command::new("python3")
+            .args(["-c", "import json,sys; print(json.load(open(sys.argv[1]))['archive']['archive_uid'])"])
+            .arg(&sum).output().unwrap();
+        (String::from_utf8_lossy(&u.stdout).trim().to_owned(), src)
+    };
+    let (_uid_a, _) = write_one("foreignA", false);
+    let (uid_b, src_b) = write_one("targetB", true);
+    let mut first_file = fs::read(shared.join("NT000000.NTS")).unwrap();
+    first_file[512] ^= 0xFF; // corrupt Archive A's first record
+    fs::write(shared.join("NT000000.NTS"), &first_file).unwrap();
+
+    let dst_b = tmp.path().join("dst_targetB");
+    let (ext_b, reads_b) = run_partial_extractor_readers(
+        &tmp.path().join("ext_cf.sock"),
+        &["--extract-dir", dst_b.to_str().unwrap(), "--archive-uid", &uid_b],
+        std::slice::from_ref(&shared),
+        &[0],
+    );
+    assert_eq!(ext_b.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&ext_b.stderr));
+    assert!(String::from_utf8_lossy(&reads_b[0].stderr).contains("skipping corrupt non-target tape file"));
+    assert_eq!(fs::read(dst_b.join("targetB.bin")).unwrap(), fs::read(src_b.join("targetB.bin")).unwrap());
 }

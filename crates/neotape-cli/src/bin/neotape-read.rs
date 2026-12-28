@@ -12,7 +12,9 @@ use neotape_cli::{
     format_media_error_with_hint, handle_completions_if_requested, run_cli, spool_total_bytes,
     start_frame_read_progress,
 };
-use neotape_core::format::{ChannelType, has_frame_magic, verify_record_integrity};
+use neotape_core::format::{
+    ChannelType, has_frame_magic, raw_header_archive_uid, verify_record_integrity,
+};
 use neotape_core::protocol::{
     MAX_REPLAY_WINDOW, Message, MessageType, SelectSlicesRequest, decode_ack_frame,
     decode_next_frame, decode_select_slices,
@@ -112,6 +114,7 @@ struct ReadSession {
     pending_acks: VecDeque<u64>,
     state: MediaReadState,
     select: Option<SelectSlicesRequest>,
+    received_next_frame: bool,
     forwarded_any: bool,
     debug: bool,
 }
@@ -129,10 +132,10 @@ impl ReadSession {
     ) -> Result<(), CliError> {
         match msg.msg_type {
             MessageType::SelectSlices => {
-                if self.forwarded_any || self.select.is_some() {
+                if self.forwarded_any || self.select.is_some() || self.received_next_frame {
                     return Err(Self::reject(
                         stream,
-                        "select_slices is only valid once before streaming starts",
+                        "select_slices is only valid once before the initial next_frame",
                     ));
                 }
                 let Ok(req) = decode_select_slices(&msg.payload) else {
@@ -157,6 +160,7 @@ impl ReadSession {
                 let Ok(credit) = decode_next_frame(&msg.payload) else {
                     return Err(Self::reject(stream, "invalid next_frame credit payload"));
                 };
+                self.received_next_frame = true;
                 if self.state == MediaReadState::AwaitingArchiveEndClose
                     && self.pending_acks.is_empty()
                 {
@@ -247,9 +251,19 @@ struct ForwardedRecord {
     stop_media_after_send: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum TailSkipState {
+    #[default]
+    Normal,
+    PendingSkipCurrentFile,
+    SkippingUnselectedTail,
+}
+
 #[derive(Default)]
 struct ReadMediaState {
     saw_neotape_frame: bool,
+    entered_target_archive: bool,
+    tail_skip: TailSkipState,
     filemarks: u64,
     skipped_prefix_records: u64,
     skipped_tapefiles: u64,
@@ -283,6 +297,7 @@ fn decide_selected_record(
         // wander across an appended archive boundary.
         req.archive_uid = Some(hdr.archive_uid);
     }
+    media_state.entered_target_archive = true;
 
     let Some(ref sel) = req.slices else {
         return SelectedRecordAction::Forward(ForwardedRecord {
@@ -337,8 +352,14 @@ fn decide_selected_record(
                 }
                 return SelectedRecordAction::SkipFiles(delta);
             }
-            // `cur` is past every remaining selected slice (for example, wrong later volume
-            // loaded first): forward this record so extractor reports or recovers cleanly.
+            // `cur` is past every remaining selected slice. Forward the first such record once
+            // so strict mode reports or recovers wrong volumes; if extractor keeps pulling
+            // (`--salvage` after a damaged END on the final selected slice), skip remaining
+            // unselected tape files until `archive_end`.
+            if media_state.tail_skip == TailSkipState::SkippingUnselectedTail {
+                return SelectedRecordAction::SkipFiles(1);
+            }
+            media_state.tail_skip = TailSkipState::PendingSkipCurrentFile;
             SelectedRecordAction::Forward(ForwardedRecord {
                 data,
                 ack_seq: hdr.global_frame_seq_num,
@@ -373,20 +394,25 @@ fn probe_overshot_archive_end(
     }))
 }
 
-fn read_next_media_record(
+fn apply_pending_media_seek(
     reader: &mut RecordReader,
     media_state: &mut ReadMediaState,
-    select: Option<&mut SelectSlicesRequest>,
-    counters: &TransferCounters,
+    select: Option<&SelectSlicesRequest>,
     debug: bool,
-) -> Result<Option<ForwardedRecord>, CliError> {
-    let mut select = select;
+) -> Result<bool, CliError> {
+    if media_state.tail_skip == TailSkipState::PendingSkipCurrentFile {
+        media_state.tail_skip = TailSkipState::SkippingUnselectedTail;
+        reader
+            .skip_file()
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        media_state.skipped_tapefiles += 1;
+    }
     if let Some(ended_slice) = media_state.pending_seek_after_slice.take()
-        && let Some(ref req) = select
+        && let Some(req) = select
         && let Some(ref sel) = req.slices
     {
         let Some(next_target) = sel.next_at_or_after(ended_slice + 1) else {
-            return Ok(None);
+            return Ok(false);
         };
         if next_target > ended_slice + 1 {
             let delta = next_target - ended_slice;
@@ -403,6 +429,20 @@ fn read_next_media_record(
                 media_state.last_multi_skip = Some((uid, delta - 1));
             }
         }
+    }
+    Ok(true)
+}
+
+fn read_next_media_record(
+    reader: &mut RecordReader,
+    media_state: &mut ReadMediaState,
+    select: Option<&mut SelectSlicesRequest>,
+    counters: &TransferCounters,
+    debug: bool,
+) -> Result<Option<ForwardedRecord>, CliError> {
+    let mut select = select;
+    if !apply_pending_media_seek(reader, media_state, select.as_deref(), debug)? {
+        return Ok(None);
     }
 
     loop {
@@ -436,10 +476,25 @@ fn read_next_media_record(
                 }
                 media_state.saw_neotape_frame = true;
 
-                // Forward even structurally damaged records to `neotape-extractor` so
-                // normal mode fails with exact diagnostics and `--salvage` skips them.
+                // Forward structurally damaged records belonging to the target archive so normal
+                // mode fails with exact diagnostics and `--salvage` skips them. When searching for
+                // an explicit `archive_uid` before entering it, skip damaged foreign tape files
+                // with a warning so intact later archives on the same volume remain restorable.
                 let Ok((hdr, _)) = verify_record_integrity(&data) else {
                     media_state.last_multi_skip = None;
+                    if let Some(want_uid) = select.as_ref().and_then(|r| r.archive_uid)
+                        && !media_state.entered_target_archive
+                        && raw_header_archive_uid(&data) != Some(&want_uid)
+                    {
+                        write_diagnostic(
+                            "neotape-read: warning: skipping corrupt non-target tape file while searching for selected archive_uid",
+                        );
+                        reader
+                            .skip_file()
+                            .map_err(|e| CliError::runtime(e.to_string()))?;
+                        media_state.skipped_tapefiles += 1;
+                        continue;
+                    }
                     return Ok(Some(ForwardedRecord {
                         ack_seq: raw_global_seq(&data),
                         data,
@@ -632,6 +687,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             ignore_archive_end_stop: false,
         },
         select: None,
+        received_next_frame: false,
         forwarded_any: false,
         debug: cli.debug,
     };
@@ -833,6 +889,7 @@ mod tests {
                 ignore_archive_end_stop: false,
             },
             select: None,
+            received_next_frame: false,
             forwarded_any: false,
             debug: false,
         };
@@ -1096,5 +1153,109 @@ mod tests {
         assert_eq!(end_rec.slice_seq, 0);
         assert!(end_rec.stop_media_after_send);
         assert_eq!(*skips2.lock().unwrap(), vec![99]);
+    }
+
+    #[test]
+    fn select_slices_rejected_after_next_frame_and_salvage_skips_unselected_tail() {
+        use neotape_core::protocol::SliceSelection;
+
+        // 1. select_slices received after next_frame must be rejected per 07-tcp-protocol.md.
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("late-select.sock");
+        let listener = SocketListener::bind(&EndpointAddress::Unix(sock.clone())).unwrap();
+        let srv = thread::spawn(move || {
+            let mut c = listener.accept().unwrap();
+            c.write_message(&Message::next_frame(4)).unwrap();
+            let req = SelectSlicesRequest {
+                archive_uid: Some([0x11; 32]),
+                slices: None,
+            };
+            c.write_message(&Message::select_slices(&req)).unwrap();
+            let err_msg = c.read_message().unwrap().unwrap();
+            assert_eq!(err_msg.msg_type, MessageType::Error);
+        });
+        let mut client = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+        let mut session = ReadSession {
+            credits: 0,
+            pending_acks: VecDeque::new(),
+            state: MediaReadState::Reading {
+                ignore_archive_end_stop: false,
+            },
+            select: None,
+            received_next_frame: false,
+            forwarded_any: false,
+            debug: false,
+        };
+        let m1 = client.read_message().unwrap().unwrap();
+        session.handle_message(&mut client, &m1).unwrap();
+        let m2 = client.read_message().unwrap().unwrap();
+        assert!(session.handle_message(&mut client, &m2).is_err());
+        srv.join().unwrap();
+
+        // 2. When final selected slice's END frame is corrupt in salvage mode, reader skips
+        //    trailing unselected slices via MTFSF(1) rather than reading every trailing record.
+        let uid = [0xBB; 32];
+        let mut files = Vec::new();
+        let mut gseq = 1u64;
+        let mk = |ch: ChannelType, slice: u64, g: u64, cseq: u64, flags: u64, body: &[u8]| {
+            let mut h = default_header_template(
+                PayloadKind::Pax, 4, "tail-skip".to_owned(), uid, [0u8; 32], 1_718_400_000,
+            );
+            h.channel_type = ch;
+            h.slice_seq_num = slice;
+            h.global_frame_seq_num = g;
+            h.channel_frame_seq_num = cseq;
+            h.volume_seq_num = 1;
+            h.flags = flags;
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h, body, None).unwrap().0
+        };
+        let full = vec![0x61; 3584];
+        files.push(vec![mk(ChannelType::Catalog, 0, gseq, 1, FLAG_END, b"/neotape-plan/1\0\n")]);
+        gseq += 1;
+        for s in 1..=8u64 {
+            let mut recs = Vec::new();
+            for c in 1..=4u64 {
+                let mut rec = mk(ChannelType::Content, s, gseq, c, if c == 4 { FLAG_END } else { 0 }, &full);
+                if s == 2 && c == 4 {
+                    rec[512] ^= 0xFF; // corrupt slice 2 END frame
+                }
+                recs.push(rec);
+                gseq += 1;
+            }
+            files.push(recs);
+        }
+        let mut h_end = default_header_template(
+            PayloadKind::Pax, 4, "tail-skip".to_owned(), uid, [0u8; 32], 1_718_400_000,
+        );
+        h_end.channel_type = ChannelType::ArchiveEnd;
+        h_end.slice_seq_num = 0;
+        h_end.channel_frame_seq_num = 0;
+        h_end.global_frame_seq_num = gseq;
+        h_end.volume_seq_num = 1;
+        h_end.flags = FLAG_END | FLAG_SIDEBAND;
+        h_end.sideband_data = ArchiveEndSideband {
+            total_slices: 8, total_content_bytes: 0, archive_digest: [0x22; 32],
+        }.encode();
+        files.push(vec![build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h_end, &[], None).unwrap().0]);
+
+        let skips = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reader = RecordReader::from_device(Box::new(MockSeekTape::new(files, Arc::clone(&skips))));
+        let mut ms = ReadMediaState::default();
+        let mut req = SelectSlicesRequest {
+            archive_uid: None,
+            slices: Some(SliceSelection::parse_spec("2").unwrap()),
+        };
+        let counters = TransferCounters::default();
+        let mut forwarded = 0u64;
+        while let Some(fwd) = read_next_media_record(&mut reader, &mut ms, Some(&mut req), &counters, false).unwrap() {
+            forwarded += 1;
+            if fwd.stop_media_after_send {
+                break;
+            }
+        }
+        // Only slice 2 (4 frames) + 1 probe frame of slice 3 + archive_end = 6 forwarded frames,
+        // NOT all 24 frames of slices 3..=8!
+        assert_eq!(forwarded, 6);
+        assert!(skips.lock().unwrap().len() >= 6);
     }
 }

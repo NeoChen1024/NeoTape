@@ -718,7 +718,9 @@ impl FrameValidator {
             header.global_frame_seq_num,
             ReplayRecord::AdvisoryDroppedCatalog,
         );
-        self.next_global_seq += 1;
+        self.next_global_seq = self.next_global_seq.checked_add(1).ok_or_else(|| {
+            ValidationError::Sequence("global_frame_seq_num overflow".to_owned())
+        })?;
         Ok(())
     }
 
@@ -918,9 +920,13 @@ impl FrameValidator {
                 self.phase = if header.is_end() {
                     ArchivePhase::AfterCatalog
                 } else {
-                    ArchivePhase::InCatalog {
-                        next_ch_seq: header.channel_frame_seq_num + 1,
-                    }
+                    let next_ch_seq =
+                        header.channel_frame_seq_num.checked_add(1).ok_or_else(|| {
+                            ValidationError::Sequence(
+                                "ch_catalog channel_frame_seq_num overflow".to_owned(),
+                            )
+                        })?;
+                    ArchivePhase::InCatalog { next_ch_seq }
                 };
             }
             ArchivePhase::InCatalog { next_ch_seq } => {
@@ -933,9 +939,12 @@ impl FrameValidator {
                 self.phase = if header.is_end() {
                     ArchivePhase::AfterCatalog
                 } else {
-                    ArchivePhase::InCatalog {
-                        next_ch_seq: next_ch_seq + 1,
-                    }
+                    let next = next_ch_seq.checked_add(1).ok_or_else(|| {
+                        ValidationError::Sequence(
+                            "ch_catalog channel_frame_seq_num overflow".to_owned(),
+                        )
+                    })?;
+                    ArchivePhase::InCatalog { next_ch_seq: next }
                 };
             }
             ArchivePhase::AfterCatalog => {
@@ -958,14 +967,20 @@ impl FrameValidator {
         Ok(())
     }
 
-    fn next_content_phase(slice: u64, ch_seq: u64, is_end: bool) -> ArchivePhase {
+    fn next_content_phase(
+        slice: u64,
+        ch_seq: u64,
+        is_end: bool,
+    ) -> Result<ArchivePhase, ValidationError> {
         if is_end {
-            ArchivePhase::AfterContent { last_slice: slice }
+            Ok(ArchivePhase::AfterContent { last_slice: slice })
         } else {
-            ArchivePhase::InContent {
-                slice,
-                next_ch_seq: ch_seq + 1,
-            }
+            let next_ch_seq = ch_seq.checked_add(1).ok_or_else(|| {
+                ValidationError::Sequence(format!(
+                    "channel_frame_seq_num overflow in slice {slice}"
+                ))
+            })?;
+            Ok(ArchivePhase::InContent { slice, next_ch_seq })
         }
     }
 
@@ -987,7 +1002,7 @@ impl FrameValidator {
                         "first ch_content frame must be slice=1, channel_frame_seq=1, got slice={slice}, ch_seq={ch_seq}"
                     )));
                 }
-                self.phase = Self::next_content_phase(slice, ch_seq, is_end);
+                self.phase = Self::next_content_phase(slice, ch_seq, is_end)?;
             }
             ArchivePhase::InCatalog { .. } => {
                 return Err(ValidationError::ChannelOrdering(
@@ -1000,7 +1015,7 @@ impl FrameValidator {
                         "first ch_content slice after catalog must start at slice=1, channel_frame_seq=1, got slice={slice}, ch_seq={ch_seq}"
                     )));
                 }
-                self.phase = Self::next_content_phase(1, 1, is_end);
+                self.phase = Self::next_content_phase(1, 1, is_end)?;
             }
             ArchivePhase::InContent {
                 slice: cur_slice,
@@ -1016,7 +1031,7 @@ impl FrameValidator {
                         "channel_frame_seq_num mismatch in slice {cur_slice}: expected {next_ch_seq}, got {ch_seq}"
                     )));
                 }
-                self.phase = Self::next_content_phase(cur_slice, ch_seq, is_end);
+                self.phase = Self::next_content_phase(cur_slice, ch_seq, is_end)?;
             }
             ArchivePhase::AfterContent { last_slice } => {
                 if slice == last_slice {
@@ -1024,7 +1039,10 @@ impl FrameValidator {
                         "ch_content frame after END in slice {last_slice}"
                     )));
                 }
-                if slice != last_slice + 1 {
+                let expected_slice = last_slice.checked_add(1).ok_or_else(|| {
+                    ValidationError::Sequence("slice_seq_num overflow".to_owned())
+                })?;
+                if slice != expected_slice {
                     return Err(ValidationError::Sequence(format!(
                         "slice_seq_num jump from {last_slice} to {slice}"
                     )));
@@ -1034,7 +1052,7 @@ impl FrameValidator {
                         "new slice {slice} must start at channel_frame_seq_num=1, got {ch_seq}"
                     )));
                 }
-                self.phase = Self::next_content_phase(slice, 1, is_end);
+                self.phase = Self::next_content_phase(slice, 1, is_end)?;
             }
             ArchivePhase::Closed => {
                 return Err(ValidationError::ArchiveEnd(
@@ -1186,13 +1204,21 @@ impl FrameValidator {
                 Ok(FrameDecision::PartialSkipped { header, warnings })
             }
             ChannelType::ArchiveEnd => {
+                let sb = ArchiveEndSideband::decode(&header.sideband_data)?;
+                let remaining = &self.partial.as_ref().expect("partial").remaining;
+                // Distinguish slices that do not exist in this archive (fatal ArchiveEnd) from
+                // slices that do exist on an earlier skipped volume (recoverable Sequence).
+                if remaining.max_slice().is_some_and(|m| m > sb.total_slices) {
+                    return Err(ValidationError::ArchiveEnd(format!(
+                        "archive ended (total_slices={}) before requested slice(s) {remaining} were found",
+                        sb.total_slices
+                    )));
+                }
                 if let Some((slice, _)) = active_slice {
-                    return Err(ValidationError::ChannelOrdering(format!(
+                    return Err(ValidationError::Sequence(format!(
                         "slice {slice} ch_content did not reach END before archive_end"
                     )));
                 }
-                let sb = ArchiveEndSideband::decode(&header.sideband_data)?;
-                let remaining = &self.partial.as_ref().expect("partial").remaining;
                 if !remaining.is_empty() {
                     return Err(ValidationError::Sequence(format!(
                         "archive ended (total_slices={}) before requested slice(s) {remaining} were found",
@@ -1240,7 +1266,7 @@ impl FrameValidator {
         let gseq = header.global_frame_seq_num;
         if let Some((cur_slice, next_ch)) = active_slice {
             if slice != cur_slice {
-                return Err(ValidationError::ChannelOrdering(format!(
+                return Err(ValidationError::Sequence(format!(
                     "slice {cur_slice} ch_content did not reach END before slice {slice}"
                 )));
             }
@@ -1249,10 +1275,12 @@ impl FrameValidator {
                     "channel_frame_seq_num mismatch in slice {cur_slice}: expected {next_ch}, got {ch_seq}"
                 )));
             }
-            if gseq != last_gseq + 1 {
+            let expected_gseq = last_gseq.checked_add(1).ok_or_else(|| {
+                ValidationError::Sequence(format!("global_frame_seq_num overflow in slice {cur_slice}"))
+            })?;
+            if gseq != expected_gseq {
                 return Err(ValidationError::Sequence(format!(
-                    "global_frame_seq_num gap in slice {cur_slice}: expected {}, got {gseq}",
-                    last_gseq + 1
+                    "global_frame_seq_num gap in slice {cur_slice}: expected {expected_gseq}, got {gseq}"
                 )));
             }
         } else {
@@ -1289,11 +1317,16 @@ impl FrameValidator {
             p.active_slice = None;
             p.remaining.remove_slice(slice);
         } else {
-            p.active_slice = Some((slice, ch_seq + 1));
+            let next_ch = ch_seq.checked_add(1).ok_or_else(|| {
+                ValidationError::Sequence(format!(
+                    "channel_frame_seq_num overflow in slice {slice}"
+                ))
+            })?;
+            p.active_slice = Some((slice, next_ch));
         }
         p.last_global_seq = gseq;
         self.record_replay_hash(gseq, ReplayRecord::Hash(logical_hash));
-        self.next_global_seq = gseq + 1;
+        self.next_global_seq = gseq.saturating_add(1);
         self.check_backend_volume_seq(&header, &mut warnings);
         Ok(FrameDecision::Accepted {
             header,
@@ -1322,7 +1355,7 @@ impl FrameValidator {
             ChannelType::ArchiveEnd => self.validate_archive_end_frame(header, warnings)?,
         }
         self.record_replay_hash(header.global_frame_seq_num, ReplayRecord::Hash(logical_hash));
-        self.next_global_seq += 1;
+        self.next_global_seq = self.next_global_seq.saturating_add(1);
         Ok(())
     }
 }
@@ -1508,7 +1541,8 @@ mod tests {
         ));
         assert!(v.partial_complete());
 
-        // 3. archive_end before requested slice 4 fails with clear Sequence error.
+        // 3. archive_end distinguishes non-existent slice (> total_slices => fatal ArchiveEnd)
+        //    from missing earlier existing slice (<= total_slices => recoverable Sequence).
         let sel_missing = SliceSelection::parse_spec("4").unwrap();
         let mut vm = FrameValidator::new_partial(
             ValidationMode::Restore,
@@ -1518,7 +1552,63 @@ mod tests {
         .unwrap();
         assert!(matches!(
             vm.validate_record(&f_end),
-            Err(ValidationError::Sequence(msg)) if msg.contains("requested slice(s) 4")
+            Err(ValidationError::ArchiveEnd(msg)) if msg.contains("requested slice(s) 4")
         ));
+        let sel_earlier = SliceSelection::parse_spec("3").unwrap();
+        let mut ve = FrameValidator::new_partial(
+            ValidationMode::Restore,
+            SignaturePolicy::IntegrityOnly,
+            sel_earlier,
+        )
+        .unwrap();
+        assert!(matches!(
+            ve.validate_record(&f_end),
+            Err(ValidationError::Sequence(msg)) if msg.contains("requested slice(s) 3")
+        ));
+    }
+
+    #[test]
+    fn partial_restore_rejects_intra_slice_global_gap_and_u64_max_seq_overflow() {
+        let uid = [0x44u8; 32];
+        let mk = |slice: u64, gseq: u64, cseq: u64, flags: u64, body: &[u8]| {
+            let mut h = default_header_template(
+                PayloadKind::Pax, 4, "gap-test".to_owned(), uid, [0u8; 32], 1_718_400_000,
+            );
+            h.channel_type = ChannelType::Content;
+            h.slice_seq_num = slice;
+            h.global_frame_seq_num = gseq;
+            h.channel_frame_seq_num = cseq;
+            h.volume_seq_num = 1;
+            h.flags = flags;
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h, body, None).unwrap().0
+        };
+        let full = vec![0x62u8; 3584];
+        let f1 = mk(1, 1, 1, 0, &full);
+        let f2_gap = mk(1, 3, 2, FLAG_END, b"skipped-gseq-2");
+        let sel = SliceSelection::parse_spec("1").unwrap();
+        let mut v =
+            FrameValidator::new_partial(ValidationMode::Restore, SignaturePolicy::IntegrityOnly, sel)
+                .unwrap();
+        assert!(matches!(v.validate_record(&f1).unwrap(), FrameDecision::Accepted { .. }));
+        assert!(matches!(
+            v.validate_record(&f2_gap),
+            Err(ValidationError::Sequence(msg)) if msg.contains("global_frame_seq_num gap")
+        ));
+
+        // Sequence numbers at u64::MAX must return Sequence errors without arithmetic overflow.
+        let max_ch = mk(1, 10, u64::MAX, 0, &full);
+        let mut vn = FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly)
+            .unwrap();
+        assert!(matches!(vn.validate_record(&max_ch), Err(ValidationError::Sequence(_))));
+        let max_gseq_head = mk(1, u64::MAX, 1, 0, &full);
+        let max_gseq_next = mk(1, u64::MAX, 2, FLAG_END, b"wrap");
+        let mut vp = FrameValidator::new_partial(
+            ValidationMode::Restore,
+            SignaturePolicy::IntegrityOnly,
+            SliceSelection::parse_spec("1").unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(vp.validate_record(&max_gseq_head).unwrap(), FrameDecision::Accepted { .. }));
+        assert!(matches!(vp.validate_record(&max_gseq_next), Err(ValidationError::Sequence(_))));
     }
 }

@@ -599,6 +599,10 @@ impl RecordReader {
                 return Err(err);
             }
             count -= u64::try_from(step).expect("positive");
+            if count > 0 && self.device.status()?.eod() {
+                self.ended = true;
+                break;
+            }
         }
         Ok(())
     }

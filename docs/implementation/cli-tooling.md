@@ -477,13 +477,14 @@ recovery applies after a prior volume, or on volume 1 in `--slices` mode.
 When `--slices` or `--archive-uid` is set, `neotape-extractor` sends a
 `select_slices` (`0x08`) request to `neotape-read` on each volume connection.
 `neotape-read` skips BOT files, foreign archives, `ch_catalog`, and unselected
-slices with forward tape-file jumps (`MTFSF` or spool index skips). Partial
-restore verifies per-frame hashes, signatures, constant identity fields, and
-intra-slice frame order, but skips whole-archive `archive_digest` validation.
-For `payload_pax` partial restores, `neotape-extractor` appends a 1024-byte
-zero end-of-archive marker so isolated slices unpack cleanly in native and
-external `tar` tools. `--salvage --slices <SPEC>` recovers damaged selected
-slices while skipping unselected slices.
+slices with forward tape-file jumps (`MTFSF` or spool index skips). While
+searching for an explicit `--archive-uid`, `neotape-read` skips corrupt foreign
+tape files with a warning. Partial restore verifies per-frame hashes,
+signatures, constant identity fields, and intra-slice frame order, but skips
+whole-archive `archive_digest` validation. For `payload_pax` partial restores,
+`neotape-extractor` appends a 1024-byte zero end-of-archive marker so isolated
+slices unpack cleanly in native and external `tar` tools. `--salvage --slices
+<SPEC>` recovers damaged selected slices while skipping unselected slices.
 
 ### `neotape-read` Options
 
@@ -561,9 +562,10 @@ Each entry in `slices` maps one 1-based `slice_seq` to its `start_volume_seq`,
 `neotape-scan` populates exact physical `start_media_file_num` values from the
 scanned volumes, while producers leave `start_media_file_num` as `null`. If a resumed `neotape-archiver` writes a summary report, it sets
 `partial_history: true`. It reconstructs pre-resume slices from the resume file
-and leaves unknown pre-resume offsets as `null`. Run `neotape-scan
---summary-output` across all volumes to obtain complete physical placement
-offsets.
+and leaves unknown pre-resume offsets as `null`. If lost ACKs trigger replays,
+producer reports count acknowledged frames per volume while `neotape-scan`
+counts every physical frame on media. Run `neotape-scan --summary-output`
+across all volumes to obtain complete physical placement offsets.
 
 ## Raw Tape Dump (`neotape-dump`)
 

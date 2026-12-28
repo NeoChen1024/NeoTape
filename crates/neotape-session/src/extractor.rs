@@ -423,6 +423,7 @@ impl ExtractorState {
                     .flush()
                     .map_err(|e| format!("flush output failed: {e}"))?;
                 if self.mode == ValidationMode::Salvage
+                    && !self.is_partial()
                     && let Ok(sb) = ArchiveEndSideband::decode(&header.sideband_data)
                     && self.emitted_content_bytes != sb.total_content_bytes
                 {
@@ -446,14 +447,17 @@ impl ExtractorState {
         let decision = match self.validator.validate_record(data) {
             Ok(d) => d,
             Err(e) => {
-                let is_archive_end = data
-                    .get(176)
-                    .is_some_and(|&b| b == ChannelType::ArchiveEnd as u8);
-                let wrong_volume_candidate = !is_archive_end
-                    && matches!(
+                // Non-existent requested slices at archive_end return `ValidationError::ArchiveEnd`
+                // and must fail immediately; missing earlier slices return `ValidationError::Sequence`
+                // and stay recoverable as a wrong-volume connection.
+                let wrong_volume_candidate = if self.is_partial() {
+                    matches!(
                         e,
                         ValidationError::Sequence(_) | ValidationError::IdentityMismatch(_)
-                    );
+                    )
+                } else {
+                    !matches!(e, ValidationError::ArchiveEnd(_))
+                };
                 return RecordOutcome::ValidationRejected {
                     message: e.to_string(),
                     wrong_volume_candidate,
@@ -681,10 +685,11 @@ fn handle_reader_frame(
             let _ = client.send_error(format!("frame validation failed: {err}"));
             state.validator.abort_pending_replay();
             // Recoverable wrong-volume rejection: if prior volumes were already accepted
-            // (or in partial restore when a wrong volume is loaded first) and this connection
+            // (or in partial restore before any frame was accepted) and this connection
             // mutated no validator state yet, keep listening.
             if *emitted_on_conn == 0
-                && (state.processed_frames > 0 || (state.is_partial() && wrong_volume_candidate))
+                && wrong_volume_candidate
+                && (state.processed_frames > 0 || state.is_partial())
             {
                 write_diagnostic(&format!(
                     "neotape-extractor: warning: rejected reader connection ({err}); waiting for correct volume"
@@ -866,6 +871,20 @@ fn finalize_extractor_outputs(
     catalog_output: &mut Option<Box<dyn Write>>,
 ) -> Result<ExtractorSummary, ExtractorError> {
     let partial_complete = state.is_partial() && state.validator.partial_complete();
+    // If salvage terminated early (e.g. SIGTERM/SIGINT) while a content slice had not
+    // reached END, notify the sink BEFORE appending a synthetic PAX EOA marker so an
+    // interrupted file cannot absorb trailing zero bytes as legitimate payload.
+    if salvage
+        && !state.saw_archive_end
+        && let Some(prev) = state.last_content
+        && !prev.ended
+    {
+        write_diagnostic(&format!(
+            "neotape-extractor: warning: salvage ended before slice {} reached END",
+            prev.slice
+        ));
+        output.on_salvage_gap(None);
+    }
     // Append a 1024-byte zero PAX end-of-archive marker on partial payload_pax restore so
     // isolated non-final slices unpack cleanly in both native extractor and external tar tools.
     if state.is_partial()

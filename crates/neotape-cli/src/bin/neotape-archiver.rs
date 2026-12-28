@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use clap::{ArgAction, Parser, ValueEnum};
 use neotape_cli::{
-    CliError, CliProgressMode, CliShell, EXIT_OK, UidSalt, current_utc_seconds,
-    effective_flushed_apparent_bytes, handle_completions_if_requested, load_optional_signer,
-    parse_block_size_kib_arg, parse_created_utc_cli, parse_size_arg, parse_sparse_min_hole,
-    parse_uid_hex_arg, parse_uid_salt_arg, resolve_archive_uid, resolve_sparse_options, run_cli,
-    validate_summary_output_path, write_summary_report,
+    CliError, CliProgressMode, CliShell, EXIT_OK, SummaryOutputHandle, UidSalt,
+    current_utc_seconds, effective_flushed_apparent_bytes, handle_completions_if_requested,
+    load_optional_signer, parse_block_size_kib_arg, parse_created_utc_cli, parse_size_arg,
+    parse_sparse_min_hole, parse_uid_hex_arg, parse_uid_salt_arg, resolve_archive_uid,
+    resolve_sparse_options, run_cli, validate_summary_output_path,
 };
 use neotape_core::common::{
     CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode,
@@ -977,10 +977,10 @@ fn attach_summary_ack_hook(
 }
 
 fn finalize_archiver_summary(
-    path: Option<&Path>,
+    handle: Option<SummaryOutputHandle>,
     acc: Option<Arc<Mutex<ArchiverSummaryAcc>>>,
 ) -> Result<(), CliError> {
-    let (Some(path), Some(acc)) = (path, acc) else {
+    let (Some(handle), Some(acc)) = (handle, acc) else {
         return Ok(());
     };
     let acc = Arc::try_unwrap(acc)
@@ -994,10 +994,10 @@ fn finalize_archiver_summary(
         .tracker
         .finish(total_slices, total_content_bytes, archive_digest)
         .map_err(CliError::runtime)?;
-    write_summary_report(path, &report)?;
+    let display_path = handle.path().display().to_string();
+    handle.finish(&report, true)?;
     write_diagnostic(&format!(
-        "neotape-archiver: wrote summary report {}",
-        path.display()
+        "neotape-archiver: wrote summary report {display_path}"
     ));
     if report.partial_history {
         write_diagnostic(
@@ -1011,6 +1011,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
     let _ = cli.completions;
     let sparse_opts = validate_cli_flags(cli)?;
     let listen_addr = parse_endpoint(&cli.listen).map_err(|e| CliError::usage(e.to_string()))?;
+    let summary_handle = SummaryOutputHandle::open(cli.summary_output.as_deref())?;
     let signer = load_optional_signer(
         cli.sign_key.as_deref(),
         cli.sign_passphrase_file.as_deref(),
@@ -1094,8 +1095,6 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
     if let Some(ref mut p) = progress {
         p.stop();
     }
-    finalize_archiver_summary(cli.summary_output.as_deref(), summary_acc)?;
-
     let pax = pax_summary_out.lock().expect("summary lock");
     write_diagnostic(&format!(
         "neotape-archiver: archive complete: volumes={} committed_frames={} frame_transmissions={} connections={} uncommitted_disconnects={} warnings={} skipped={} pax_blake3={}",
@@ -1108,6 +1107,8 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         pax.skipped,
         pax.blake3_hex
     ));
+    drop(pax);
+    finalize_archiver_summary(summary_handle, summary_acc)?;
     Ok(EXIT_OK)
 }
 

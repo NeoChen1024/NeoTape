@@ -326,18 +326,65 @@ pub fn validate_summary_output_path(path: Option<&Path>) -> Result<(), CliError>
     Ok(())
 }
 
-/// Atomically write an off-media `neotape-summary/1` JSON report to `path`.
-pub fn write_summary_report(path: &Path, summary: &ArchiveSummary) -> Result<(), CliError> {
-    let json = summary.to_json();
-    let mut writer = AtomicOutputWriter::open(Some(path))
-        .map_err(|e| CliError::runtime(format!("open summary {}: {e}", path.display())))?;
-    writer
-        .write_all(json.as_bytes())
-        .map_err(|e| CliError::runtime(format!("write summary {}: {e}", path.display())))?;
-    writer
-        .finish()
-        .map_err(|e| CliError::runtime(format!("publish summary {}: {e}", path.display())))?;
-    Ok(())
+/// Pre-opened atomic summary report writer created at startup so missing parent
+/// directories or permission errors fail before streaming media.
+pub struct SummaryOutputHandle {
+    path: PathBuf,
+    writer: AtomicOutputWriter,
+}
+
+impl std::fmt::Debug for SummaryOutputHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SummaryOutputHandle")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SummaryOutputHandle {
+    /// Validate and pre-open a staging temporary file for `--summary-output <FILE>`.
+    pub fn open(path: Option<&Path>) -> Result<Option<Self>, CliError> {
+        validate_summary_output_path(path)?;
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        let writer = AtomicOutputWriter::open(Some(path))
+            .map_err(|e| CliError::runtime(format!("open summary {}: {e}", path.display())))?;
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            writer,
+        }))
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Write and atomically publish `summary`. When `archive_committed_on_media` is true,
+    /// errors explicitly state that the archive itself already completed on media.
+    pub fn finish(
+        mut self,
+        summary: &ArchiveSummary,
+        archive_committed_on_media: bool,
+    ) -> Result<(), CliError> {
+        let json = summary.to_json();
+        let prefix = if archive_committed_on_media {
+            "archive completed on media, but failed to "
+        } else {
+            "failed to "
+        };
+        self.writer.write_all(json.as_bytes()).map_err(|e| {
+            CliError::runtime(format!("{prefix}write summary {}: {e}", self.path.display()))
+        })?;
+        self.writer.finish().map_err(|e| {
+            CliError::runtime(format!(
+                "{prefix}publish summary {}: {e}",
+                self.path.display()
+            ))
+        })?;
+        Ok(())
+    }
 }
 
 /// Shared `--progress <auto|always|never>` CLI flag enum.

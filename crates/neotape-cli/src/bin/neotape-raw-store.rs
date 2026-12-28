@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use neotape_cli::{
-    CliError, CliProgressMode, CliShell, EXIT_OK, UidSalt, current_utc_seconds,
-    handle_completions_if_requested, load_optional_signer, parse_block_size_kib_arg,
-    parse_created_utc_cli, parse_uid_hex_arg, parse_uid_salt_arg, resolve_archive_uid, run_cli,
-    validate_summary_output_path, write_summary_report,
+    CliError, CliProgressMode, CliShell, EXIT_OK, SummaryOutputHandle, UidSalt,
+    current_utc_seconds, handle_completions_if_requested, load_optional_signer,
+    parse_block_size_kib_arg, parse_created_utc_cli, parse_uid_hex_arg, parse_uid_salt_arg,
+    resolve_archive_uid, run_cli, validate_summary_output_path,
 };
 use neotape_core::common::hex_encode;
 use neotape_core::format::{ARCHIVE_UID_SIZE, ArchiveUid, ChannelType, Hash, PayloadKind};
@@ -275,10 +275,10 @@ fn build_raw_summary_hook(
 }
 
 fn finalize_raw_summary(
-    path: Option<&std::path::Path>,
+    handle: Option<SummaryOutputHandle>,
     acc: Option<Arc<Mutex<RawSummaryAcc>>>,
 ) -> Result<(), CliError> {
-    let (Some(path), Some(acc)) = (path, acc) else {
+    let (Some(handle), Some(acc)) = (handle, acc) else {
         return Ok(());
     };
     let acc = Arc::try_unwrap(acc)
@@ -292,10 +292,10 @@ fn finalize_raw_summary(
         .tracker
         .finish(total_slices, total_content_bytes, archive_digest)
         .map_err(CliError::runtime)?;
-    write_summary_report(path, &report)?;
+    let display_path = handle.path().display().to_string();
+    handle.finish(&report, true)?;
     write_diagnostic(&format!(
-        "neotape-raw-store: wrote summary report {}",
-        path.display()
+        "neotape-raw-store: wrote summary report {display_path}"
     ));
     Ok(())
 }
@@ -325,6 +325,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     let _ = cli.completions;
     validate_summary_output_path(cli.summary_output.as_deref())?;
     let listen_addr = parse_endpoint(&cli.listen).map_err(|e| CliError::usage(e.to_string()))?;
+    let summary_handle = SummaryOutputHandle::open(cli.summary_output.as_deref())?;
     let signer = load_optional_signer(
         cli.sign_key.as_deref(),
         cli.sign_passphrase_file.as_deref(),
@@ -403,8 +404,6 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     if let Some(ref mut p) = progress {
         p.stop();
     }
-    finalize_raw_summary(cli.summary_output.as_deref(), summary_acc)?;
-
     write_diagnostic(&format!(
         "neotape-raw-store: archive complete: volumes={} committed_frames={} frame_transmissions={} connections={} uncommitted_disconnects={}",
         summary.committed_volumes,
@@ -413,6 +412,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         summary.connections,
         summary.uncommitted_disconnects
     ));
+    finalize_raw_summary(summary_handle, summary_acc)?;
     Ok(EXIT_OK)
 }
 

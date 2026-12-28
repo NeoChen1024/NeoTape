@@ -221,6 +221,9 @@ impl SpoolReader {
             .to_string_lossy()
             .into_owned();
         let file_num = self.file_num;
+        // Re-detect the record size at the start of every tape file so a damaged archive_end
+        // never mis-frames a following appended archive with a different block size.
+        self.block_size = 0;
         self.open_file(self.index + 1)?;
         Ok(RecordEvent::Filemark {
             file_num,
@@ -852,5 +855,44 @@ mod tests {
             r.read_record().unwrap(),
             RecordEvent::Record { ref data, file_num: 2, .. } if data == &b1 && data.len() == 8192
         ));
+    }
+
+    #[test]
+    fn spool_redetects_block_size_after_corrupt_archive_end_and_stops_huge_skip_at_eod() {
+        let dir = TempDir::new().unwrap();
+        let (a1, mut a2_corrupt) = make_archive_records(4, 0x11, b"archive-a-4k");
+        let (b1, b2) = make_archive_records(8, 0x22, b"archive-b-8k");
+        a2_corrupt[500] ^= 0xFF; // corrupt archive A's archive_end hash
+        {
+            let mut w = SpoolWriter::open(dir.path()).unwrap();
+            w.write_record(&a1).unwrap();
+            w.write_filemark(1).unwrap();
+            w.write_record(&a2_corrupt).unwrap();
+            w.write_filemark(1).unwrap();
+            w.write_record(&b1).unwrap();
+            w.write_filemark(1).unwrap();
+            w.write_record(&b2).unwrap();
+            w.write_filemark(1).unwrap();
+        }
+        let mut r = SpoolReader::open(dir.path()).unwrap();
+        assert!(matches!(r.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data.len() == 4096));
+        assert!(matches!(r.read_record().unwrap(), RecordEvent::Filemark { .. }));
+        assert!(matches!(r.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data.len() == 4096));
+        assert!(matches!(r.read_record().unwrap(), RecordEvent::Filemark { .. }));
+        // Even though archive A's archive_end was corrupt, file boundary resets block_size for archive B.
+        assert!(matches!(
+            r.read_record().unwrap(),
+            RecordEvent::Record { ref data, file_num: 2, .. } if data == &b1 && data.len() == 8192
+        ));
+
+        // Huge skip_files must terminate immediately on EOD rather than looping i32::MAX steps.
+        let mut rr = crate::tape::RecordReader::open(&crate::tape::MediaSource::Spool(
+            dir.path().to_path_buf(),
+        ))
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        rr.skip_files((u64::MAX / 2) + 1).unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(rr.next_record().unwrap(), RecordEvent::End);
     }
 }

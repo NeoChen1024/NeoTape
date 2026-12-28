@@ -570,8 +570,27 @@ impl ArchiveSummary {
                 a.volume_block_bytes, MIN_BLOCK_SIZE_KIB, MAX_BLOCK_SIZE_KIB
             ));
         }
-        let created_utc = a.created_utc_epoch.unwrap_or(CREATED_UTC_UNSPECIFIED);
-        Ok(Self {
+        let created_utc = match (a.created_utc, a.created_utc_epoch) {
+            (None, None) => CREATED_UTC_UNSPECIFIED,
+            (Some(iso), Some(epoch)) => {
+                if epoch == CREATED_UTC_UNSPECIFIED {
+                    return Err("created_utc_epoch cannot be i64::MIN".to_owned());
+                }
+                let expected = format_utc_iso8601(epoch);
+                if iso != expected {
+                    return Err(format!(
+                        "created_utc {iso:?} does not match created_utc_epoch {epoch} ({expected:?})"
+                    ));
+                }
+                epoch
+            }
+            _ => {
+                return Err(
+                    "created_utc and created_utc_epoch must both be null or both be set".to_owned(),
+                );
+            }
+        };
+        let summary = Self {
             source: wire.source,
             partial_history: wire.partial_history,
             identity: ArchiveSummaryIdentity {
@@ -593,8 +612,171 @@ impl ArchiveSummary {
             catalog: wire.catalog.map(StreamPlacement::from),
             slices: wire.slices.into_iter().map(StreamPlacement::from).collect(),
             archive_end: wire.archive_end,
-        })
+        };
+        summary.validate()?;
+        Ok(summary)
     }
+
+    /// Enforce internal cross-field consistency invariants on a decoded or constructed summary.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.source.is_empty() {
+            return Err("summary source must not be empty".to_owned());
+        }
+        if self.identity.archive_uid == [0u8; 32] {
+            return Err("archive_uid must not be all zero".to_owned());
+        }
+        if self.has_catalog != self.catalog.is_some() {
+            return Err("has_catalog disagrees with catalog presence".to_owned());
+        }
+        if self.archive_end.global_seq == 0 {
+            return Err("archive_end global_seq must be >= 1".to_owned());
+        }
+        if self.total_frames != self.archive_end.global_seq {
+            return Err(format!(
+                "total_frames ({}) must equal archive_end.global_seq ({})",
+                self.total_frames, self.archive_end.global_seq
+            ));
+        }
+        if u64::try_from(self.slices.len()).unwrap_or(u64::MAX) != self.total_slices {
+            return Err(format!(
+                "slices length ({}) does not match total_slices ({})",
+                self.slices.len(),
+                self.total_slices
+            ));
+        }
+        let mut prev_end_gseq = 0u64;
+        if let Some(ref cat) = self.catalog {
+            validate_stream_placement(cat, 0, self.archive_end.global_seq, "catalog")?;
+            if cat.start_global_seq != 1 {
+                return Err(format!(
+                    "catalog must start at global_seq 1, got {}",
+                    cat.start_global_seq
+                ));
+            }
+            prev_end_gseq = cat.end_global_seq;
+        }
+        let mut all_payloads_known = true;
+        let mut payload_sum = 0u64;
+        for (idx, sp) in self.slices.iter().enumerate() {
+            let expected_slice = u64::try_from(idx + 1).expect("usize fits in u64");
+            validate_stream_placement(sp, expected_slice, self.archive_end.global_seq, "slice")?;
+            if sp.start_global_seq <= prev_end_gseq {
+                return Err(format!(
+                    "slice {expected_slice} start_global_seq ({}) overlaps previous end ({prev_end_gseq})",
+                    sp.start_global_seq
+                ));
+            }
+            prev_end_gseq = sp.end_global_seq;
+            match sp.payload_bytes {
+                Some(b) => payload_sum = payload_sum.saturating_add(b),
+                None => all_payloads_known = false,
+            }
+        }
+        if all_payloads_known && payload_sum != self.total_content_bytes {
+            return Err(format!(
+                "sum of slice payload_bytes ({payload_sum}) does not match total_content_bytes ({})",
+                self.total_content_bytes
+            ));
+        }
+        self.validate_volumes()
+    }
+
+    fn validate_volumes(&self) -> Result<(), String> {
+        if self.volumes.is_empty() {
+            return Err("volumes list must not be empty".to_owned());
+        }
+        let block_bytes = u64::from(self.identity.volume_block_size_kib) * 1024;
+        let mut prev_vol: Option<u64> = None;
+        let mut end_vol_count = 0usize;
+        for v in &self.volumes {
+            if prev_vol.is_some_and(|p| v.volume_seq <= p) {
+                return Err(format!(
+                    "volumes must have strictly increasing volume_seq (got {})",
+                    v.volume_seq
+                ));
+            }
+            prev_vol = Some(v.volume_seq);
+            if v.frames == 0 {
+                return Err(format!("volume {} must have frames >= 1", v.volume_seq));
+            }
+            if v.record_bytes != v.frames.saturating_mul(block_bytes) {
+                return Err(format!(
+                    "volume {} record_bytes ({}) != frames ({}) * block_bytes ({block_bytes})",
+                    v.volume_seq, v.record_bytes, v.frames
+                ));
+            }
+            if v.start_global_seq == 0
+                || v.start_global_seq > v.end_global_seq
+                || v.end_global_seq > self.archive_end.global_seq
+            {
+                return Err(format!(
+                    "volume {} has invalid global_seq range {}..={}",
+                    v.volume_seq, v.start_global_seq, v.end_global_seq
+                ));
+            }
+            let mut prev_sl = 0u64;
+            for &s in &v.slices {
+                if s == 0 || s > self.total_slices || s <= prev_sl {
+                    return Err(format!(
+                        "volume {} has invalid or non-increasing slice entry {s}",
+                        v.volume_seq
+                    ));
+                }
+                prev_sl = s;
+            }
+            if v.has_archive_end {
+                end_vol_count += 1;
+                if v.volume_seq != self.archive_end.volume_seq {
+                    return Err(format!(
+                        "volume {} marks has_archive_end=true but archive_end.volume_seq is {}",
+                        v.volume_seq, self.archive_end.volume_seq
+                    ));
+                }
+            }
+        }
+        if end_vol_count != 1 {
+            return Err(format!(
+                "expected exactly one volume with has_archive_end=true, got {end_vol_count}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_stream_placement(
+    sp: &StreamPlacement,
+    expected_slice: u64,
+    archive_end_gseq: u64,
+    label: &str,
+) -> Result<(), String> {
+    if sp.slice_seq != expected_slice {
+        return Err(format!(
+            "{label} slice_seq {} does not match expected {expected_slice}",
+            sp.slice_seq
+        ));
+    }
+    if sp.end_volume_seq.is_some_and(|e| e < sp.start_volume_seq) {
+        return Err(format!(
+            "{label} {expected_slice} end_volume_seq precedes start_volume_seq"
+        ));
+    }
+    if sp.start_global_seq == 0
+        || sp.start_global_seq > sp.end_global_seq
+        || sp.end_global_seq >= archive_end_gseq
+    {
+        return Err(format!(
+            "{label} {expected_slice} has invalid global_seq range {}..={}",
+            sp.start_global_seq, sp.end_global_seq
+        ));
+    }
+    let expected_frames = sp.end_global_seq - sp.start_global_seq + 1;
+    if sp.frames != expected_frames {
+        return Err(format!(
+            "{label} {expected_slice} frames ({}) != global_seq span ({expected_frames})",
+            sp.frames
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -770,5 +952,70 @@ mod tests {
         assert_eq!(s.slices[2].payload_bytes, Some(512));
         assert_eq!(s.archive_end.archive_file_offset, None);
         assert_eq!(ArchiveSummary::from_json(&s.to_json()).unwrap(), s);
+    }
+
+    #[test]
+    fn from_json_rejects_inconsistent_summary_fields() {
+        let mut t = SummaryTracker::new("scan", sample_identity());
+        t.observe_frame(ObservedFrame {
+            volume_seq: 1,
+            media_file_num: Some(0),
+            global_seq: 1,
+            slice_seq: 1,
+            channel_type: ChannelType::Content,
+            payload_bytes: 512,
+            record_bytes: 4096,
+            is_replay: false,
+        });
+        t.observe_frame(ObservedFrame {
+            volume_seq: 1,
+            media_file_num: Some(1),
+            global_seq: 2,
+            slice_seq: 0,
+            channel_type: ChannelType::ArchiveEnd,
+            payload_bytes: 0,
+            record_bytes: 4096,
+            is_replay: false,
+        });
+        let valid_json = t.finish(1, 512, [0x22; 32]).unwrap().to_json();
+        assert!(ArchiveSummary::from_json(&valid_json).is_ok());
+
+        let cases = [
+            // All-zero archive_uid
+            valid_json.replace(&"11".repeat(32), &"00".repeat(32)),
+            // has_catalog=true while catalog is null
+            valid_json.replace("\"has_catalog\": false", "\"has_catalog\": true"),
+            // total_slices disagrees with slices array length
+            valid_json.replace("\"total_slices\": 1", "\"total_slices\": 2"),
+            // total_content_bytes disagrees with slice payload_bytes sum
+            valid_json.replace("\"total_content_bytes\": 512", "\"total_content_bytes\": 999"),
+            // record_bytes disagrees with frames * block_bytes
+            valid_json.replace("\"record_bytes\": 8192", "\"record_bytes\": 4096"),
+            // created_utc string disagrees with created_utc_epoch
+            valid_json.replace("2024-06-14T21:20:00Z", "2024-06-14T21:20:01Z"),
+            // Inverted global_seq range
+            valid_json.replace("\"start_global_seq\": 1", "\"start_global_seq\": 5"),
+        ];
+        for (idx, bad) in cases.iter().enumerate() {
+            assert!(
+                ArchiveSummary::from_json(bad).is_err(),
+                "case {idx} must fail summary consistency validation"
+            );
+        }
+
+        // Spec allows volume_seq_num=0 (unspecified) and total_slices=0 (empty archive).
+        let mut tz = SummaryTracker::new("scan", sample_identity());
+        tz.observe_frame(ObservedFrame {
+            volume_seq: 0,
+            media_file_num: Some(0),
+            global_seq: 1,
+            slice_seq: 0,
+            channel_type: ChannelType::ArchiveEnd,
+            payload_bytes: 0,
+            record_bytes: 4096,
+            is_replay: false,
+        });
+        let empty = tz.finish(0, 0, [0x33; 32]).unwrap();
+        assert_eq!(ArchiveSummary::from_json(&empty.to_json()).unwrap(), empty);
     }
 }
