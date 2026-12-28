@@ -643,3 +643,95 @@ fn inspect_clean_single_volume_emits_no_warnings() {
         .unwrap();
     assert!(py_clean.success());
 }
+
+#[test]
+fn inspect_rejects_corrupt_or_zeroed_leading_frames_while_allowing_bot_and_mid_volume() {
+    use neotape_session::frame_builder::{FrameBuilder, FrameBuilderConfig};
+
+    let dir = TempDir::new().unwrap();
+    let uid = [0x91u8; 32];
+    let mut fb = FrameBuilder::new(FrameBuilderConfig {
+        payload_kind: PayloadKind::Pax,
+        volume_block_size_kib: 4,
+        archive_name: "inspect-prefix".to_owned(),
+        archive_uid: uid,
+        base_archive_uid: [0u8; 32],
+        created_utc: 1_718_400_000,
+        signed: false,
+        first_global_seq: 1,
+        initial_content_bytes: 0,
+        initial_archive_digest: [0u8; 32],
+    })
+    .unwrap();
+    fb.begin_catalog().unwrap();
+    assert!(fb.feed(b"/neotape-plan/1\0\n").unwrap().is_empty());
+    let cat = fb.finish_stream().unwrap().record;
+    fb.begin_content_slice(1).unwrap();
+    let mut content_frames = fb.feed(&vec![0x61; 3584 * 3 + 4]).unwrap();
+    content_frames.push(fb.finish_stream().unwrap());
+    assert_eq!(content_frames.len(), 4);
+    let (c1, c2, c3, c4) = (
+        content_frames[0].record.clone(),
+        content_frames[1].record.clone(),
+        content_frames[2].record.clone(),
+        content_frames[3].record.clone(),
+    );
+    let end = fb.build_archive_end().unwrap().record;
+
+    let run_inspect = |sp: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+            .args(["--spool"])
+            .arg(sp)
+            .output()
+            .unwrap()
+    };
+
+    // (1) First record magic bit-flipped inside multi-record file -> FAIL (same tape file).
+    let sp1 = dir.path().join("magic_flip");
+    fs::create_dir(&sp1).unwrap();
+    let mut c1_bad = c1.clone();
+    c1_bad[0] ^= 0x01;
+    fs::write(sp1.join("NT000000.NTS"), [&c1_bad[..], &c2[..], &c3[..], &c4[..]].concat()).unwrap();
+    fs::write(sp1.join("NT000001.NTS"), &end).unwrap();
+    let out1 = run_inspect(&sp1);
+    assert_eq!(out1.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out1.stdout).contains("same tape file"));
+
+    // (2) First 3 records zeroed inside multi-record file -> FAIL (same tape file).
+    let sp2 = dir.path().join("three_zeros");
+    fs::create_dir(&sp2).unwrap();
+    let z3 = vec![0u8; 4096 * 3];
+    fs::write(sp2.join("NT000000.NTS"), [&z3[..], &c4[..]].concat()).unwrap();
+    fs::write(sp2.join("NT000001.NTS"), &end).unwrap();
+    let out2 = run_inspect(&sp2);
+    assert_eq!(out2.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("same tape file"));
+
+    // (3) Single-record catalog file zeroed before Vol 1 gseq=2 -> FAIL (prefix before Vol 1 gseq!=1).
+    let sp3 = dir.path().join("zero_catalog");
+    fs::create_dir(&sp3).unwrap();
+    fs::write(sp3.join("NT000000.NTS"), vec![0u8; 4096]).unwrap();
+    fs::write(sp3.join("NT000001.NTS"), [&c1[..], &c2[..], &c3[..], &c4[..]].concat()).unwrap();
+    fs::write(sp3.join("NT000002.NTS"), &end).unwrap();
+    let out3 = run_inspect(&sp3);
+    assert_eq!(out3.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out3.stdout).contains("global_frame_seq_num=2 instead of 1"));
+
+    // (4) Real BOT prefix file (separate tape file) before Vol 1 gseq=1 -> PASS.
+    let sp4 = dir.path().join("real_bot");
+    fs::create_dir(&sp4).unwrap();
+    fs::write(sp4.join("NT000000.NTS"), b"fake-bot-tar-bytes").unwrap();
+    fs::write(sp4.join("NT000001.NTS"), &cat).unwrap();
+    fs::write(sp4.join("NT000002.NTS"), [&c1[..], &c2[..], &c3[..], &c4[..]].concat()).unwrap();
+    fs::write(sp4.join("NT000003.NTS"), &end).unwrap();
+    let out4 = run_inspect(&sp4);
+    assert_eq!(out4.status.code(), Some(0), "stdout:\n{}", String::from_utf8_lossy(&out4.stdout));
+
+    // (5) Mid-volume Vol 1 inspection starting at gseq=2 with zero prefix records -> PASS.
+    let sp5 = dir.path().join("mid_vol1");
+    fs::create_dir(&sp5).unwrap();
+    fs::write(sp5.join("NT000000.NTS"), [&c1[..], &c2[..], &c3[..], &c4[..]].concat()).unwrap();
+    fs::write(sp5.join("NT000001.NTS"), &end).unwrap();
+    let out5 = run_inspect(&sp5);
+    assert_eq!(out5.status.code(), Some(0), "stdout:\n{}", String::from_utf8_lossy(&out5.stdout));
+}

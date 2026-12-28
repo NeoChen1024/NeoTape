@@ -384,6 +384,7 @@ struct InspectSession {
     stats: InspectStats,
     starts_at_one: bool,
     saw_archive_end: bool,
+    last_prefix_file_num: Option<u64>,
     last_header: Option<FrameHeader>,
     end_summary: Option<ArchiveEndSideband>,
     warnings: Vec<String>,
@@ -401,6 +402,7 @@ impl InspectSession {
             stats: InspectStats::default(),
             starts_at_one: false,
             saw_archive_end: false,
+            last_prefix_file_num: None,
             last_header: None,
             end_summary: None,
             warnings: Vec::new(),
@@ -466,6 +468,7 @@ impl InspectSession {
 
     fn record_prefix(&mut self, len_u64: u64, file_num: u64) {
         self.stats.prefix_records += 1;
+        self.last_prefix_file_num = Some(file_num);
         match self.output_mode {
             InspectOutputMode::Table { raw_bytes } => {
                 println!(
@@ -560,6 +563,15 @@ impl InspectSession {
         self.stats.total_frames += 1;
         let frame_num = self.stats.total_frames;
 
+        // Genuine BOT recovery bundles occupy their own tape file before a filemark; a
+        // non-NeoTape record sharing the same tape file as the first NeoTape frame indicates
+        // damaged or zeroed leading frame(s).
+        if frame_num == 1 && self.last_prefix_file_num == Some(file_num) {
+            self.issues.push(format!(
+                "Frame #1: non-NeoTape record(s) preceded the first NeoTape frame in the same tape file (file {file_num}); leading frame(s) may be corrupted"
+            ));
+        }
+
         let header = match decode_header(data) {
             Ok(h) => h,
             Err(e) => {
@@ -599,6 +611,12 @@ impl InspectSession {
 
         if self.validator.is_none() {
             self.starts_at_one = header.global_frame_seq_num == 1;
+            if self.stats.prefix_records > 0 && header.volume_seq_num == 1 && !self.starts_at_one {
+                self.issues.push(format!(
+                    "Frame #{frame_num}: non-NeoTape prefix preceded volume 1 starting at global_frame_seq_num={} instead of 1; leading tape file may be corrupted",
+                    header.global_frame_seq_num
+                ));
+            }
             let v = if self.starts_at_one {
                 FrameValidator::new(ValidationMode::Normal, self.sig_policy.clone())
             } else {

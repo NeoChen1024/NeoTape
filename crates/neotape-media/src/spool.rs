@@ -239,9 +239,10 @@ impl SpoolReader {
         })
     }
 
-    /// Return the offset of the second record when it verifies cryptographically and its own
-    /// `block_size_kib * 1024` header field equals that offset.
-    fn verified_second_record(
+    /// Return the record size `rec_size` of the first cryptographically verified NeoTape record
+    /// at a non-zero multiple of `rec_size` inside `data` (handles 1 or more damaged/zeroed
+    /// leading records at the start of a tape file).
+    fn verified_subsequent_record_size(
         data: &[u8],
         file: &mut File,
         path: &Path,
@@ -250,21 +251,23 @@ impl SpoolReader {
         while off + FIXED_HEADER_SIZE <= data.len() {
             if has_frame_magic(&data[off..])
                 && let Ok((_, kib)) = parse_common_prefix(&data[off..])
-                && usize::from(kib) * 1024 == off
             {
-                let ok = if off.saturating_mul(2) <= data.len() {
-                    verify_record_integrity(&data[off..off * 2]).is_ok()
-                } else {
-                    file.seek(SeekFrom::Start(
-                        u64::try_from(off).expect("usize fits in u64"),
-                    ))
-                    .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
-                    let mut rec = vec![0u8; off];
-                    read_full_or_eof(file, &mut rec, path)? == off
-                        && verify_record_integrity(&rec).is_ok()
-                };
-                if ok {
-                    return Ok(Some(off));
+                let rec_size = usize::from(kib) * 1024;
+                if off.is_multiple_of(rec_size) {
+                    let ok = if off.saturating_add(rec_size) <= data.len() {
+                        verify_record_integrity(&data[off..off + rec_size]).is_ok()
+                    } else {
+                        file.seek(SeekFrom::Start(
+                            u64::try_from(off).expect("usize fits in u64"),
+                        ))
+                        .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
+                        let mut rec = vec![0u8; rec_size];
+                        read_full_or_eof(file, &mut rec, path)? == rec_size
+                            && verify_record_integrity(&rec).is_ok()
+                    };
+                    if ok {
+                        return Ok(Some(rec_size));
+                    }
                 }
             }
             off += 1024;
@@ -273,9 +276,10 @@ impl SpoolReader {
     }
 
     /// Resolve `self.block_size` at the start of a spool file (`self.block_size == 0`).
-    /// Order: (1) header's declared size if the record verifies, (2) a verified second record
-    /// whose offset matches its own size field, (3) `prev_block_size` (or header size when
-    /// exact/first file), else unframed BOT prefix bytes.
+    /// Order: (1) header's declared size if the record verifies, (2) a verified subsequent record
+    /// aligned to a multiple of its own size field, (3) an unverified second header whose offset
+    /// equals its own size field (handles 2+ damaged leading records across an appended block-size
+    /// change without matching multiples), (4) `prev_block_size` (or `own`), else unframed BOT.
     fn resolve_file_block_size(
         &mut self,
         buf: &mut [u8],
@@ -319,7 +323,24 @@ impl SpoolReader {
         let mut data = vec![0u8; MAX_BLOCK_SIZE];
         let n = read_full_or_eof(file, &mut data, path)?;
         data.truncate(n);
-        if let Some(off) = Self::verified_second_record(&data, file, path)? {
+        if let Some(rec_size) = Self::verified_subsequent_record_size(&data, file, path)? {
+            seek(file, rec_size)?;
+            data.truncate(rec_size);
+            self.block_size = rec_size;
+            self.prev_block_size = rec_size;
+            return Ok(Some(data));
+        }
+
+        // No verified subsequent record: accept the first offset whose header at least declares
+        // that exact offset as its record size (multiple-record damage at start of a file with
+        // a different block size). A multiple of the real size never satisfies `rec_size == off`.
+        if let Some(off) = (4096..=data.len().saturating_sub(FIXED_HEADER_SIZE))
+            .step_by(1024)
+            .find(|&off| {
+                parse_common_prefix(&data[off..])
+                    .is_ok_and(|(_, kib)| usize::from(kib) * 1024 == off)
+            })
+        {
             seek(file, off)?;
             data.truncate(off);
             self.block_size = off;
@@ -1082,5 +1103,52 @@ mod tests {
         let _ = rc.read_record().unwrap();
         assert!(matches!(rc.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data.len() == 8192));
         assert!(matches!(rc.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data == &b1));
+    }
+
+    #[test]
+    fn spool_recovers_block_size_when_multiple_leading_records_are_damaged_or_zeroed() {
+        // (1) 4 KiB archive followed by appended 16 KiB archive whose first TWO records have
+        //     corrupted payloads: must detect 16 KiB from the second header (offset == size)
+        //     and deliver record 3 intact rather than falling back to 4 KiB.
+        let (a1, _) = make_archive_records(4, 0x11, b"lead-4k");
+        let (b0, b2) = make_archive_records(16, 0x22, b"appended-16k");
+        let mut b0_bad = b0.clone();
+        b0_bad[512] ^= 0xFF;
+        let mut b1_bad = b0.clone();
+        b1_bad[513] ^= 0xFF;
+        let dir1 = TempDir::new().unwrap();
+        {
+            let mut w = SpoolWriter::open(dir1.path()).unwrap();
+            w.write_record(&a1).unwrap();
+            w.write_filemark(1).unwrap();
+            w.write_record(&b0_bad).unwrap();
+            w.write_record(&b1_bad).unwrap();
+            w.write_record(&b2).unwrap();
+            w.write_filemark(1).unwrap();
+        }
+        let mut r1 = SpoolReader::open(dir1.path()).unwrap();
+        let _ = r1.read_record().unwrap();
+        let _ = r1.read_record().unwrap();
+        assert!(matches!(r1.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data.len() == 16384));
+        assert!(matches!(r1.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data.len() == 16384));
+        assert!(matches!(r1.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data == &b2));
+
+        // (2) First spool file (prev_block_size == 0) with 3 consecutive zeroed 4 KiB records
+        //     followed by a valid 4 KiB record: detects 4 KiB via aligned verified record 4.
+        let dir2 = TempDir::new().unwrap();
+        let zeros = vec![0u8; 4096];
+        {
+            let mut w = SpoolWriter::open(dir2.path()).unwrap();
+            w.write_record(&zeros).unwrap();
+            w.write_record(&zeros).unwrap();
+            w.write_record(&zeros).unwrap();
+            w.write_record(&a1).unwrap();
+            w.write_filemark(1).unwrap();
+        }
+        let mut r2 = SpoolReader::open(dir2.path()).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(r2.read_record().unwrap(), RecordEvent::Record { ref data, file_num: 0, .. } if data.len() == 4096));
+        }
+        assert!(matches!(r2.read_record().unwrap(), RecordEvent::Record { ref data, file_num: 0, .. } if data == &a1));
     }
 }
