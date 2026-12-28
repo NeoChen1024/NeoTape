@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -26,8 +26,13 @@ use thiserror::Error;
 
 use crate::pax_codec::{
     PaxCodecError, PaxEntryMeta, TAR_BLOCK_SIZE, TAR_EOA_SIZE, encode_entry_header,
+    encode_sparse_entry_header,
 };
 use crate::source_spec::{SourceSpec, SourceSpecError, make_source_spec, resolve_base_dir};
+use crate::sparse::{
+    SparseDetectMode, SparseOptions, SparseSegment, detect_sparse_segments,
+    encode_gnu_sparse_1_0_map,
+};
 use crate::walker::{
     InodeKey, NameCache, display_path, open_regular_nofollow, sorted_children, stat_entry,
 };
@@ -48,6 +53,7 @@ pub struct PaxWriterOptions {
     pub first_slice: u64,
     pub strict: bool,
     pub one_file_system: bool,
+    pub sparse: SparseOptions,
     pub io_threads: usize,
     pub output_buffer_size: usize,
     pub buffer_waterline_pct: u8,
@@ -67,6 +73,7 @@ impl Default for PaxWriterOptions {
             first_slice: 1,
             strict: false,
             one_file_system: false,
+            sparse: SparseOptions::default(),
             io_threads: 1,
             output_buffer_size: DEFAULT_PAX_BUFFER_BYTES,
             buffer_waterline_pct: 0,
@@ -314,6 +321,7 @@ struct FileReadPolicy {
     strict: bool,
     expected_blake3_hex: String,
     has_other_links: bool,
+    sparse: SparseOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +367,7 @@ enum OrderItem {
         open_path: PathBuf,
         meta: PaxEntryMeta,
         strict: bool,
+        sparse: SparseOptions,
     },
 }
 
@@ -431,6 +440,199 @@ fn skipped_target_if_linked(job: &FileJob) -> Option<SkippedTarget> {
     })
 }
 
+fn hash_zeros(hasher: &mut blake3::Hasher, mut count: u64) {
+    static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
+    while count > 0 {
+        let take = usize::try_from(count.min(u64::try_from(ZEROS.len()).expect("fits")))
+            .expect("<= 64K");
+        hasher.update(&ZEROS[..take]);
+        count -= u64::try_from(take).expect("fits");
+    }
+}
+
+struct SparsePlan {
+    segments: Vec<SparseSegment>,
+    already_shrank: bool,
+}
+
+/// Probe `file` for qualifying sparse segments when `job.policy.sparse` is enabled.
+fn probe_sparse_for_job(
+    file: &mut File,
+    opened_len: u64,
+    meta: &PaxEntryMeta,
+    job: &FileJob,
+    warnings: &mut Vec<String>,
+) -> Result<Option<SparsePlan>, String> {
+    if job.policy.sparse.mode == SparseDetectMode::Disabled
+        || meta.size < job.policy.sparse.min_hole_size
+    {
+        return Ok(None);
+    }
+    let shrank = job.policy.planned && opened_len < meta.size;
+    if shrank && job.policy.strict {
+        return Err(format!(
+            "source file {} shrank ({} bytes short of {} bytes)",
+            display_path(&job.open_path),
+            meta.size - opened_len,
+            meta.size
+        ));
+    }
+    match detect_sparse_segments(file, opened_len, meta.size, job.policy.sparse) {
+        Ok(Some(segments)) => {
+            if shrank {
+                warnings.push(format!(
+                    "source file {} shrank ({} bytes short of {} bytes); zero-padding remainder",
+                    display_path(&job.open_path),
+                    meta.size - opened_len,
+                    meta.size
+                ));
+            }
+            Ok(Some(SparsePlan {
+                segments,
+                already_shrank: shrank,
+            }))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            let msg = format!("scan sparse {}: {e}", display_path(&job.open_path));
+            if job.policy.strict {
+                return Err(msg);
+            }
+            warnings.push(format!("{msg}; falling back to dense streaming"));
+            let _ = file.seek(SeekFrom::Start(0));
+            Ok(None)
+        }
+    }
+}
+
+fn read_small_sparse_segment(
+    file: &mut File,
+    job: &FileJob,
+    seg: SparseSegment,
+    out: &mut Vec<u8>,
+    mut hasher: Option<&mut blake3::Hasher>,
+    warnings: &mut Vec<String>,
+) -> Result<bool, String> {
+    let seg_len = usize::try_from(seg.len).expect("small file fits usize");
+    if let Err(e) = file.seek(SeekFrom::Start(seg.offset)) {
+        let msg = format!("seek {}: {e}", display_path(&job.open_path));
+        if job.policy.strict {
+            return Err(msg);
+        }
+        warnings.push(format!("{msg}; zero-padding segment"));
+        out.resize(out.len() + seg_len, 0);
+        if let Some(h) = hasher {
+            hash_zeros(h, seg.len);
+        }
+        return Ok(true);
+    }
+    let mut buf = vec![0u8; seg_len.min(64 * 1024)];
+    let mut remaining = seg_len;
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        match file.read(&mut buf[..want]) {
+            Ok(0) => {
+                let msg = format!(
+                    "source file {} shrank ({remaining} bytes short in sparse segment at {})",
+                    display_path(&job.open_path),
+                    seg.offset
+                );
+                if job.policy.strict {
+                    return Err(msg);
+                }
+                warnings.push(format!("{msg}; zero-padding remainder"));
+                out.resize(out.len() + remaining, 0);
+                if let Some(h) = hasher {
+                    hash_zeros(h, u64::try_from(remaining).expect("fits"));
+                }
+                return Ok(true);
+            }
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if let Some(ref mut h) = hasher {
+                    h.update(&buf[..n]);
+                }
+                remaining -= n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                let msg = format!("read {}: {e}", display_path(&job.open_path));
+                if job.policy.strict {
+                    return Err(msg);
+                }
+                warnings.push(format!("{msg}; zero-padding remaining {remaining} bytes"));
+                out.resize(out.len() + remaining, 0);
+                if let Some(h) = hasher {
+                    hash_zeros(h, u64::try_from(remaining).expect("fits"));
+                }
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn serialize_small_sparse_file(
+    file: &mut File,
+    meta: &PaxEntryMeta,
+    job: &FileJob,
+    plan: &SparsePlan,
+    mut warnings: Vec<String>,
+) -> Result<WorkerOutput, String> {
+    let map_bytes = encode_gnu_sparse_1_0_map(&plan.segments, meta.size);
+    let data_bytes: u64 = plan.segments.iter().map(|s| s.len).sum();
+    let encoded_payload_size = u64::try_from(map_bytes.len())
+        .expect("usize fits u64")
+        .saturating_add(data_bytes);
+    let header_bytes = encode_sparse_entry_header(meta, encoded_payload_size)
+        .map_err(|e| e.to_string())?;
+    let pad_len = tar_padding_len(encoded_payload_size);
+    let total_cap = header_bytes
+        .len()
+        .saturating_add(map_bytes.len())
+        .saturating_add(usize::try_from(data_bytes).expect("small file fits usize"))
+        .saturating_add(pad_len);
+    let mut out = Vec::with_capacity(total_cap);
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&map_bytes);
+
+    let mut hasher = if job.policy.expected_blake3_hex.is_empty() {
+        None
+    } else {
+        Some(blake3::Hasher::new())
+    };
+    let mut hashed_pos = 0u64;
+    let mut read_short_or_err = false;
+    for &seg in &plan.segments {
+        if let Some(ref mut h) = hasher
+            && seg.offset > hashed_pos
+        {
+            hash_zeros(h, seg.offset - hashed_pos);
+        }
+        if read_small_sparse_segment(file, job, seg, &mut out, hasher.as_mut(), &mut warnings)? {
+            read_short_or_err = true;
+        }
+        hashed_pos = seg.offset + seg.len;
+    }
+    if let Some(ref mut h) = hasher
+        && meta.size > hashed_pos
+    {
+        hash_zeros(h, meta.size - hashed_pos);
+    }
+    out.resize(out.len() + pad_len, 0);
+    if !read_short_or_err && !plan.already_shrank {
+        let _ = file.seek(SeekFrom::Start(meta.size));
+        check_oversized_and_hash(file, job, hasher, &mut warnings)?;
+    }
+    Ok(WorkerOutput {
+        bytes: out,
+        apparent_bytes: meta.size,
+        warnings,
+        skipped: false,
+        left_out: None,
+    })
+}
+
 /// Serialize one small regular file into a single byte vector (executed on worker threads).
 fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
     let mut warnings = Vec::new();
@@ -456,7 +658,20 @@ fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
     if !job.policy.planned {
         meta.size = opened_meta.len();
     }
-    let header_bytes = encode_entry_header(&meta).map_err(|e| e.to_string())?;
+    if let Some(plan) = probe_sparse_for_job(&mut file, opened_meta.len(), &meta, job, &mut warnings)?
+    {
+        return serialize_small_sparse_file(&mut file, &meta, job, &plan, warnings);
+    }
+    serialize_small_dense_file(&mut file, &meta, job, warnings)
+}
+
+fn serialize_small_dense_file(
+    file: &mut File,
+    meta: &PaxEntryMeta,
+    job: &FileJob,
+    mut warnings: Vec<String>,
+) -> Result<WorkerOutput, String> {
+    let header_bytes = encode_entry_header(meta).map_err(|e| e.to_string())?;
     let expected_size = usize::try_from(meta.size).expect("small file fits in usize");
     let pad_len = tar_padding_len(meta.size);
     let mut out = Vec::with_capacity(header_bytes.len() + expected_size + pad_len);
@@ -518,7 +733,7 @@ fn serialize_small_file(job: &FileJob) -> Result<WorkerOutput, String> {
 
     out.resize(out.len() + pad_len, 0);
     if !read_short_or_err {
-        check_oversized_and_hash(&mut file, job, hasher, &mut warnings)?;
+        check_oversized_and_hash(file, job, hasher, &mut warnings)?;
     }
 
     Ok(WorkerOutput {
@@ -560,6 +775,152 @@ fn flush_stream_accum(
     Ok(())
 }
 
+struct StreamCtx<'a> {
+    accum: &'a mut Vec<u8>,
+    pending_source: &'a mut u64,
+    read_buf: &'a mut [u8],
+    bb: &'a BoundedBuffer,
+    stats: &'a PaxProgressState,
+    warnings: &'a mut Vec<String>,
+}
+
+fn stream_one_sparse_segment(
+    file: &mut File,
+    job: &FileJob,
+    seg: SparseSegment,
+    mut hasher: Option<&mut blake3::Hasher>,
+    ctx: &mut StreamCtx<'_>,
+) -> Result<bool, String> {
+    if let Err(e) = file.seek(SeekFrom::Start(seg.offset)) {
+        let msg = format!("seek {}: {e}", display_path(&job.open_path));
+        if job.policy.strict {
+            return Err(msg);
+        }
+        ctx.warnings.push(format!("{msg}; zero-padding segment"));
+        zero_pad_into_bb(seg.len, ctx.accum, ctx.pending_source, hasher, ctx.bb, ctx.stats)?;
+        return Ok(true);
+    }
+    let mut remaining = seg.len;
+    while remaining > 0 {
+        let want = usize::try_from(
+            remaining.min(u64::try_from(ctx.read_buf.len()).expect("fits")),
+        )
+        .expect("fits");
+        match file.read(&mut ctx.read_buf[..want]) {
+            Ok(0) => {
+                let msg = format!(
+                    "source file {} shrank ({remaining} bytes short in sparse segment at {})",
+                    display_path(&job.open_path),
+                    seg.offset
+                );
+                if job.policy.strict {
+                    return Err(msg);
+                }
+                ctx.warnings.push(format!("{msg}; zero-padding remainder"));
+                zero_pad_into_bb(remaining, ctx.accum, ctx.pending_source, hasher, ctx.bb, ctx.stats)?;
+                return Ok(true);
+            }
+            Ok(n) => {
+                ctx.accum.extend_from_slice(&ctx.read_buf[..n]);
+                if let Some(ref mut h) = hasher {
+                    h.update(&ctx.read_buf[..n]);
+                }
+                let n_u64 = u64::try_from(n).expect("fits");
+                remaining -= n_u64;
+                *ctx.pending_source = ctx.pending_source.saturating_add(n_u64);
+                if ctx.accum.len() >= STREAM_FLUSH_THRESHOLD {
+                    flush_stream_accum(ctx.accum, ctx.pending_source, ctx.bb, ctx.stats)?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                let msg = format!("read {}: {e}", display_path(&job.open_path));
+                if job.policy.strict {
+                    return Err(msg);
+                }
+                ctx.warnings
+                    .push(format!("{msg}; zero-padding remaining {remaining} bytes"));
+                zero_pad_into_bb(remaining, ctx.accum, ctx.pending_source, hasher, ctx.bb, ctx.stats)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn stream_large_sparse_file(
+    file: &mut File,
+    meta: &PaxEntryMeta,
+    job: &FileJob,
+    plan: &SparsePlan,
+    bb: &BoundedBuffer,
+    stats: &PaxProgressState,
+    warnings_out: &mut Vec<String>,
+) -> Result<StreamFileOutcome, String> {
+    let map_bytes = encode_gnu_sparse_1_0_map(&plan.segments, meta.size);
+    let data_bytes: u64 = plan.segments.iter().map(|s| s.len).sum();
+    let encoded_payload_size = u64::try_from(map_bytes.len())
+        .expect("usize fits u64")
+        .saturating_add(data_bytes);
+    let header_bytes = encode_sparse_entry_header(meta, encoded_payload_size)
+        .map_err(|e| e.to_string())?;
+    let mut accum = Vec::with_capacity(STREAM_FLUSH_THRESHOLD.min(bb.capacity));
+    accum.extend_from_slice(&header_bytes);
+    accum.extend_from_slice(&map_bytes);
+
+    let mut hasher = if job.policy.expected_blake3_hex.is_empty() {
+        None
+    } else {
+        Some(blake3::Hasher::new())
+    };
+    let mut logical_pos = 0u64;
+    let mut pending_source = 0u64;
+    let mut read_buf = vec![0u8; 256 * 1024];
+    let mut read_short_or_err = false;
+    let mut ctx = StreamCtx {
+        accum: &mut accum,
+        pending_source: &mut pending_source,
+        read_buf: &mut read_buf,
+        bb,
+        stats,
+        warnings: warnings_out,
+    };
+
+    for &seg in &plan.segments {
+        if seg.offset > logical_pos {
+            let hole = seg.offset - logical_pos;
+            if let Some(ref mut h) = hasher {
+                hash_zeros(h, hole);
+            }
+            *ctx.pending_source = ctx.pending_source.saturating_add(hole);
+        }
+        if stream_one_sparse_segment(file, job, seg, hasher.as_mut(), &mut ctx)? {
+            read_short_or_err = true;
+        }
+        logical_pos = seg.offset + seg.len;
+    }
+
+    if meta.size > logical_pos {
+        let trailing = meta.size - logical_pos;
+        if let Some(ref mut h) = hasher {
+            hash_zeros(h, trailing);
+        }
+        *ctx.pending_source = ctx.pending_source.saturating_add(trailing);
+    }
+
+    let pad_len = tar_padding_len(encoded_payload_size);
+    if pad_len > 0 {
+        ctx.accum.resize(ctx.accum.len() + pad_len, 0);
+    }
+    flush_stream_accum(ctx.accum, ctx.pending_source, ctx.bb, ctx.stats)?;
+
+    if !read_short_or_err && !plan.already_shrank {
+        let _ = file.seek(SeekFrom::Start(meta.size));
+        check_oversized_and_hash(file, job, hasher, ctx.warnings)?;
+    }
+    Ok(StreamFileOutcome::Emitted)
+}
+
 /// Stream a large regular file (or serial-mode file) directly into `bb1` without buffering
 /// the entire file in memory.
 fn stream_large_file(
@@ -584,7 +945,23 @@ fn stream_large_file(
     if !job.policy.planned {
         meta.size = opened_meta.len();
     }
-    let header_bytes = encode_entry_header(&meta).map_err(|e| e.to_string())?;
+    if let Some(plan) =
+        probe_sparse_for_job(&mut file, opened_meta.len(), &meta, job, warnings_out)?
+    {
+        return stream_large_sparse_file(&mut file, &meta, job, &plan, bb, stats, warnings_out);
+    }
+    stream_large_dense_file(&mut file, &meta, job, bb, stats, warnings_out)
+}
+
+fn stream_large_dense_file(
+    file: &mut File,
+    meta: &PaxEntryMeta,
+    job: &FileJob,
+    bb: &BoundedBuffer,
+    stats: &PaxProgressState,
+    warnings_out: &mut Vec<String>,
+) -> Result<StreamFileOutcome, String> {
+    let header_bytes = encode_entry_header(meta).map_err(|e| e.to_string())?;
     let mut accum = Vec::with_capacity(STREAM_FLUSH_THRESHOLD.min(bb.capacity));
     accum.extend_from_slice(&header_bytes);
 
@@ -663,7 +1040,7 @@ fn stream_large_file(
     flush_stream_accum(&mut accum, &mut pending_source, bb, stats)?;
 
     if !read_short_or_err {
-        check_oversized_and_hash(&mut file, job, hasher, warnings_out)?;
+        check_oversized_and_hash(file, job, hasher, warnings_out)?;
     }
     Ok(StreamFileOutcome::Emitted)
 }
@@ -852,12 +1229,14 @@ impl ActiveSlicePipeline {
         open_path: PathBuf,
         meta: PaxEntryMeta,
         strict: bool,
+        sparse: SparseOptions,
     ) -> Result<(), PaxPipelineError> {
         let otx = self.order_tx.as_ref().expect("order_tx open");
         otx.send(OrderItem::PlannedHardlink {
             open_path,
             meta,
             strict,
+            sparse,
         })
         .map_err(|_| self.cancelled_error())
     }
@@ -1022,11 +1401,13 @@ fn run_serializer_loop(
                 open_path,
                 mut meta,
                 strict,
+                sparse,
             } => {
                 if !handle_planned_hardlink(
                     &open_path,
                     &mut meta,
                     strict,
+                    sparse,
                     &mut left_out,
                     &mut promoted,
                     bb,
@@ -1049,6 +1430,7 @@ fn handle_planned_hardlink(
     open_path: &Path,
     meta: &mut PaxEntryMeta,
     strict: bool,
+    sparse: SparseOptions,
     left_out: &mut HashMap<Vec<u8>, SkippedTarget>,
     promoted: &mut HashMap<Vec<u8>, Vec<u8>>,
     bb: &BoundedBuffer,
@@ -1094,6 +1476,7 @@ fn handle_planned_hardlink(
                 strict,
                 expected_blake3_hex: skipped.expected_blake3_hex.clone(),
                 has_other_links: true,
+                sparse,
             },
         };
         let warn_before = warnings.len();
@@ -1237,7 +1620,9 @@ impl<'a> SliceDriver<'a> {
         let pipe = self.active.as_mut().expect("active slice");
 
         match entry.kind {
-            PlanKind::Hardlink => pipe.enqueue_planned_hardlink(open_path, meta, self.opts.strict),
+            PlanKind::Hardlink => {
+                pipe.enqueue_planned_hardlink(open_path, meta, self.opts.strict, self.opts.sparse)
+            }
             PlanKind::Regular => pipe.enqueue_regular(FileJob {
                 open_path,
                 meta,
@@ -1246,6 +1631,7 @@ impl<'a> SliceDriver<'a> {
                     strict: self.opts.strict,
                     expected_blake3_hex: entry.blake3_hex.clone(),
                     has_other_links: entry.nlink.is_some_and(|n| n > 1),
+                    sparse: self.opts.sparse,
                 },
             }),
             _ => {
@@ -1274,7 +1660,9 @@ impl<'a> SliceDriver<'a> {
         }
         let pipe = self.active.as_mut().expect("active slice");
         match meta.kind {
-            PlanKind::Hardlink => pipe.enqueue_planned_hardlink(open_path, meta, false),
+            PlanKind::Hardlink => {
+                pipe.enqueue_planned_hardlink(open_path, meta, false, self.opts.sparse)
+            }
             PlanKind::Regular => pipe.enqueue_regular(FileJob {
                 open_path,
                 meta,
@@ -1283,6 +1671,7 @@ impl<'a> SliceDriver<'a> {
                     strict: false,
                     expected_blake3_hex: String::new(),
                     has_other_links,
+                    sparse: self.opts.sparse,
                 },
             }),
             _ => {

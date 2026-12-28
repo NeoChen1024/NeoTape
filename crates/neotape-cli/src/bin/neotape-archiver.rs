@@ -14,8 +14,8 @@ use clap::{ArgAction, Parser, ValueEnum};
 use neotape_cli::{
     CliError, CliProgressMode, CliShell, EXIT_OK, UidSalt, current_utc_seconds,
     effective_flushed_apparent_bytes, handle_completions_if_requested, load_optional_signer,
-    parse_block_size_kib_arg, parse_created_utc_cli, parse_size_arg, parse_uid_hex_arg,
-    parse_uid_salt_arg, resolve_archive_uid, run_cli,
+    parse_block_size_kib_arg, parse_created_utc_cli, parse_size_arg, parse_sparse_min_hole,
+    parse_uid_hex_arg, parse_uid_salt_arg, resolve_archive_uid, resolve_sparse_options, run_cli,
 };
 use neotape_core::common::{
     CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode,
@@ -88,6 +88,7 @@ fn parse_waterline(s: &str) -> Result<u8, String> {
 }
 
 #[derive(Debug, Parser)]
+#[expect(clippy::struct_excessive_bools)]
 #[command(
     name = "neotape-archiver",
     version,
@@ -170,6 +171,23 @@ struct Cli {
     /// Stay on the source filesystem during unplanned traversal.
     #[arg(short = 'x', long, help_heading = "Source & Plan Options")]
     one_file_system: bool,
+
+    /// Encode regular files with filesystem holes (`SEEK_DATA`/`SEEK_HOLE`) in `GNU.sparse` 1.0 format.
+    #[arg(short = 'S', long, help_heading = "Source & Plan Options")]
+    sparse: bool,
+
+    /// Scan regular-file data for inline zero runs and encode as `GNU.sparse` 1.0 (implies --sparse).
+    #[arg(long, help_heading = "Source & Plan Options")]
+    zero_as_sparse: bool,
+
+    /// Minimum hole size for --sparse / --zero-as-sparse (`>= 4K`, default `64K`).
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = parse_sparse_min_hole,
+        help_heading = "Source & Plan Options"
+    )]
+    sparse_min_hole: Option<u64>,
 
     /// Number of parallel I/O worker threads.
     #[arg(
@@ -276,7 +294,8 @@ struct ResolvedArchiverPlan {
     ack_callback: Option<AckCallback>,
 }
 
-fn validate_cli_flags(cli: &Cli) -> Result<(), CliError> {
+fn validate_cli_flags(cli: &Cli) -> Result<neotape_pax::sparse::SparseOptions, CliError> {
+    let sparse_opts = resolve_sparse_options(cli.sparse, cli.zero_as_sparse, cli.sparse_min_hole)?;
     let has_plan = cli.plan.is_some();
     let has_sources = !cli.sources.is_empty();
     if has_plan && has_sources {
@@ -301,7 +320,7 @@ fn validate_cli_flags(cli: &Cli) -> Result<(), CliError> {
     if let Some(ref name) = cli.archive_name {
         encode_archive_name(name).map_err(|e| CliError::usage(e.to_string()))?;
     }
-    Ok(())
+    Ok(sparse_opts)
 }
 
 fn resolve_plan_identity(
@@ -841,6 +860,7 @@ fn produce_pax_archive(
 fn build_configs(
     cli: &Cli,
     resolved: &ResolvedArchiverPlan,
+    sparse: neotape_pax::sparse::SparseOptions,
     is_signed: bool,
 ) -> (FrameBuilderConfig, PaxWriterOptions) {
     let fb_cfg = FrameBuilderConfig {
@@ -865,6 +885,7 @@ fn build_configs(
         first_slice: resolved.first_slice,
         strict: cli.strict,
         one_file_system: cli.one_file_system,
+        sparse,
         io_threads: cli.io_threads,
         output_buffer_size: cli.output_buffer_size,
         buffer_waterline_pct: cli.buffer_waterline,
@@ -877,7 +898,7 @@ fn build_configs(
 
 fn run(cli: &Cli) -> Result<u8, CliError> {
     let _ = cli.completions;
-    validate_cli_flags(cli)?;
+    let sparse_opts = validate_cli_flags(cli)?;
     let listen_addr = parse_endpoint(&cli.listen).map_err(|e| CliError::usage(e.to_string()))?;
     let signer = load_optional_signer(
         cli.sign_key.as_deref(),
@@ -899,7 +920,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         .map(|s| (s.total_apparent_bytes, s.total_slices));
 
     let resolved = resolve_execution_state(cli, plan_info.as_ref(), signer.as_ref())?;
-    let (fb_cfg, pax_opts) = build_configs(cli, &resolved, signer.is_some());
+    let (fb_cfg, pax_opts) = build_configs(cli, &resolved, sparse_opts, signer.is_some());
 
     let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;
     write_diagnostic(&format!(

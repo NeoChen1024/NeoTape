@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use clap::{ArgAction, Parser};
 use neotape_cli::{
     CliError, CliProgressMode, CliShell, EXIT_ERROR, EXIT_OK, ExtractCliArgs,
-    handle_completions_if_requested, parse_size_arg, run_cli, start_pax_progress,
+    handle_completions_if_requested, parse_size_arg, parse_sparse_min_hole, resolve_sparse_options,
+    run_cli, start_pax_progress,
 };
 use neotape_core::plan::validate_and_summarize_plan;
 use neotape_pax::extract::PaxExtractor;
@@ -57,6 +58,7 @@ fn parse_waterline(s: &str) -> Result<u8, String> {
 }
 
 #[derive(Debug, Parser)]
+#[expect(clippy::struct_excessive_bools)]
 #[command(
     name = "mt-pax",
     version,
@@ -102,6 +104,19 @@ struct Cli {
     /// Stay on the source filesystem during unplanned traversal.
     #[arg(short = 'x', long, help_heading = "Input Options")]
     one_file_system: bool,
+
+    /// Scan regular-file data for inline zero runs and encode as `GNU.sparse` 1.0 (implies --sparse).
+    #[arg(long, help_heading = "Input Options")]
+    zero_as_sparse: bool,
+
+    /// Minimum hole size for --sparse / --zero-as-sparse (`>= 4K`, default `64K`).
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = parse_sparse_min_hole,
+        help_heading = "Input Options"
+    )]
+    sparse_min_hole: Option<u64>,
 
     #[command(flatten)]
     extract_opts: ExtractCliArgs,
@@ -257,12 +272,19 @@ impl PaxSink for LocalPaxSink {
     }
 }
 
-fn validate_cli(cli: &Cli) -> Result<LocalOutputMode, CliError> {
-    if cli.extract_opts.any_set() {
+fn validate_cli(
+    cli: &Cli,
+) -> Result<(LocalOutputMode, neotape_pax::sparse::SparseOptions), CliError> {
+    if cli.extract_opts.any_extract_only_set() {
         return Err(CliError::usage(
             "extraction policy options require --extract",
         ));
     }
+    let sparse_opts = resolve_sparse_options(
+        cli.extract_opts.sparse,
+        cli.zero_as_sparse,
+        cli.sparse_min_hole,
+    )?;
     let has_plan = cli.plan.is_some();
     let has_sources = !cli.sources.is_empty();
     if has_plan && has_sources {
@@ -282,14 +304,16 @@ fn validate_cli(cli: &Cli) -> Result<LocalOutputMode, CliError> {
         return Err(CliError::usage("--slice-output-prefix requires --plan"));
     }
 
-    if let Some(ref prefix) = cli.slice_output_prefix {
-        return Ok(LocalOutputMode::SlicePrefix(prefix.clone()));
-    }
-    match cli.file.as_ref() {
-        None => Ok(LocalOutputMode::Stdout),
-        Some(p) if p.as_os_str() == "-" => Ok(LocalOutputMode::Stdout),
-        Some(p) => Ok(LocalOutputMode::SingleFile(p.clone())),
-    }
+    let mode = if let Some(ref prefix) = cli.slice_output_prefix {
+        LocalOutputMode::SlicePrefix(prefix.clone())
+    } else {
+        match cli.file.as_ref() {
+            None => LocalOutputMode::Stdout,
+            Some(p) if p.as_os_str() == "-" => LocalOutputMode::Stdout,
+            Some(p) => LocalOutputMode::SingleFile(p.clone()),
+        }
+    };
+    Ok((mode, sparse_opts))
 }
 
 fn validate_extract_cli(cli: &Cli) -> Result<(), CliError> {
@@ -307,6 +331,16 @@ fn validate_extract_cli(cli: &Cli) -> Result<(), CliError> {
     if cli.one_file_system {
         return Err(CliError::usage(
             "--one-file-system cannot be used with --extract",
+        ));
+    }
+    if cli.zero_as_sparse {
+        return Err(CliError::usage(
+            "--zero-as-sparse cannot be used with --extract",
+        ));
+    }
+    if cli.sparse_min_hole.is_some() {
+        return Err(CliError::usage(
+            "--sparse-min-hole cannot be used with --extract",
         ));
     }
     if !cli.sources.is_empty() {
@@ -432,7 +466,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
     if cli.extract {
         return run_extract(cli);
     }
-    let mode = validate_cli(cli)?;
+    let (mode, sparse) = validate_cli(cli)?;
     let stdout_output = matches!(mode, LocalOutputMode::Stdout);
     let render_mode = resolve_progress_mode(cli.progress.into(), stdout_output);
     // Only pre-scan regular plan files for % / ETA; never consume a pipe or FIFO before write_pax.
@@ -458,6 +492,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         first_slice: 1,
         strict: cli.strict,
         one_file_system: cli.one_file_system,
+        sparse,
         io_threads: cli.io_threads,
         output_buffer_size: cli.output_buffer_size,
         buffer_waterline_pct: cli.buffer_waterline,

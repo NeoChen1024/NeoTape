@@ -7,4 +7,5 @@ pub mod pax_decode;
 pub mod pipeline;
 pub mod planner;
 pub mod source_spec;
+pub mod sparse;
 pub mod walker;

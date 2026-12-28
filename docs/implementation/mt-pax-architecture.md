@@ -15,7 +15,10 @@ The implementation lives in `crates/neotape-pax/`:
   implementing the NeoTape PAX Encoding Profile in
   [Plan metadata](../spec/09-plan-metadata.md#neotape-pax-encoding-profile).
 - `pax_decode.rs`: push-based streaming USTAR and PAX extended-header decoder
-  with zero `unsafe` code.
+  (including `GNU.sparse` 1.0) with zero `unsafe` code.
+- `sparse.rs`: `SEEK_DATA`/`SEEK_HOLE` and `--zero-as-sparse` hole detection,
+  minimum-hole coalescing, segment bounds, and `GNU.sparse` 1.0 ASCII map
+  encoding/parsing.
 - `extract.rs` and `extract_sys.rs`: safe `openat` + `O_NOFOLLOW` filesystem
   extractor with bottom-up post-order directory metadata restoration, shared by
   `neotape-extractor --extract-dir` and `mt-pax --extract`.

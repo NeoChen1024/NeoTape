@@ -482,3 +482,144 @@ fn rust_pax_extractor_extracts_gnu_tar_and_bsdtar_archives() {
         );
     }
 }
+
+fn create_sparse_interop_tree(src: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let long_dir = src.join("d".repeat(55)).join("e".repeat(55));
+    fs::create_dir_all(&long_dir).unwrap();
+
+    // 1. Small (< 4 MiB) multi-hole sparse file (2 MiB logical, 8 KiB data).
+    let mut f1 = fs::File::create(src.join("multi_2m.bin")).unwrap();
+    f1.write_all(&vec![0x3Au8; 4096]).unwrap();
+    f1.seek(SeekFrom::Start(1024 * 1024)).unwrap();
+    f1.write_all(&vec![0x7Cu8; 4096]).unwrap();
+    f1.set_len(2 * 1024 * 1024).unwrap();
+
+    // 2. Large (>= 4 MiB) sparse file (6 MiB logical, 8 KiB data) exercising stream_large_sparse_file.
+    let mut f2 = fs::File::create(src.join("large_6m.bin")).unwrap();
+    f2.seek(SeekFrom::Start(2 * 1024 * 1024)).unwrap();
+    f2.write_all(&vec![0x9Du8; 8192]).unwrap();
+    f2.set_len(6 * 1024 * 1024).unwrap();
+
+    // 3. All-hole file (1 MiB logical, 0 bytes data).
+    let f3 = fs::File::create(src.join("all_hole_1m.bin")).unwrap();
+    f3.set_len(1024 * 1024).unwrap();
+
+    // 4. Long-path (> 110 bytes) sparse file.
+    let mut f4 = fs::File::create(long_dir.join("long_sparse.bin")).unwrap();
+    f4.write_all(&vec![0x5Eu8; 4096]).unwrap();
+    f4.set_len(512 * 1024).unwrap();
+}
+
+fn assert_sparse_tree_matches(src: &Path, dst: &Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    let long_rel = Path::new(&"d".repeat(55))
+        .join("e".repeat(55))
+        .join("long_sparse.bin");
+    for rel in [
+        Path::new("multi_2m.bin"),
+        Path::new("large_6m.bin"),
+        Path::new("all_hole_1m.bin"),
+        long_rel.as_path(),
+    ] {
+        let want = fs::read(src.join(rel)).unwrap();
+        let got = fs::read(dst.join(rel)).unwrap();
+        assert_eq!(got, want, "content mismatch for {}", rel.display());
+        let md = fs::symlink_metadata(dst.join(rel)).unwrap();
+        assert!(
+            md.blocks() * 512 < md.size(),
+            "expected {} to remain sparse (blocks*512={} size={})",
+            rel.display(),
+            md.blocks() * 512,
+            md.size()
+        );
+    }
+}
+
+#[test]
+fn bidirectional_gnu_sparse_1_0_interop_with_gnu_tar_and_bsdtar() {
+    use std::ffi::OsString;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    use neotape_pax::extract::{ExtractOptions, PaxExtractor};
+    use neotape_pax::pipeline::{PaxProgressState, PaxSink, PaxWriterOptions, write_pax};
+    use neotape_pax::sparse::{DEFAULT_MIN_SPARSE_HOLE, SparseDetectMode, SparseOptions};
+
+    struct FileSink(fs::File);
+    impl PaxSink for FileSink {
+        fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), String> {
+            self.0.write_all(bytes).map_err(|e| e.to_string())
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("sp_src");
+    create_sparse_interop_tree(&src);
+
+    // Direction 1: GNU tar -S and bsdtar -> NeoTape PaxExtractor.
+    for (tool, args) in [
+        ("tar", vec!["--format=posix", "-S", "-cf"]),
+        ("bsdtar", vec!["--format", "pax", "-cf"]),
+    ] {
+        let tar_file = dir.path().join(format!("from_{tool}.pax"));
+        let status = Command::new(tool)
+            .env("LC_ALL", "C.UTF-8")
+            .args(&args)
+            .arg(&tar_file)
+            .args(["-C"])
+            .arg(&src)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{tool} sparse pack failed");
+        let dst = dir.path().join(format!("ext_from_{tool}"));
+        let mut ext = PaxExtractor::open(&dst, ExtractOptions::default()).unwrap();
+        ext.write_all(&fs::read(&tar_file).unwrap()).unwrap();
+        ext.finish(false).unwrap();
+        assert_sparse_tree_matches(&src, &dst);
+    }
+
+    // Direction 2: NeoTape write_pax (-S, -j 4) -> GNU tar and bsdtar!
+    let opts = PaxWriterOptions {
+        chdir: Some(src.as_os_str().as_bytes().to_vec()),
+        sources: vec![OsString::from(".")],
+        io_threads: 4,
+        sparse: SparseOptions {
+            mode: SparseDetectMode::SeekHole,
+            min_hole_size: DEFAULT_MIN_SPARSE_HOLE,
+        },
+        ..PaxWriterOptions::default()
+    };
+    let progress_state = Arc::new(PaxProgressState::default());
+    let out_tar = dir.path().join("from_neotape.pax");
+    let sink = FileSink(fs::File::create(&out_tar).unwrap());
+    let res = write_pax(&opts, dir.path(), Box::new(sink), progress_state).unwrap();
+    assert_eq!(res.warning_count, 0);
+    // Logical source is 9.5 MiB; sparse PAX archive must be well under 128 KiB!
+    assert!(
+        fs::metadata(&out_tar).unwrap().len() < 128 * 1024,
+        "expected compact GNU.sparse 1.0 archive, got {} bytes",
+        fs::metadata(&out_tar).unwrap().len()
+    );
+
+    for (tool, args) in [
+        ("tar", vec!["-xpf"]),
+        ("bsdtar", vec!["-xpf"]),
+    ] {
+        let dst = dir.path().join(format!("ext_by_{tool}"));
+        fs::create_dir(&dst).unwrap();
+        let status = Command::new(tool)
+            .env("LC_ALL", "C.UTF-8")
+            .args(&args)
+            .arg(&out_tar)
+            .args(["-C"])
+            .arg(&dst)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{tool} extract of NeoTape sparse PAX failed");
+        assert_sparse_tree_matches(&src, &dst);
+    }
+}

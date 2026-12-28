@@ -18,7 +18,9 @@ entry attributes before archiving starts:
   state without rescanning earlier slices on disk.
 - If regular-file contents are unchanged, archiving the same plan again yields
   bit-for-bit identical `ch_content` and `ch_catalog` streams even if live
-  timestamps, permissions, inode numbers, or user/group databases changed.
+  timestamps, permissions, inode numbers, or user/group databases changed. With
+  `--sparse` enabled, identical streams also require identical qualifying hole
+  maps.
 - Restoring a Plan v1 archive never requires the plan; `ch_catalog` remains
   advisory.
 
@@ -242,7 +244,10 @@ produces bit-for-bit identical bytes for the same entry metadata and content:
      UTF-8 locale such as `C.UTF-8`; GNU `tar` emits a benign warning on
      `hdrcharset=BINARY` while preserving the raw pathname bytes.)
    - Keywords appear in this exact order (omitting unused keys): `hdrcharset`,
-     `gid`, `gname`, `linkpath`, `mtime`, `path`, `size`, `uid`, `uname`.
+     `GNU.sparse.major`, `GNU.sparse.minor`, `GNU.sparse.name`,
+     `GNU.sparse.realsize`, `gid`, `gname`, `linkpath`, `mtime`, `path`,
+     `size`, `uid`, `uname`. Placing `hdrcharset=BINARY` first ensures parsers
+     treat non-UTF-8 `GNU.sparse.name` values as raw bytes.
    - Each record is `<len> <key>=<value>\n` where `<len>` is the minimal
      canonical decimal byte count of the complete record including `<len>`.
    - The `'x'` USTAR header block itself uses deterministic constants:
@@ -256,9 +261,29 @@ produces bit-for-bit identical bytes for the same entry metadata and content:
      512-byte boundary.
 4. **End-of-archive marker**: only the final slice appends the 1024-byte zero
    tar end-of-archive marker.
-5. **Regular-file streaming**: only `<kind> = f` entries open source files on
-   disk. Sparse hole maps are not recorded; regular files stream sequentially
-   as `<size>` logical bytes.
+5. **Regular-file streaming and optional `GNU.sparse` 1.0 encoding**: only
+   `<kind> = f` entries open source files on disk. By default, regular files
+   stream sequentially as `<size>` logical bytes with no sparse map. If
+   `--sparse` or `--zero-as-sparse` is enabled, the writer encodes qualifying
+   files in POSIX PAX `GNU.sparse` 1.0 format. A file qualifies when `<size>`
+   and at least one hole are at least `min_hole_size` bytes (default `64 KiB`):
+   - Smaller holes coalesce into adjacent data segments. The encoder caps each
+     file at `65536` segments and merges any remaining tail into the final
+     segment to bound memory.
+   - The PAX `'x'` header emits `GNU.sparse.major=1`, `GNU.sparse.minor=0`,
+     `GNU.sparse.name=<filepath>`, and `GNU.sparse.realsize=<size>`. It omits
+     `path` and sets the encoded USTAR/PAX `size` to
+     `map_padded_len + sum(segment_lengths)`.
+   - The USTAR `name` field stores the deterministic placeholder
+     `GNUSparseFile.0/<basename>` truncated to 100 bytes with zero `prefix`
+     (no PID).
+   - The encoded payload begins with a 512-byte zero-padded ASCII map
+     containing `<count>\n` followed by `<offset>\n<numbytes>\n` pairs. If the
+     file has zero data segments or ends in a hole, the map appends a trailing
+     `<size>\n0\n` sentinel. Concatenated segment bytes and trailing 512-byte
+     zero padding follow the map.
+   - `<blake3>` verification and discrepancy checks always apply to the full
+     `<size>` logical file content (hashing zero bytes for holes).
 6. **Source-file discrepancies during backup**: if a `<kind> = f` file cannot
    open, ends with a byte count different from `<size>`, hits a read error, or
    fails a non-empty `<blake3>` check:

@@ -134,6 +134,12 @@ neotape-write --connect tcp://tapehost:9000 --null --max-volume-bytes 1T
 - `--strict`: abort on any source open, read, size, or BLAKE3 mismatch
   (requires `--plan`).
 - `-C, --directory <DIR>`, `-x, --one-file-system`, `-j, --io-threads <N>`.
+- `-S, --sparse`: encode regular files with filesystem holes (`SEEK_DATA` /
+  `SEEK_HOLE`) in POSIX PAX `GNU.sparse` 1.0 format.
+- `--zero-as-sparse`: scan regular-file data for inline zero runs (implies
+  `--sparse`).
+- `--sparse-min-hole <SIZE>`: minimum hole size for `--sparse` and
+  `--zero-as-sparse` (default `64K`, minimum `4K`).
 - `-B, --output-buffer-size <SIZE>`, `--buffer-waterline <PCT>` (`0..=100`),
   `--metadata-buffer-size <SIZE>` (default `256M`).
 - `--replay-window <N>`: retained unacknowledged frames (`1..=1024`, default
@@ -305,6 +311,12 @@ Create options:
   per-slice output (`<PREFIX>.<slice>.pax`, 1-based slice numbers).
 - `--strict` (requires `--plan`).
 - `-C, --directory <DIR>`, `-x, --one-file-system`, `-j, --io-threads <N>`.
+- `-S, --sparse`: encode regular files with filesystem holes (`SEEK_DATA` /
+  `SEEK_HOLE`) in POSIX PAX `GNU.sparse` 1.0 format.
+- `--zero-as-sparse`: scan regular-file data for inline zero runs (implies
+  `--sparse`).
+- `--sparse-min-hole <SIZE>`: minimum hole size for `--sparse` and
+  `--zero-as-sparse` (default `64K`, minimum `4K`).
 - `-B, --output-buffer-size <SIZE>`, `--buffer-waterline <PCT>` (`0..=100`),
   `--metadata-buffer-size <SIZE>` (default `256M`).
 - `-v, --verbose` (repeatable).
@@ -434,6 +446,8 @@ with status `1` after finalizing directories.
   parent blocked by a non-directory or symlink. Hardlinks with a free
   destination and unreachable link target still report an entry error and exit
   with status `1`.
+- `-S, --sparse`: punch sparse holes for zero-filled runs when extracting dense
+  regular files (`GNU.sparse` 1.0 entries always extract sparsely).
 - `--require-empty`: fail immediately if the target directory is not empty.
 
 If a wrong volume is loaded mid-restore (after at least one prior volume was

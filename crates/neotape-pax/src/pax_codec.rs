@@ -252,6 +252,8 @@ fn validate_meta(meta: &PaxEntryMeta) -> Result<(), PaxCodecError> {
 }
 
 struct PaxExtendedFields<'a> {
+    sparse_name: Option<&'a [u8]>,
+    sparse_realsize: Option<String>,
     path: Option<&'a [u8]>,
     linkpath: Option<&'a [u8]>,
     uid: Option<String>,
@@ -264,7 +266,9 @@ struct PaxExtendedFields<'a> {
 
 impl PaxExtendedFields<'_> {
     fn is_empty(&self) -> bool {
-        self.path.is_none()
+        self.sparse_name.is_none()
+            && self.sparse_realsize.is_none()
+            && self.path.is_none()
             && self.linkpath.is_none()
             && self.uid.is_none()
             && self.gid.is_none()
@@ -285,10 +289,17 @@ fn encode_pax_extended_header(meta: &PaxEntryMeta, ext: &PaxExtendedFields<'_>) 
         || std::str::from_utf8(&meta.gname).is_err();
 
     // Canonical keyword order per 09-plan-metadata.md:
-    // hdrcharset, gid, gname, linkpath, mtime, path, size, uid, uname.
+    // hdrcharset, GNU.sparse.major, GNU.sparse.minor, GNU.sparse.name, GNU.sparse.realsize,
+    // gid, gname, linkpath, mtime, path, size, uid, uname.
     let mut payload = Vec::new();
     if needs_binary {
         payload.extend_from_slice(&encode_pax_record(b"hdrcharset", b"BINARY"));
+    }
+    if let (Some(sname), Some(srealsize)) = (ext.sparse_name, &ext.sparse_realsize) {
+        payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.major", b"1"));
+        payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.minor", b"0"));
+        payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.name", sname));
+        payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.realsize", srealsize.as_bytes()));
     }
     if let Some(ref v) = ext.gid {
         payload.extend_from_slice(&encode_pax_record(b"gid", v.as_bytes()));
@@ -359,6 +370,37 @@ fn split_ustar_name_field(field: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
+fn encode_mtime_field(mtime: Option<PlanTimestamp>) -> (u64, Option<String>) {
+    match mtime {
+        None => (0, None),
+        Some(ts) => {
+            let in_ustar_sec = ts.sec >= 0 && ts.sec.cast_unsigned() <= USTAR_MAX_11OCT;
+            if in_ustar_sec && ts.nsec == 0 {
+                (ts.sec.cast_unsigned(), None)
+            } else {
+                let fallback = if in_ustar_sec {
+                    ts.sec.cast_unsigned()
+                } else {
+                    0
+                };
+                (fallback, Some(format_pax_mtime(ts)))
+            }
+        }
+    }
+}
+
+fn build_sparse_ustar_name(path: &[u8]) -> Vec<u8> {
+    let base = path
+        .rsplit(|&b| b == b'/')
+        .find(|s| !s.is_empty())
+        .unwrap_or(b"file");
+    let mut name = Vec::with_capacity(100);
+    name.extend_from_slice(b"GNUSparseFile.0/");
+    let avail = 100usize.saturating_sub(name.len());
+    name.extend_from_slice(&base[..base.len().min(avail)]);
+    name
+}
+
 /// Encode the complete header sequence for one entry: optional 512B-padded PAX `'x'`
 /// extended header followed by the 512B USTAR header.
 pub fn encode_entry_header(meta: &PaxEntryMeta) -> Result<Vec<u8>, PaxCodecError> {
@@ -395,24 +437,11 @@ pub fn encode_entry_header(meta: &PaxEntryMeta) -> Result<Vec<u8>, PaxCodecError
         (0, None)
     };
 
-    let (mtime_field, pax_mtime) = match meta.mtime {
-        None => (0, None),
-        Some(ts) => {
-            let in_ustar_sec = ts.sec >= 0 && ts.sec.cast_unsigned() <= USTAR_MAX_11OCT;
-            if in_ustar_sec && ts.nsec == 0 {
-                (ts.sec.cast_unsigned(), None)
-            } else {
-                let fallback = if in_ustar_sec {
-                    ts.sec.cast_unsigned()
-                } else {
-                    0
-                };
-                (fallback, Some(format_pax_mtime(ts)))
-            }
-        }
-    };
+    let (mtime_field, pax_mtime) = encode_mtime_field(meta.mtime);
 
     let ext = PaxExtendedFields {
+        sparse_name: None,
+        sparse_realsize: None,
         path: need_pax_path.then_some(meta.path.as_slice()),
         linkpath: pax_linkpath,
         uid: pax_owner_uid,
@@ -447,6 +476,67 @@ pub fn encode_entry_header(meta: &PaxEntryMeta) -> Result<Vec<u8>, PaxCodecError
         devmajor,
         devminor,
         prefix,
+    });
+    out.extend_from_slice(&ustar);
+    Ok(out)
+}
+
+/// Encode a POSIX PAX `GNU.sparse` 1.0 header sequence (512B-padded PAX `'x'` header followed
+/// by the 512B USTAR header with deterministic `GNUSparseFile.0/<basename>` placeholder).
+///
+/// `encoded_payload_size` is the total byte length of the 512B-padded ASCII sparse map plus
+/// all concatenated segment payload bytes (before final 512B tar entry padding).
+pub fn encode_sparse_entry_header(
+    meta: &PaxEntryMeta,
+    encoded_payload_size: u64,
+) -> Result<Vec<u8>, PaxCodecError> {
+    validate_meta(meta)?;
+    if meta.kind != PlanKind::Regular {
+        return Err(PaxCodecError::InvalidMeta(
+            "GNU.sparse 1.0 encoding is only valid for regular files",
+        ));
+    }
+
+    let placeholder = build_sparse_ustar_name(&meta.path);
+    let (owner_uid, pax_owner_uid) = split_ustar_id(meta.uid);
+    let (group_gid, pax_group_gid) = split_ustar_id(meta.gid);
+    let (owner_name, pax_owner_name) = split_ustar_name_field(&meta.uname);
+    let (group_name, pax_group_name) = split_ustar_name_field(&meta.gname);
+    let (size_field, pax_size) = if encoded_payload_size <= USTAR_MAX_11OCT {
+        (encoded_payload_size, None)
+    } else {
+        (0, Some(encoded_payload_size.to_string()))
+    };
+    let (mtime_field, pax_mtime) = encode_mtime_field(meta.mtime);
+
+    let ext = PaxExtendedFields {
+        sparse_name: Some(meta.path.as_slice()),
+        sparse_realsize: Some(meta.size.to_string()),
+        path: None,
+        linkpath: None,
+        uid: pax_owner_uid,
+        gid: pax_group_gid,
+        size: pax_size,
+        mtime: pax_mtime,
+        uname: pax_owner_name,
+        gname: pax_group_name,
+    };
+
+    let mut out = encode_pax_extended_header(meta, &ext);
+    let ustar = build_ustar_block(&UstarFields {
+        name: &placeholder,
+        mode: meta.mode,
+        uid: owner_uid,
+        gid: group_gid,
+        size: size_field,
+        mtime_oct: mtime_field,
+        typeflag: b'0',
+        linkname: &[],
+        uname: owner_name,
+        gname: group_name,
+        devmajor: None,
+        devminor: None,
+        prefix: &[],
     });
     out.extend_from_slice(&ustar);
     Ok(out)

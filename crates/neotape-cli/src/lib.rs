@@ -27,7 +27,11 @@ use neotape_core::validate::SignaturePolicy;
 use neotape_media::spool::scan_spool_files;
 use neotape_media::tape::{MediaError, MediaSource};
 use neotape_pax::extract::{
-    DevicePolicy, ExtractMode, ExtractOptions, OverwritePolicy, OwnerRestorePolicy, SymlinkPolicy,
+    DevicePolicy, ExtractMode, ExtractOptions, OverwritePolicy, OwnerRestorePolicy,
+    SparseExtractPolicy, SymlinkPolicy,
+};
+use neotape_pax::sparse::{
+    DEFAULT_MIN_SPARSE_HOLE, MIN_CONFIGURABLE_SPARSE_HOLE, SparseDetectMode, SparseOptions,
 };
 use neotape_pax::pipeline::PaxProgressState;
 use neotape_session::progress::{
@@ -198,19 +202,24 @@ pub struct ExtractCliArgs {
     #[arg(long, help_heading = "Extraction Policy")]
     pub allow_devices: bool,
 
-    /// Skip entries whose target path already exists instead of overwriting.
+    /// Skip entries whose destination path already exists instead of overwriting.
     #[arg(long, help_heading = "Extraction Policy")]
     pub keep_old_files: bool,
 
     /// Refuse to extract into a non-empty target directory.
     #[arg(long, help_heading = "Extraction Policy")]
     pub require_empty: bool,
+
+    /// Enable sparse file handling (on create: encode filesystem holes in `GNU.sparse` 1.0;
+    /// on extract: punch sparse holes for zero runs in dense files).
+    #[arg(short = 'S', long, help_heading = "Extraction Policy")]
+    pub sparse: bool,
 }
 
 impl ExtractCliArgs {
-    /// Returns `true` if any extraction-only policy option was explicitly enabled.
+    /// Returns `true` if any extraction-only option (excluding `-S/--sparse`) was set.
     #[must_use]
-    pub fn any_set(&self) -> bool {
+    pub fn any_extract_only_set(&self) -> bool {
         self.reject_unsafe_symlinks
             || self.numeric_owner
             || self.no_same_owner
@@ -219,6 +228,12 @@ impl ExtractCliArgs {
             || self.allow_devices
             || self.keep_old_files
             || self.require_empty
+    }
+
+    /// Returns `true` if any extraction policy option (including `-S/--sparse`) was set.
+    #[must_use]
+    pub fn any_set(&self) -> bool {
+        self.any_extract_only_set() || self.sparse
     }
 
     /// Convert CLI flags into [`ExtractOptions`].
@@ -252,12 +267,46 @@ impl ExtractCliArgs {
             numeric_owner: self.numeric_owner,
             preserve_special_bits: self.preserve_special_bits,
             require_empty: self.require_empty,
+            sparse_extract: if self.sparse {
+                SparseExtractPolicy::PunchZeroRuns
+            } else {
+                SparseExtractPolicy::SparseEntriesOnly
+            },
             verbose,
             log_label: log_label.to_owned(),
             progress_bytes: None,
             progress_entries: None,
         }
     }
+}
+
+/// Parse `--sparse-min-hole <SIZE>` (`>= 4K`).
+pub fn parse_sparse_min_hole(s: &str) -> Result<u64, String> {
+    parse_size_arg(s, "sparse min hole", MIN_CONFIGURABLE_SPARSE_HOLE, u64::MAX)
+}
+
+/// Validate and construct [`SparseOptions`] from CLI create flags.
+pub fn resolve_sparse_options(
+    sparse: bool,
+    zero_as_sparse: bool,
+    min_hole: Option<u64>,
+) -> Result<SparseOptions, CliError> {
+    if min_hole.is_some() && !sparse && !zero_as_sparse {
+        return Err(CliError::usage(
+            "--sparse-min-hole requires --sparse or --zero-as-sparse",
+        ));
+    }
+    let mode = if zero_as_sparse {
+        SparseDetectMode::ZeroScan
+    } else if sparse {
+        SparseDetectMode::SeekHole
+    } else {
+        SparseDetectMode::Disabled
+    };
+    Ok(SparseOptions {
+        mode,
+        min_hole_size: min_hole.unwrap_or(DEFAULT_MIN_SPARSE_HOLE),
+    })
 }
 
 /// Shared `--progress <auto|always|never>` CLI flag enum.

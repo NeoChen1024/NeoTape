@@ -12,6 +12,9 @@ use neotape_core::plan::{MAX_RDEV_COMPONENT, PlanDeviceNumber, PlanKind, PlanTim
 use thiserror::Error;
 
 use crate::pax_codec::{PaxEntryMeta, TAR_BLOCK_SIZE};
+use crate::sparse::{
+    MAX_SPARSE_MAP_BYTES, SparseSegment, parse_gnu_sparse_1_0_map, parse_sparse_map_segment_count,
+};
 
 /// Hard upper bound on a single PAX `'x'` or `'g'` extended header payload (16 MiB).
 pub const MAX_PAX_EXT_HEADER_SIZE: usize = 16 * 1024 * 1024;
@@ -56,6 +59,15 @@ pub trait PaxDecodeSink {
     /// Called after all `meta.size` payload bytes of the active regular file have been delivered.
     fn end_file(&mut self) -> Result<(), String>;
 
+    /// Seek the currently active regular file to logical byte `offset` (used by `GNU.sparse` 1.0).
+    fn seek_file_to(&mut self, _offset: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Mark the currently active regular file as originating from a `GNU.sparse` 1.0 entry so
+    /// the sink ensures its logical size is extended sparsely to `meta.size` at `end_file`.
+    fn mark_active_file_sparse(&mut self) {}
+
     /// Called in salvage mode when a corrupt/desynced tar block is skipped while resyncing to
     /// the next valid 512-byte header.
     fn on_salvage_warning(&mut self, _msg: &str) {}
@@ -72,6 +84,10 @@ struct PaxOverrides {
     gid: Option<u32>,
     uname: Option<Vec<u8>>,
     gname: Option<Vec<u8>>,
+    sparse_major: Option<u32>,
+    sparse_minor: Option<u32>,
+    sparse_name: Option<Vec<u8>>,
+    sparse_realsize: Option<u64>,
 }
 
 impl PaxOverrides {
@@ -100,6 +116,25 @@ impl PaxOverrides {
         if let Some(ref v) = other.gname {
             self.gname = Some(v.clone());
         }
+        if let Some(v) = other.sparse_major {
+            self.sparse_major = Some(v);
+        }
+        if let Some(v) = other.sparse_minor {
+            self.sparse_minor = Some(v);
+        }
+        if let Some(ref v) = other.sparse_name {
+            self.sparse_name = Some(v.clone());
+        }
+        if let Some(v) = other.sparse_realsize {
+            self.sparse_realsize = Some(v);
+        }
+    }
+
+    fn has_any_sparse(&self) -> bool {
+        self.sparse_major.is_some()
+            || self.sparse_minor.is_some()
+            || self.sparse_name.is_some()
+            || self.sparse_realsize.is_some()
     }
 }
 
@@ -116,6 +151,22 @@ enum DecoderState {
     },
     FileData {
         remaining: u64,
+        pad_remaining: usize,
+    },
+    /// Reading 512-byte-aligned blocks of a `GNU.sparse` 1.0 ASCII map before opening the file.
+    SparseMap {
+        meta: Box<PaxEntryMeta>,
+        encoded_remaining: u64,
+        pad_remaining: usize,
+        buf: Vec<u8>,
+        expected_lines: Option<usize>,
+        lines_seen: usize,
+    },
+    /// Streaming validated non-zero data segments of a `GNU.sparse` 1.0 regular file.
+    SparseData {
+        segments: Vec<SparseSegment>,
+        seg_index: usize,
+        seg_offset_written: u64,
         pad_remaining: usize,
     },
     Padding {
@@ -141,6 +192,9 @@ pub enum SalvageGapOutcome {
     /// Gap lies strictly inside the active regular file; caller should seek forward by
     /// `missing_bytes` (leaving a zero-filled hole) and keep streaming the file's tail.
     SeekActiveFile { missing_bytes: u64 },
+    /// Gap lies inside a `GNU.sparse` 1.0 regular file; caller should seek the open file to
+    /// exact logical byte `offset` and keep streaming remaining segment data.
+    SeekActiveFileTo { offset: u64, missing_bytes: u64 },
     /// Gap covers the remainder of the active regular file (and at most its 512-byte padding);
     /// caller should zero-extend the file to its declared size and finalize it.
     FinishActiveFile {
@@ -177,6 +231,29 @@ impl fmt::Debug for DecoderState {
             } => f
                 .debug_struct("FileData")
                 .field("remaining", remaining)
+                .field("pad_remaining", pad_remaining)
+                .finish(),
+            Self::SparseMap {
+                encoded_remaining,
+                pad_remaining,
+                lines_seen,
+                ..
+            } => f
+                .debug_struct("SparseMap")
+                .field("encoded_remaining", encoded_remaining)
+                .field("pad_remaining", pad_remaining)
+                .field("lines_seen", lines_seen)
+                .finish(),
+            Self::SparseData {
+                segments,
+                seg_index,
+                seg_offset_written,
+                pad_remaining,
+            } => f
+                .debug_struct("SparseData")
+                .field("segments", &segments.len())
+                .field("seg_index", seg_index)
+                .field("seg_offset_written", seg_offset_written)
                 .field("pad_remaining", pad_remaining)
                 .finish(),
             Self::Padding { remaining } => f
@@ -307,6 +384,7 @@ impl PaxStreamDecoder {
                     SalvageGapOutcome::EnteredResync
                 }
             }
+            DecoderState::SparseData { .. } => self.handle_salvage_gap_sparse_data(missing),
             DecoderState::Padding { remaining } => {
                 let rem_u64 = u64::try_from(*remaining).expect("usize fits in u64");
                 match missing.cmp(&rem_u64) {
@@ -329,11 +407,68 @@ impl PaxStreamDecoder {
             }
             DecoderState::Header { .. }
             | DecoderState::PaxPayload { .. }
+            | DecoderState::SparseMap { .. }
             | DecoderState::Resyncing { .. } => {
                 self.enter_salvage_resync();
                 SalvageGapOutcome::EnteredResync
             }
             DecoderState::EndOfArchive { .. } => unreachable!("handled above"),
+        }
+    }
+
+    fn handle_salvage_gap_sparse_data(&mut self, missing: u64) -> SalvageGapOutcome {
+        let DecoderState::SparseData {
+            segments,
+            seg_index,
+            seg_offset_written,
+            pad_remaining,
+        } = &mut self.state
+        else {
+            unreachable!("guarded by caller");
+        };
+        let mut rem_data = segments[*seg_index].len - *seg_offset_written;
+        for seg in &segments[*seg_index + 1..] {
+            rem_data = rem_data.saturating_add(seg.len);
+        }
+        if missing < rem_data {
+            let mut skip = missing;
+            while skip > 0 {
+                let cur_rem = segments[*seg_index].len - *seg_offset_written;
+                if skip < cur_rem {
+                    *seg_offset_written += skip;
+                    skip = 0;
+                } else {
+                    skip -= cur_rem;
+                    *seg_index += 1;
+                    *seg_offset_written = 0;
+                }
+            }
+            let target_offset = segments[*seg_index].offset + *seg_offset_written;
+            return SalvageGapOutcome::SeekActiveFileTo {
+                offset: target_offset,
+                missing_bytes: missing,
+            };
+        }
+        let total_left =
+            rem_data.saturating_add(u64::try_from(*pad_remaining).expect("usize fits in u64"));
+        if missing <= total_left {
+            let pad_consumed = usize::try_from(missing - rem_data).expect("<= pad_remaining");
+            let new_pad = *pad_remaining - pad_consumed;
+            self.state = if new_pad > 0 {
+                DecoderState::Padding { remaining: new_pad }
+            } else {
+                DecoderState::Header {
+                    buf: [0u8; TAR_BLOCK_SIZE],
+                    filled: 0,
+                }
+            };
+            SalvageGapOutcome::FinishActiveFile {
+                missing_file_bytes: rem_data,
+                total_missing: missing,
+            }
+        } else {
+            self.enter_salvage_resync();
+            SalvageGapOutcome::EnteredResync
         }
     }
 
@@ -361,30 +496,8 @@ impl PaxStreamDecoder {
                         self.handle_header_or_resync(&block, sink)?;
                     }
                 }
-                DecoderState::Resyncing {
-                    buf,
-                    filled,
-                    skipped_blocks,
-                } => {
-                    let take = (TAR_BLOCK_SIZE - *filled).min(input.len());
-                    buf[*filled..*filled + take].copy_from_slice(&input[..take]);
-                    *filled += take;
-                    input = &input[take..];
-                    if *filled == TAR_BLOCK_SIZE {
-                        let block = *buf;
-                        if is_valid_resync_header(&block) {
-                            let skipped = *skipped_blocks;
-                            if skipped > 0 {
-                                sink.on_salvage_warning(&format!(
-                                    "salvage resynced after skipping {skipped} non-header 512-byte blocks"
-                                ));
-                            }
-                            self.handle_header_or_resync(&block, sink)?;
-                        } else {
-                            *filled = 0;
-                            *skipped_blocks += 1;
-                        }
-                    }
+                DecoderState::Resyncing { .. } => {
+                    input = self.feed_resyncing(input, sink)?;
                 }
                 DecoderState::PaxPayload {
                     is_global,
@@ -417,6 +530,12 @@ impl PaxStreamDecoder {
                         let pad = *pad_remaining;
                         self.finish_file_data(pad, sink)?;
                     }
+                }
+                DecoderState::SparseMap { .. } => {
+                    input = self.feed_sparse_map(input, sink)?;
+                }
+                DecoderState::SparseData { .. } => {
+                    input = self.feed_sparse_data(input, sink)?;
                 }
                 DecoderState::Padding { remaining } => {
                     let take = (*remaining).min(input.len());
@@ -474,6 +593,41 @@ impl PaxStreamDecoder {
         }
     }
 
+    fn feed_resyncing<'a>(
+        &mut self,
+        input: &'a [u8],
+        sink: &mut dyn PaxDecodeSink,
+    ) -> Result<&'a [u8], PaxDecodeError> {
+        let DecoderState::Resyncing {
+            buf,
+            filled,
+            skipped_blocks,
+        } = &mut self.state
+        else {
+            unreachable!("guarded by caller");
+        };
+        let take = (TAR_BLOCK_SIZE - *filled).min(input.len());
+        buf[*filled..*filled + take].copy_from_slice(&input[..take]);
+        *filled += take;
+        let rest = &input[take..];
+        if *filled == TAR_BLOCK_SIZE {
+            let block = *buf;
+            if is_valid_resync_header(&block) {
+                let skipped = *skipped_blocks;
+                if skipped > 0 {
+                    sink.on_salvage_warning(&format!(
+                        "salvage resynced after skipping {skipped} non-header 512-byte blocks"
+                    ));
+                }
+                self.handle_header_or_resync(&block, sink)?;
+            } else {
+                *filled = 0;
+                *skipped_blocks += 1;
+            }
+        }
+        Ok(rest)
+    }
+
     fn finish_file_data(
         &mut self,
         pad: usize,
@@ -489,6 +643,153 @@ impl PaxStreamDecoder {
             }
         };
         Ok(())
+    }
+
+    fn feed_sparse_map<'a>(
+        &mut self,
+        input: &'a [u8],
+        sink: &mut dyn PaxDecodeSink,
+    ) -> Result<&'a [u8], PaxDecodeError> {
+        let DecoderState::SparseMap {
+            meta,
+            encoded_remaining,
+            pad_remaining,
+            buf,
+            expected_lines,
+            lines_seen,
+        } = &mut self.state
+        else {
+            unreachable!("guarded by caller");
+        };
+
+        let rem_in_block = TAR_BLOCK_SIZE - (buf.len() % TAR_BLOCK_SIZE);
+        let max_take = rem_in_block
+            .min(usize::try_from(*encoded_remaining).unwrap_or(usize::MAX))
+            .min(input.len());
+        if buf.len().saturating_add(max_take) > MAX_SPARSE_MAP_BYTES {
+            return self.handle_sparse_map_error(
+                format!("GNU.sparse 1.0 map exceeds maximum {MAX_SPARSE_MAP_BYTES} bytes"),
+                sink,
+                &input[max_take..],
+            );
+        }
+
+        let old_len = buf.len();
+        buf.extend_from_slice(&input[..max_take]);
+        *encoded_remaining -= u64::try_from(max_take).expect("usize fits in u64");
+        let rest = &input[max_take..];
+        *lines_seen += buf[old_len..].split(|&b| b == b'\n').count() - 1;
+
+        if expected_lines.is_none() {
+            match parse_sparse_map_segment_count(buf) {
+                Ok(Some(count)) => {
+                    *expected_lines = Some(1 + count * 2);
+                }
+                Ok(None) => {}
+                Err(msg) => return self.handle_sparse_map_error(msg, sink, rest),
+            }
+        }
+
+        if buf.len().is_multiple_of(TAR_BLOCK_SIZE) {
+            if expected_lines.is_some_and(|exp| *lines_seen >= exp) {
+                let map_buf = std::mem::take(buf);
+                let data_rem = *encoded_remaining;
+                let pad = *pad_remaining;
+                let realsize = meta.size;
+                let segments = match parse_gnu_sparse_1_0_map(&map_buf, realsize, data_rem) {
+                    Ok(segs) => segs,
+                    Err(msg) => return self.handle_sparse_map_error(msg, sink, rest),
+                };
+                let entry_meta = match std::mem::replace(
+                    &mut self.state,
+                    DecoderState::Header {
+                        buf: [0u8; TAR_BLOCK_SIZE],
+                        filled: 0,
+                    },
+                ) {
+                    DecoderState::SparseMap { meta, .. } => *meta,
+                    _ => unreachable!("checked"),
+                };
+                sink.begin_entry(entry_meta).map_err(PaxDecodeError::Sink)?;
+                sink.mark_active_file_sparse();
+                if segments.is_empty() {
+                    self.finish_file_data(pad, sink)?;
+                } else {
+                    self.state = DecoderState::SparseData {
+                        segments,
+                        seg_index: 0,
+                        seg_offset_written: 0,
+                        pad_remaining: pad,
+                    };
+                }
+            } else if *encoded_remaining == 0 {
+                return self.handle_sparse_map_error(
+                    "truncated GNU.sparse 1.0 map before segment list completed".to_owned(),
+                    sink,
+                    rest,
+                );
+            }
+        } else if *encoded_remaining == 0 {
+            return self.handle_sparse_map_error(
+                "truncated GNU.sparse 1.0 map block".to_owned(),
+                sink,
+                rest,
+            );
+        }
+        Ok(rest)
+    }
+
+    fn handle_sparse_map_error<'a>(
+        &mut self,
+        msg: String,
+        sink: &mut dyn PaxDecodeSink,
+        rest: &'a [u8],
+    ) -> Result<&'a [u8], PaxDecodeError> {
+        if self.salvage {
+            sink.on_salvage_warning(&format!(
+                "salvage skipped corrupt GNU.sparse 1.0 map ({msg}); scanning for next valid header"
+            ));
+            self.enter_salvage_resync();
+            Ok(rest)
+        } else {
+            Err(PaxDecodeError::InvalidPaxHeader(msg))
+        }
+    }
+
+    fn feed_sparse_data<'a>(
+        &mut self,
+        input: &'a [u8],
+        sink: &mut dyn PaxDecodeSink,
+    ) -> Result<&'a [u8], PaxDecodeError> {
+        let DecoderState::SparseData {
+            segments,
+            seg_index,
+            seg_offset_written,
+            pad_remaining,
+        } = &mut self.state
+        else {
+            unreachable!("guarded by caller");
+        };
+        let seg = segments[*seg_index];
+        if *seg_offset_written == 0 {
+            sink.seek_file_to(seg.offset).map_err(PaxDecodeError::Sink)?;
+        }
+        let seg_rem = seg.len - *seg_offset_written;
+        let take_u64 = seg_rem.min(u64::try_from(input.len()).expect("fits u64"));
+        let take = usize::try_from(take_u64).expect("<= input.len()");
+        sink.write_file_data(&input[..take])
+            .map_err(PaxDecodeError::Sink)?;
+        *seg_offset_written += take_u64;
+        let rest = &input[take..];
+        if *seg_offset_written == seg.len {
+            *seg_index += 1;
+            *seg_offset_written = 0;
+            if *seg_index == segments.len() {
+                let pad = *pad_remaining;
+                self.finish_file_data(pad, sink)?;
+            }
+        }
+        Ok(rest)
     }
 
     fn handle_header_or_resync(
@@ -571,6 +872,12 @@ impl PaxStreamDecoder {
             DecoderState::FileData { .. } => Err(PaxDecodeError::UnexpectedEof(
                 "truncated regular file payload",
             )),
+            DecoderState::SparseMap { .. } => Err(PaxDecodeError::UnexpectedEof(
+                "truncated GNU.sparse 1.0 map",
+            )),
+            DecoderState::SparseData { .. } => Err(PaxDecodeError::UnexpectedEof(
+                "truncated GNU.sparse 1.0 file payload",
+            )),
             DecoderState::Padding { .. } => Err(PaxDecodeError::UnexpectedEof(
                 "truncated 512-byte block padding",
             )),
@@ -643,23 +950,26 @@ impl PaxStreamDecoder {
             ov.merge_from(&per_entry);
         }
 
+        let is_sparse = ov.has_any_sparse();
+        let encoded_size = ov.size.unwrap_or(ustar_size);
         let meta = build_entry_meta(blk, is_posix_ustar, kind, ustar_size, ov)?;
-        // If salvage resync landed directly on a bare USTAR header whose fields show signs of
-        // PAX-override truncation (100-byte full name/linkname or 0-byte regular file that may
-        // represent a >8 GiB PAX size), warn with the entry name while avoiding false positives
-        // on normal short-name integer-second entries that never had a PAX 'x' header.
-        if self.after_salvage_resync {
-            self.after_salvage_resync = false;
-            let ustar_name_full = c_bytes(&blk[0..100]).len() == 100;
-            let ustar_link_full = matches!(kind, PlanKind::Hardlink | PlanKind::Symlink)
-                && c_bytes(&blk[157..257]).len() == 100;
-            let possible_large_file = kind == PlanKind::Regular && ustar_size == 0;
-            if ustar_name_full || ustar_link_full || possible_large_file {
-                sink.on_salvage_warning(&format!(
-                    "salvage recovered '{}' directly after gap without a preceding PAX extended header; long path, link target, or >8 GiB size may be truncated",
-                    escape_bytes_for_diagnostic(&meta.path)
-                ));
+        self.maybe_warn_truncated_bare_ustar(blk, kind, ustar_size, &meta.path, sink);
+        if is_sparse {
+            let min_map = u64::try_from(TAR_BLOCK_SIZE).expect("512 fits u64");
+            if encoded_size < min_map {
+                return Err(PaxDecodeError::InvalidPaxHeader(format!(
+                    "GNU.sparse 1.0 encoded payload size {encoded_size} is smaller than 512-byte map"
+                )));
             }
+            self.state = DecoderState::SparseMap {
+                meta: Box::new(meta),
+                encoded_remaining: encoded_size,
+                pad_remaining: pad_to_block(encoded_size),
+                buf: Vec::with_capacity(TAR_BLOCK_SIZE),
+                expected_lines: None,
+                lines_seen: 0,
+            };
+            return Ok(());
         }
         let file_size = meta.size;
         sink.begin_entry(meta).map_err(PaxDecodeError::Sink)?;
@@ -685,6 +995,52 @@ impl PaxStreamDecoder {
         }
         Ok(())
     }
+
+    fn maybe_warn_truncated_bare_ustar(
+        &mut self,
+        blk: &[u8; TAR_BLOCK_SIZE],
+        kind: PlanKind,
+        ustar_size: u64,
+        path: &[u8],
+        sink: &mut dyn PaxDecodeSink,
+    ) {
+        if !self.after_salvage_resync {
+            return;
+        }
+        self.after_salvage_resync = false;
+        let ustar_name_full = c_bytes(&blk[0..100]).len() == 100;
+        let ustar_link_full = matches!(kind, PlanKind::Hardlink | PlanKind::Symlink)
+            && c_bytes(&blk[157..257]).len() == 100;
+        let possible_large_file = kind == PlanKind::Regular && ustar_size == 0;
+        if ustar_name_full || ustar_link_full || possible_large_file {
+            sink.on_salvage_warning(&format!(
+                "salvage recovered '{}' directly after gap without a preceding PAX extended header; long path, link target, or >8 GiB size may be truncated",
+                escape_bytes_for_diagnostic(path)
+            ));
+        }
+    }
+}
+
+fn validate_sparse_overrides(kind: PlanKind, ov: &PaxOverrides) -> Result<Option<u64>, PaxDecodeError> {
+    if !ov.has_any_sparse() {
+        return Ok(None);
+    }
+    if ov.sparse_major != Some(1) || ov.sparse_minor != Some(0) {
+        return Err(PaxDecodeError::InvalidPaxHeader(
+            "unsupported GNU.sparse version (only GNU.sparse 1.0 is supported)".to_owned(),
+        ));
+    }
+    if kind != PlanKind::Regular {
+        return Err(PaxDecodeError::InvalidPaxHeader(
+            "GNU.sparse 1.0 is only valid for regular files".to_owned(),
+        ));
+    }
+    let Some(realsize) = ov.sparse_realsize else {
+        return Err(PaxDecodeError::InvalidPaxHeader(
+            "GNU.sparse 1.0 entry missing GNU.sparse.realsize".to_owned(),
+        ));
+    };
+    Ok(Some(realsize))
 }
 
 fn build_entry_meta(
@@ -694,7 +1050,9 @@ fn build_entry_meta(
     ustar_size: u64,
     ov: PaxOverrides,
 ) -> Result<PaxEntryMeta, PaxDecodeError> {
-    let path = if let Some(p) = ov.path {
+    let sparse_realsize = validate_sparse_overrides(kind, &ov)?;
+
+    let path = if let Some(p) = ov.sparse_name.or(ov.path) {
         p
     } else {
         let name = c_bytes(&blk[0..100]);
@@ -733,7 +1091,7 @@ fn build_entry_meta(
         None => parse_octal_u32(&blk[116..124], "gid")?,
     };
 
-    let size = ov.size.unwrap_or(ustar_size);
+    let size = sparse_realsize.unwrap_or_else(|| ov.size.unwrap_or(ustar_size));
     if kind != PlanKind::Regular && size != 0 {
         return Err(PaxDecodeError::NonRegularHasSize(size));
     }
@@ -998,16 +1356,62 @@ fn apply_pax_keyword(
             })?;
             ov.mtime = Some(parse_pax_mtime(s)?);
         }
-        k if k.starts_with(b"GNU.sparse.") => {
-            // Reject GNU sparse PAX entries instead of silently extracting truncated/renamed
-            // `GNUSparseFile.*` placeholders.
-            return Err(PaxDecodeError::InvalidPaxHeader(
-                "GNU sparse PAX files are not supported".to_owned(),
-            ));
-        }
+        k if k.starts_with(b"GNU.sparse.") => apply_sparse_pax_keyword(ov, k, val)?,
         _ => {
             // Per POSIX.1-2001, `hdrcharset` (paths/names are always opaque bytes) and any
             // unrecognized PAX extended header keywords are ignored.
+        }
+    }
+    Ok(())
+}
+
+fn apply_sparse_pax_keyword(
+    ov: &mut PaxOverrides,
+    key: &[u8],
+    val: &[u8],
+) -> Result<(), PaxDecodeError> {
+    match key {
+        b"GNU.sparse.major" => {
+            let s = std::str::from_utf8(val).map_err(|_| {
+                PaxDecodeError::InvalidPaxHeader("non-UTF-8 GNU.sparse.major".to_owned())
+            })?;
+            let n = s.parse::<u32>().map_err(|_| {
+                PaxDecodeError::InvalidPaxHeader(format!("invalid GNU.sparse.major '{s}'"))
+            })?;
+            ov.sparse_major = Some(n);
+        }
+        b"GNU.sparse.minor" => {
+            let s = std::str::from_utf8(val).map_err(|_| {
+                PaxDecodeError::InvalidPaxHeader("non-UTF-8 GNU.sparse.minor".to_owned())
+            })?;
+            let n = s.parse::<u32>().map_err(|_| {
+                PaxDecodeError::InvalidPaxHeader(format!("invalid GNU.sparse.minor '{s}'"))
+            })?;
+            ov.sparse_minor = Some(n);
+        }
+        b"GNU.sparse.name" => {
+            if val.is_empty() || val.contains(&0) {
+                return Err(PaxDecodeError::InvalidPaxHeader(
+                    "GNU.sparse.name must be non-empty and NUL-free".to_owned(),
+                ));
+            }
+            ov.sparse_name = Some(val.to_vec());
+        }
+        b"GNU.sparse.realsize" => {
+            let s = std::str::from_utf8(val).map_err(|_| {
+                PaxDecodeError::InvalidPaxHeader("non-UTF-8 GNU.sparse.realsize".to_owned())
+            })?;
+            let n = s.parse::<u64>().map_err(|_| {
+                PaxDecodeError::InvalidPaxHeader(format!("invalid GNU.sparse.realsize '{s}'"))
+            })?;
+            ov.sparse_realsize = Some(n);
+        }
+        _ => {
+            // Reject unsupported GNU sparse 0.0 / 0.1 keywords instead of silently extracting
+            // truncated/renamed `GNUSparseFile.*` placeholders.
+            return Err(PaxDecodeError::InvalidPaxHeader(
+                "unsupported GNU sparse PAX format (only GNU.sparse 1.0 is supported)".to_owned(),
+            ));
         }
     }
     Ok(())
@@ -1101,30 +1505,49 @@ mod tests {
     #[derive(Default)]
     struct CollectSink {
         entries: Vec<(PaxEntryMeta, Vec<u8>)>,
-        active: Option<(PaxEntryMeta, Vec<u8>)>,
+        active: Option<(PaxEntryMeta, Vec<u8>, usize, bool)>,
         warnings: Vec<String>,
     }
 
     impl PaxDecodeSink for CollectSink {
         fn begin_entry(&mut self, meta: PaxEntryMeta) -> Result<(), String> {
             if meta.kind == PlanKind::Regular {
-                self.active = Some((meta, Vec::new()));
+                self.active = Some((meta, Vec::new(), 0, false));
             } else {
                 self.entries.push((meta, Vec::new()));
             }
             Ok(())
         }
         fn write_file_data(&mut self, data: &[u8]) -> Result<(), String> {
-            self.active
-                .as_mut()
-                .expect("active regular file")
-                .1
-                .extend_from_slice(data);
+            let (_, buf, pos, _) = self.active.as_mut().expect("active regular file");
+            let end = *pos + data.len();
+            if buf.len() < end {
+                buf.resize(end, 0);
+            }
+            buf[*pos..end].copy_from_slice(data);
+            *pos = end;
             Ok(())
         }
+        fn seek_file_to(&mut self, offset: u64) -> Result<(), String> {
+            let (_, buf, pos, _) = self.active.as_mut().expect("active regular file");
+            let off = usize::try_from(offset).expect("test offset fits usize");
+            if buf.len() < off {
+                buf.resize(off, 0);
+            }
+            *pos = off;
+            Ok(())
+        }
+        fn mark_active_file_sparse(&mut self) {
+            if let Some(active) = self.active.as_mut() {
+                active.3 = true;
+            }
+        }
         fn end_file(&mut self) -> Result<(), String> {
-            let done = self.active.take().expect("active regular file");
-            self.entries.push(done);
+            let (meta, mut buf, _, is_sparse) = self.active.take().expect("active regular file");
+            if is_sparse {
+                buf.resize(usize::try_from(meta.size).expect("test size fits usize"), 0);
+            }
+            self.entries.push((meta, buf));
             Ok(())
         }
         fn on_salvage_warning(&mut self, msg: &str) {
@@ -1250,10 +1673,9 @@ mod tests {
     fn rejects_gnu_sparse_ignores_gnu_prefix_bytes_and_stops_at_first_zero_block() {
         use crate::pax_codec::encode_pax_record;
 
-        // GNU.sparse.* PAX keywords must fail explicitly.
+        // Unsupported GNU sparse 0.0 / 0.1 PAX keywords (such as GNU.sparse.map) must fail explicitly.
         let mut sparse_payload = Vec::new();
-        sparse_payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.major", b"1"));
-        sparse_payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.minor", b"0"));
+        sparse_payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.map", b"0,4096"));
         assert!(matches!(
             parse_pax_records(&sparse_payload),
             Err(PaxDecodeError::InvalidPaxHeader(ref m)) if m.contains("sparse")
@@ -1428,5 +1850,91 @@ mod tests {
             "expected truncation warning for zero-size bare USTAR entry, got {:?}",
             sink_zero.warnings
         );
+    }
+
+    #[test]
+    fn decodes_gnu_sparse_1_0_1byte_multi_block_map_all_hole_and_salvage() {
+        use crate::pax_codec::{encode_sparse_entry_header, write_block_padding};
+        use crate::sparse::encode_gnu_sparse_1_0_map;
+
+        // Build an 80-segment sparse file (multi-block >512B map!) with non-512B segment lengths
+        // and an opaque non-UTF-8 pathname.
+        let realsize = 80 * 8192 + 5000u64;
+        let mut expected = vec![0u8; usize::try_from(realsize).unwrap()];
+        let mut segs = Vec::new();
+        let mut payload = Vec::new();
+        for i in 0..80u64 {
+            let off = i * 8192 + 123;
+            let len = 100 + (i % 37);
+            let fill = u8::try_from((i % 250) + 1).unwrap();
+            let s = usize::try_from(off).unwrap();
+            let l = usize::try_from(len).unwrap();
+            expected[s..s + l].fill(fill);
+            payload.extend_from_slice(&expected[s..s + l]);
+            segs.push(SparseSegment { offset: off, len });
+        }
+        let map = encode_gnu_sparse_1_0_map(&segs, realsize);
+        assert!(map.len() >= 1024, "expected multi-block sparse map");
+        let enc_size = u64::try_from(map.len() + payload.len()).unwrap();
+        let meta = PaxEntryMeta {
+            path: b"dir/sp_\xff_multi.bin".to_vec(),
+            kind: PlanKind::Regular,
+            mode: 0o640,
+            size: realsize,
+            mtime: Some(PlanTimestamp { sec: 1_700_000_000, nsec: 250_000_000 }),
+            uid: Some(1000),
+            uname: Vec::new(),
+            gid: Some(1000),
+            gname: Vec::new(),
+            link_target: None,
+            rdev: None,
+        };
+        let mut stream = encode_sparse_entry_header(&meta, enc_size).unwrap();
+        stream.extend_from_slice(&map);
+        stream.extend_from_slice(&payload);
+        write_block_padding(enc_size, &mut stream).unwrap();
+
+        // Add all-hole sparse file (128 KiB, 0 data segments) + trailing normal file.
+        let hole_meta = PaxEntryMeta {
+            path: b"all_hole.bin".to_vec(),
+            size: 128 * 1024,
+            ..meta.clone()
+        };
+        let hole_map = encode_gnu_sparse_1_0_map(&[], hole_meta.size);
+        stream.extend_from_slice(&encode_sparse_entry_header(&hole_meta, 512).unwrap());
+        stream.extend_from_slice(&hole_map);
+        let after_meta = PaxEntryMeta {
+            path: b"after.txt".to_vec(),
+            size: 4,
+            ..meta
+        };
+        write_entry_bytes(&after_meta, b"done", &mut stream).unwrap();
+        write_eoa_marker(&mut stream).unwrap();
+
+        // Feed 1 byte at a time.
+        let mut dec = PaxStreamDecoder::new();
+        let mut sink = CollectSink::default();
+        for b in &stream {
+            dec.feed(std::slice::from_ref(b), &mut sink).unwrap();
+        }
+        dec.finish().unwrap();
+        assert_eq!(sink.entries.len(), 3);
+        assert_eq!(sink.entries[0].0.path, b"dir/sp_\xff_multi.bin");
+        assert_eq!(sink.entries[0].1, expected);
+        assert_eq!(sink.entries[1].0.path, b"all_hole.bin");
+        assert_eq!(sink.entries[1].1, vec![0u8; 128 * 1024]);
+        assert_eq!(sink.entries[2].1, b"done");
+
+        // Corrupt map bytes in salvage mode must skip and still recover `after.txt`.
+        let mut bad = stream;
+        let hdr_len = encode_sparse_entry_header(&hole_meta, 512).unwrap().len();
+        bad[hdr_len..hdr_len + 16].copy_from_slice(b"NOT_A_SPARSE_MAP");
+        let mut bad_normal = PaxStreamDecoder::new();
+        assert!(bad_normal.feed(&bad, &mut CollectSink::default()).is_err());
+        let mut bad_salv = PaxStreamDecoder::with_salvage(true);
+        let mut salv_sink = CollectSink::default();
+        bad_salv.feed(&bad, &mut salv_sink).unwrap();
+        bad_salv.finish().unwrap();
+        assert!(salv_sink.entries.iter().any(|(m, d)| m.path == b"after.txt" && d == b"done"));
     }
 }

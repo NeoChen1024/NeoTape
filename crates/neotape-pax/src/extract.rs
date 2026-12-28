@@ -28,6 +28,7 @@ use crate::extract_sys::{
 };
 use crate::pax_codec::PaxEntryMeta;
 use crate::pax_decode::{PaxDecodeError, PaxDecodeSink, PaxStreamDecoder, SalvageGapOutcome};
+use crate::sparse::is_all_zero_bytes;
 
 /// Maximum simultaneously open directory fds inside [`remove_dir_tree_nofollow`] so deeply
 /// nested directory trees never hit `EMFILE` even under tight `RLIMIT_NOFILE`.
@@ -86,6 +87,17 @@ pub enum ExtractMode {
     Salvage,
 }
 
+/// Policy controlling zero-run sparse hole punching on dense regular files during extraction.
+/// (`GNU.sparse` 1.0 entries are always extracted sparsely regardless of this policy.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SparseExtractPolicy {
+    /// Only punch holes for `GNU.sparse` 1.0 entries; write dense regular files straight through.
+    #[default]
+    SparseEntriesOnly,
+    /// Also detect zero-filled runs in dense regular files and punch sparse holes (`-S/--sparse`).
+    PunchZeroRuns,
+}
+
 /// Configuration for [`PaxExtractor`].
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
@@ -94,6 +106,7 @@ pub struct ExtractOptions {
     pub device_policy: DevicePolicy,
     pub symlink_policy: SymlinkPolicy,
     pub overwrite_policy: OverwritePolicy,
+    pub sparse_extract: SparseExtractPolicy,
     pub numeric_owner: bool,
     /// When `false` (default), mode bits are masked to `0o1777` (preserving sticky bit while
     /// stripping `setuid`/`setgid`). When `true`, `0o7777` is restored.
@@ -114,6 +127,7 @@ impl Default for ExtractOptions {
             device_policy: DevicePolicy::SkipWithWarning,
             symlink_policy: SymlinkPolicy::AllowAll,
             overwrite_policy: OverwritePolicy::Overwrite,
+            sparse_extract: SparseExtractPolicy::SparseEntriesOnly,
             numeric_owner: false,
             preserve_special_bits: false,
             require_empty: false,
@@ -290,6 +304,8 @@ enum ActiveFile {
         file: File,
         meta: PaxEntryMeta,
         path_disp: String,
+        is_sparse_entry: bool,
+        pending_hole: u64,
     },
     Skipping,
 }
@@ -771,6 +787,8 @@ impl ExtractSink {
             file,
             meta,
             path_disp,
+            is_sparse_entry: false,
+            pending_hole: 0,
         });
         Ok(())
     }
@@ -1193,10 +1211,17 @@ impl PaxDecodeSink for ExtractSink {
         match active {
             ActiveFile::Skipping => Ok(()),
             ActiveFile::Writing {
-                file, path_disp, ..
+                file,
+                path_disp,
+                pending_hole,
+                ..
             } => {
-                file.write_all(data)
-                    .map_err(|e| format!("write '{path_disp}': {e}"))?;
+                if self.opts.sparse_extract == SparseExtractPolicy::PunchZeroRuns {
+                    write_with_sparse_hole_punching(file, pending_hole, data, path_disp)?;
+                } else {
+                    file.write_all(data)
+                        .map_err(|e| format!("write '{path_disp}': {e}"))?;
+                }
                 let n = u64::try_from(data.len()).expect("usize fits in u64");
                 self.summary.bytes_written = self.summary.bytes_written.saturating_add(n);
                 if let Some(ref c) = self.opts.progress_bytes {
@@ -1204,6 +1229,35 @@ impl PaxDecodeSink for ExtractSink {
                 }
                 Ok(())
             }
+        }
+    }
+
+    fn seek_file_to(&mut self, offset: u64) -> Result<(), String> {
+        let Some(active) = self.active_file.as_mut() else {
+            return Err("internal error: seek_file_to without active file".to_owned());
+        };
+        match active {
+            ActiveFile::Skipping => Ok(()),
+            ActiveFile::Writing {
+                file,
+                path_disp,
+                pending_hole,
+                ..
+            } => {
+                *pending_hole = 0;
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|e| format!("seek '{path_disp}' to {offset}: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn mark_active_file_sparse(&mut self) {
+        if let Some(ActiveFile::Writing {
+            is_sparse_entry, ..
+        }) = self.active_file.as_mut()
+        {
+            *is_sparse_entry = true;
         }
     }
 
@@ -1217,7 +1271,17 @@ impl PaxDecodeSink for ExtractSink {
                 mut file,
                 meta,
                 path_disp,
+                is_sparse_entry,
+                pending_hole,
             } => {
+                if (is_sparse_entry || pending_hole > 0)
+                    && let Err(e) = file.set_len(meta.size)
+                {
+                    if is_fatal_io_error(&e) {
+                        return Err(format!("extend '{path_disp}': {e}"));
+                    }
+                    self.record_entry_error(&format!("extend '{path_disp}': {e}"));
+                }
                 if let Err(e) = file.flush() {
                     return Err(format!("flush '{path_disp}': {e}"));
                 }
@@ -1448,6 +1512,12 @@ impl PaxExtractor {
             SalvageGapOutcome::SeekActiveFile { missing_bytes } => {
                 self.apply_salvage_file_hole(missing_bytes);
             }
+            SalvageGapOutcome::SeekActiveFileTo {
+                offset,
+                missing_bytes,
+            } => {
+                self.apply_salvage_file_seek_to(offset, missing_bytes);
+            }
             SalvageGapOutcome::FinishActiveFile {
                 missing_file_bytes,
                 total_missing,
@@ -1481,10 +1551,15 @@ impl PaxExtractor {
     fn apply_salvage_file_hole(&mut self, missing_bytes: u64) {
         let seek_outcome = match self.sink.active_file.as_mut() {
             Some(ActiveFile::Writing {
-                file, path_disp, ..
+                file,
+                path_disp,
+                pending_hole,
+                ..
             }) => {
-                let offset = i64::try_from(missing_bytes).expect("checked in decoder");
-                Some((path_disp.clone(), file.seek(SeekFrom::Current(offset))))
+                let total_skip = pending_hole.saturating_add(missing_bytes);
+                *pending_hole = 0;
+                let res = seek_forward_u64(file, total_skip);
+                Some((path_disp.clone(), res))
             }
             Some(ActiveFile::Skipping) => {
                 self.sink.warn(&format!(
@@ -1499,8 +1574,48 @@ impl PaxExtractor {
         };
         if let Some((path, res)) = seek_outcome {
             match res {
-                Ok(_) => self.sink.warn(&format!(
+                Ok(()) => self.sink.warn(&format!(
                     "salvage gap of {missing_bytes} bytes inside '{path}' (left sparse zero-filled hole; preserved remaining file data)"
+                )),
+                Err(e) => {
+                    let _ = self.sink.active_file.take();
+                    if is_fatal_io_error(&e) {
+                        self.fatal_error = Some(format!("seek '{path}': {e}"));
+                    } else {
+                        self.sink.record_entry_error(&format!("seek '{path}': {e}"));
+                        self.decoder.enter_salvage_resync();
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_salvage_file_seek_to(&mut self, offset: u64, missing_bytes: u64) {
+        let seek_outcome = match self.sink.active_file.as_mut() {
+            Some(ActiveFile::Writing {
+                file,
+                path_disp,
+                pending_hole,
+                ..
+            }) => {
+                *pending_hole = 0;
+                Some((path_disp.clone(), file.seek(SeekFrom::Start(offset))))
+            }
+            Some(ActiveFile::Skipping) => {
+                self.sink.warn(&format!(
+                    "salvage gap of {missing_bytes} bytes inside skipped sparse file; preserved stream alignment"
+                ));
+                return;
+            }
+            None => {
+                self.decoder.enter_salvage_resync();
+                return;
+            }
+        };
+        if let Some((path, res)) = seek_outcome {
+            match res {
+                Ok(_) => self.sink.warn(&format!(
+                    "salvage gap of {missing_bytes} bytes inside sparse file '{path}' (left sparse zero-filled hole; preserved remaining segments)"
                 )),
                 Err(e) => {
                     let _ = self.sink.active_file.take();
@@ -1526,6 +1641,7 @@ impl PaxExtractor {
                 file,
                 meta,
                 path_disp,
+                ..
             }) => Some((path_disp.clone(), file.set_len(meta.size))),
             Some(ActiveFile::Skipping) => {
                 let _ = self.sink.active_file.take();
@@ -1609,6 +1725,50 @@ impl Drop for PaxExtractor {
             self.finalized = true;
         }
     }
+}
+
+fn seek_forward_u64(file: &mut File, mut delta: u64) -> io::Result<()> {
+    while delta > 0 {
+        let step = delta.min(i64::MAX.cast_unsigned());
+        file.seek(SeekFrom::Current(i64::try_from(step).expect("<= i64::MAX")))?;
+        delta -= step;
+    }
+    Ok(())
+}
+
+fn flush_pending_hole(file: &mut File, pending_hole: &mut u64, path_disp: &str) -> Result<(), String> {
+    const SMALL_ZEROS: [u8; 4096] = [0u8; 4096];
+    let hole = *pending_hole;
+    if hole == 0 {
+        return Ok(());
+    }
+    *pending_hole = 0;
+    if hole < 4096 {
+        let n = usize::try_from(hole).expect("< 4096 fits usize");
+        file.write_all(&SMALL_ZEROS[..n])
+            .map_err(|e| format!("write '{path_disp}': {e}"))?;
+    } else {
+        seek_forward_u64(file, hole).map_err(|e| format!("seek '{path_disp}': {e}"))?;
+    }
+    Ok(())
+}
+
+fn write_with_sparse_hole_punching(
+    file: &mut File,
+    pending_hole: &mut u64,
+    data: &[u8],
+    path_disp: &str,
+) -> Result<(), String> {
+    for chunk in data.chunks(4096) {
+        if is_all_zero_bytes(chunk) {
+            *pending_hole = pending_hole.saturating_add(u64::try_from(chunk.len()).expect("fits"));
+        } else {
+            flush_pending_hole(file, pending_hole, path_disp)?;
+            file.write_all(chunk)
+                .map_err(|e| format!("write '{path_disp}': {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 trait OsStrBytesExt {
@@ -2339,5 +2499,105 @@ mod tests {
         assert_eq!(sum_u.errors, 0);
         assert_eq!(sum_u.skipped_entries, 1);
         assert_eq!(fs::read(dst_unsafe.join("good.txt")).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn extracts_gnu_sparse_1_0_sparsely_punches_dense_zeros_and_handles_salvage_gap() {
+        use crate::pax_codec::{encode_sparse_entry_header, write_block_padding};
+        use crate::sparse::{SparseSegment, encode_gnu_sparse_1_0_map};
+
+        let tmp = TempDir::new().unwrap();
+        let realsize = 1024 * 1024u64;
+        let segs = [
+            SparseSegment { offset: 0, len: 4096 },
+            SparseSegment { offset: 256 * 1024, len: 8192 },
+            SparseSegment { offset: 768 * 1024, len: 4096 },
+        ];
+        let map = encode_gnu_sparse_1_0_map(&segs, realsize);
+        let data0 = vec![0x11u8; 4096];
+        let data1 = vec![0x22u8; 8192];
+        let data2 = vec![0x33u8; 4096];
+        let enc_size = u64::try_from(map.len() + 16_384).unwrap();
+        let mut sp_stream = encode_sparse_entry_header(
+            &make_meta(b"sp.bin", PlanKind::Regular, 0o640, realsize),
+            enc_size,
+        )
+        .unwrap();
+        let data_start = sp_stream.len() + map.len();
+        sp_stream.extend_from_slice(&map);
+        sp_stream.extend_from_slice(&data0);
+        sp_stream.extend_from_slice(&data1);
+        sp_stream.extend_from_slice(&data2);
+        write_block_padding(enc_size, &mut sp_stream).unwrap();
+        write_entry_bytes(&make_meta(b"next.txt", PlanKind::Regular, 0o644, 2), b"ok", &mut sp_stream)
+            .unwrap();
+        write_eoa_marker(&mut sp_stream).unwrap();
+
+        // 1. Clean GNU.sparse 1.0 extraction produces exact logical bytes and sparse blocks.
+        let dst1 = tmp.path().join("sp1");
+        let mut ext1 = PaxExtractor::open(&dst1, ExtractOptions::default()).unwrap();
+        ext1.write_all(&sp_stream).unwrap();
+        ext1.finish(false).unwrap();
+        let got = fs::read(dst1.join("sp.bin")).unwrap();
+        assert_eq!(got.len(), usize::try_from(realsize).unwrap());
+        assert_eq!(&got[..4096], &data0[..]);
+        assert!(got[4096..256 * 1024].iter().all(|&b| b == 0));
+        assert_eq!(&got[256 * 1024..264 * 1024], &data1[..]);
+        assert_eq!(&got[768 * 1024..772 * 1024], &data2[..]);
+        let md = fs::symlink_metadata(dst1.join("sp.bin")).unwrap();
+        assert!(md.blocks() * 512 < realsize);
+
+        // 2. Salvage gap spanning seg0->seg1 boundary preserves seg1 tail, seg2, and next.txt!
+        let dst2 = tmp.path().join("sp_salv");
+        let mut ext2 = PaxExtractor::open(
+            &dst2,
+            ExtractOptions {
+                mode: ExtractMode::Salvage,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        let cut = data_start + 2048; // mid-seg0
+        let gap = 4096usize; // drops rest of seg0 (2048) + first 2048 of seg1
+        ext2.write_all(&sp_stream[..cut]).unwrap();
+        ext2.notify_salvage_gap(Some(gap as u64));
+        ext2.write_all(&sp_stream[cut + gap..]).unwrap();
+        let sum2 = ext2.finish(false).unwrap();
+        assert_eq!(sum2.errors, 0);
+        let got2 = fs::read(dst2.join("sp.bin")).unwrap();
+        assert_eq!(got2.len(), usize::try_from(realsize).unwrap());
+        assert!(got2[..2048].iter().all(|&b| b == 0x11));
+        assert!(got2[2048..258 * 1024].iter().all(|&b| b == 0));
+        assert!(got2[258 * 1024..264 * 1024].iter().all(|&b| b == 0x22));
+        assert_eq!(&got2[768 * 1024..772 * 1024], &data2[..]);
+        assert_eq!(fs::read(dst2.join("next.txt")).unwrap(), b"ok");
+
+        // 3. Extract-side PunchZeroRuns turns a dense 1 MiB zero-filled file sparse across 3584B chunks.
+        let mut dense_buf = vec![0u8; 1024 * 1024];
+        dense_buf[0..4096].fill(0x7A);
+        dense_buf[512 * 1024..516 * 1024].fill(0x8B);
+        let mut dense_tar = Vec::new();
+        write_entry_bytes(
+            &make_meta(b"dense.bin", PlanKind::Regular, 0o644, 1024 * 1024),
+            &dense_buf,
+            &mut dense_tar,
+        )
+        .unwrap();
+        write_eoa_marker(&mut dense_tar).unwrap();
+        let dst3 = tmp.path().join("punch");
+        let mut ext3 = PaxExtractor::open(
+            &dst3,
+            ExtractOptions {
+                sparse_extract: SparseExtractPolicy::PunchZeroRuns,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        for chunk in dense_tar.chunks(3584) {
+            ext3.write_all(chunk).unwrap();
+        }
+        ext3.finish(false).unwrap();
+        assert_eq!(fs::read(dst3.join("dense.bin")).unwrap(), dense_buf);
+        assert!(fs::symlink_metadata(dst3.join("dense.bin")).unwrap().blocks() * 512 < 1024 * 1024);
     }
 }

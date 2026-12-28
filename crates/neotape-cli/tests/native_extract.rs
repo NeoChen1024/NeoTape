@@ -951,3 +951,209 @@ fn salvage_extract_dir_detects_missing_middle_volume() {
     }
     assert!(intact >= 8, "expected >= 8 intact files from vol1+vol3, got {intact}");
 }
+
+fn populate_sparse_cli_tree(src: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    fs::create_dir_all(src).unwrap();
+    let mut f_small = fs::File::create(src.join("os_small.bin")).unwrap();
+    f_small.write_all(&vec![0x1Au8; 4096]).unwrap();
+    f_small.seek(SeekFrom::Start(384 * 1024)).unwrap();
+    f_small.write_all(&vec![0x2Bu8; 4096]).unwrap();
+    f_small.set_len(512 * 1024).unwrap();
+
+    let mut f_large = fs::File::create(src.join("os_large.bin")).unwrap();
+    f_large.write_all(&vec![0x3Cu8; 8192]).unwrap();
+    f_large.seek(SeekFrom::Start(4 * 1024 * 1024)).unwrap();
+    f_large.write_all(&vec![0x4Du8; 8192]).unwrap();
+    f_large.set_len(5 * 1024 * 1024).unwrap();
+
+    let f_hole = fs::File::create(src.join("all_hole.bin")).unwrap();
+    f_hole.set_len(512 * 1024).unwrap();
+
+    let mut dense = vec![0u8; 512 * 1024];
+    dense[0..4096].fill(0x5E);
+    dense[448 * 1024..452 * 1024].fill(0x6F);
+    fs::write(src.join("dense_zeros.bin"), &dense).unwrap();
+}
+
+#[test]
+fn sparse_cli_mt_pax_zero_scan_and_extract_punching_and_usage_checks() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("sp_cli_src");
+    populate_sparse_cli_tree(&src);
+
+    let plan = tmp.path().join("sp.plan");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+            .args(["-C"])
+            .arg(&src)
+            .args(["--hash", "-o"])
+            .arg(&plan)
+            .args(["--progress=never", "."])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    // 1. mt-pax -p --strict --zero-as-sparse -j 4 packs 6.5 MiB into < 128 KiB and verifies BLAKE3.
+    let sp_pax = tmp.path().join("sparse.pax");
+    let out = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+        .args(["-p"])
+        .arg(&plan)
+        .args(["--strict", "--zero-as-sparse", "--sparse-min-hole", "64K", "-j", "4", "-f"])
+        .arg(&sp_pax)
+        .arg("--progress=never")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(fs::metadata(&sp_pax).unwrap().len() < 128 * 1024);
+
+    let ext_dst = tmp.path().join("sp_ext");
+    let ex = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+        .args(["--extract", "-f"])
+        .arg(&sp_pax)
+        .args(["-C"])
+        .arg(&ext_dst)
+        .arg("--progress=never")
+        .output()
+        .unwrap();
+    assert_eq!(ex.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ex.stderr));
+    for name in ["os_small.bin", "os_large.bin", "all_hole.bin", "dense_zeros.bin"] {
+        assert_eq!(fs::read(ext_dst.join(name)).unwrap(), fs::read(src.join(name)).unwrap());
+        let md = fs::symlink_metadata(ext_dst.join(name)).unwrap();
+        assert!(md.blocks() * 512 < md.size(), "{name} was not extracted sparsely");
+    }
+
+    // 2. Dense archive extracted with `mt-pax --extract -S` punches holes in `dense_zeros.bin`.
+    let dense_pax = tmp.path().join("dense.pax");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+            .args(["-C"])
+            .arg(&src)
+            .args(["-f"])
+            .arg(&dense_pax)
+            .args(["--progress=never", "dense_zeros.bin"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    let punch_dst = tmp.path().join("punch_ext");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_mt-pax"))
+            .args(["--extract", "-S", "-f"])
+            .arg(&dense_pax)
+            .args(["-C"])
+            .arg(&punch_dst)
+            .arg("--progress=never")
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        fs::read(punch_dst.join("dense_zeros.bin")).unwrap(),
+        fs::read(src.join("dense_zeros.bin")).unwrap()
+    );
+    assert!(
+        fs::symlink_metadata(punch_dst.join("dense_zeros.bin")).unwrap().blocks() * 512
+            < 512 * 1024
+    );
+
+    // 3. Usage errors must return exit 2.
+    for (bin, args) in [
+        (env!("CARGO_BIN_EXE_mt-pax"), vec!["--sparse-min-hole", "16K", "-f", "/tmp/o.pax", "."]),
+        (env!("CARGO_BIN_EXE_mt-pax"), vec!["--sparse-min-hole", "1K", "-S", "-f", "/tmp/o.pax", "."]),
+        (env!("CARGO_BIN_EXE_mt-pax"), vec!["--extract", "--zero-as-sparse", "-f", "/tmp/o.pax"]),
+        (env!("CARGO_BIN_EXE_mt-pax"), vec!["--extract", "--sparse-min-hole", "64K", "-f", "/tmp/o.pax"]),
+        (env!("CARGO_BIN_EXE_neotape-archiver"), vec!["-l", "unix:///tmp/x.sock", "--sparse-min-hole", "16K", "."]),
+        (env!("CARGO_BIN_EXE_neotape-extractor"), vec!["-l", "unix:///tmp/x.sock", "-S"]),
+    ] {
+        let u = Command::new(bin).args(&args).output().unwrap();
+        assert_eq!(u.status.code(), Some(2), "{bin} {args:?}: {}", String::from_utf8_lossy(&u.stderr));
+    }
+}
+
+#[test]
+fn sparse_archiver_extractor_full_pipeline_and_salvage() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("sp_pipe_src");
+    populate_sparse_cli_tree(&src);
+    let plan = tmp.path().join("pipe.plan");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+            .args(["-C"])
+            .arg(&src)
+            .args(["--hash", "-o"])
+            .arg(&plan)
+            .args(["--progress=never", "."])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    let spool = tmp.path().join("sp_spool");
+    fs::create_dir(&spool).unwrap();
+    let arch_sock = tmp.path().join("sp-arch.sock");
+    let arch_uri = format!("unix://{}", arch_sock.display());
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["-l", &arch_uri, "-p"])
+            .arg(&plan)
+            .args(["--strict", "--zero-as-sparse", "-b", "4K", "-B", "64K", "-n", "sp-arch", "--progress=never"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&arch_sock, &mut arch);
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(["-c", &arch_uri, "--spool"])
+            .arg(&spool)
+            .arg("--progress=never")
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    assert_eq!(arch.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+    // Verify spool content file is compact (6.5 MiB apparent compressed to < 128 KiB on media!).
+    assert!(fs::metadata(spool.join("NT000001.NTS")).unwrap().len() < 128 * 1024);
+
+    let ext_sock = tmp.path().join("sp-ext.sock");
+    let ext_uri = format!("unix://{}", ext_sock.display());
+    let dst = tmp.path().join("sp_restored");
+    let mut ext = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &ext_uri, "--extract-dir"])
+            .arg(&dst)
+            .arg("--progress=never")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&ext_sock, &mut ext);
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+            .args(["-c", &ext_uri, "--spool"])
+            .arg(&spool)
+            .arg("--progress=never")
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    assert_eq!(ext.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+    for name in ["os_small.bin", "os_large.bin", "all_hole.bin", "dense_zeros.bin"] {
+        assert_eq!(fs::read(dst.join(name)).unwrap(), fs::read(src.join(name)).unwrap());
+        let md = fs::symlink_metadata(dst.join(name)).unwrap();
+        assert!(md.blocks() * 512 < md.size(), "{name} was not restored sparsely");
+    }
+}
