@@ -526,6 +526,19 @@ pub fn raw_header_archive_uid(bytes: &[u8]) -> Option<&[u8; ARCHIVE_UID_SIZE]> {
         .ok()
 }
 
+/// Extract the unverified `channel_frame_seq_num` (`uint64` LE at header offset `200..208`)
+/// when `bytes` starts with the NeoTape magic and is long enough.
+#[must_use]
+pub fn raw_header_channel_frame_seq(bytes: &[u8]) -> Option<u64> {
+    if !has_frame_magic(bytes) || bytes.len() < OFF_CHANNEL_FRAME_SEQ_NUM + 8 {
+        return None;
+    }
+    let slice: [u8; 8] = bytes[OFF_CHANNEL_FRAME_SEQ_NUM..OFF_CHANNEL_FRAME_SEQ_NUM + 8]
+        .try_into()
+        .ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
 /// Inspect the 12-byte common prefix (`magic`, `header_version`, `payload_kind`,
 /// `volume_block_size_kib`) to quickly identify a NeoTape record and its byte length.
 pub fn parse_common_prefix(bytes: &[u8]) -> Result<(PayloadKind, u16), FormatError> {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use neotape_core::format::{
     ChannelType, FIXED_HEADER_SIZE, FrameHeader, MAX_BLOCK_SIZE, decode_header, has_frame_magic,
-    parse_common_prefix, verify_record_integrity,
+    parse_common_prefix, raw_header_channel_frame_seq, verify_record_integrity,
 };
 
 use crate::ioctl::{GMT_BOT, GMT_EOD, GMT_ONLINE, TapeStatus};
@@ -239,11 +239,20 @@ impl SpoolReader {
         })
     }
 
+    /// A tape file holds consecutive frames of one channel, so the record at 0-based `index`
+    /// has `channel_frame_seq_num > index`. Nested `.NTS` files embedded inside a BOT bundle or
+    /// archive payload restart at 1 and fail this check.
+    fn possible_at_index(header: &[u8], index: usize) -> bool {
+        raw_header_channel_frame_seq(header)
+            .is_some_and(|seq| seq > u64::try_from(index).expect("usize fits in u64"))
+    }
+
     /// Return the record size `rec_size` of the first cryptographically verified NeoTape record
     /// at a non-zero multiple of `rec_size` inside `data` (handles 1 or more damaged/zeroed
     /// leading records at the start of a tape file).
     fn verified_subsequent_record_size(
         data: &[u8],
+        base: u64,
         file: &mut File,
         path: &Path,
     ) -> Result<Option<usize>, MediaError> {
@@ -253,12 +262,14 @@ impl SpoolReader {
                 && let Ok((_, kib)) = parse_common_prefix(&data[off..])
             {
                 let rec_size = usize::from(kib) * 1024;
-                if off.is_multiple_of(rec_size) {
+                if off.is_multiple_of(rec_size)
+                    && Self::possible_at_index(&data[off..], off / rec_size)
+                {
                     let ok = if off.saturating_add(rec_size) <= data.len() {
                         verify_record_integrity(&data[off..off + rec_size]).is_ok()
                     } else {
                         file.seek(SeekFrom::Start(
-                            u64::try_from(off).expect("usize fits in u64"),
+                            base + u64::try_from(off).expect("usize fits in u64"),
                         ))
                         .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
                         let mut rec = vec![0u8; rec_size];
@@ -277,15 +288,32 @@ impl SpoolReader {
 
     /// Resolve `self.block_size` at the start of a spool file (`self.block_size == 0`).
     /// Order: (1) header's declared size if the record verifies, (2) a verified subsequent record
-    /// aligned to a multiple of its own size field, (3) an unverified second header whose offset
-    /// equals its own size field (handles 2+ damaged leading records across an appended block-size
-    /// change without matching multiples), (4) `prev_block_size` (or `own`), else unframed BOT.
+    /// aligned to a multiple of its own size field with valid `channel_frame_seq_num`, (3) an
+    /// unverified second header whose offset equals its own size field and `ch_seq > 1`, (4)
+    /// `prev_block_size` (or `own`), else unframed BOT prefix chunks.
     fn resolve_file_block_size(
         &mut self,
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
         got: usize,
         path: &Path,
     ) -> Result<Option<Vec<u8>>, MediaError> {
+        let file = self.current_file.as_mut().expect("file open");
+        // All seeks are relative to `base` (start of the record being read). If `base > 0` with
+        // `block_size == 0`, we are already streaming an unframed >MAX_BLOCK_SIZE BOT file:
+        // keep streaming raw chunks forward without probing mid-file (which could match a nested
+        // `.NTS` file inside a large BOT tar).
+        let base = file
+            .stream_position()
+            .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?
+            - u64::try_from(got).expect("usize fits in u64");
+        if base > 0 {
+            let mut rest = vec![0u8; MAX_BLOCK_SIZE - got];
+            let extra = read_full_or_eof(file, &mut rest, path)?;
+            buf.truncate(got);
+            buf.extend_from_slice(&rest[..extra]);
+            return Ok(Some(std::mem::take(buf)));
+        }
+
         let own = if got == FIXED_HEADER_SIZE && has_frame_magic(buf) {
             parse_common_prefix(buf)
                 .ok()
@@ -294,10 +322,9 @@ impl SpoolReader {
             None
         };
         let prev = self.prev_block_size;
-        let file = self.current_file.as_mut().expect("file open");
         let seek = |f: &mut File, pos: usize| {
             f.seek(SeekFrom::Start(
-                u64::try_from(pos).expect("usize fits in u64"),
+                base + u64::try_from(pos).expect("usize fits in u64"),
             ))
             .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))
         };
@@ -306,15 +333,9 @@ impl SpoolReader {
             let mut rec = vec![0u8; cand];
             rec[..FIXED_HEADER_SIZE].copy_from_slice(buf);
             let n = read_full_or_eof(file, &mut rec[FIXED_HEADER_SIZE..], path)?;
-            if FIXED_HEADER_SIZE + n == cand
-                && let Ok((hdr, _)) = verify_record_integrity(&rec)
-            {
+            if FIXED_HEADER_SIZE + n == cand && verify_record_integrity(&rec).is_ok() {
                 self.prev_block_size = cand;
-                self.block_size = if hdr.channel_type == ChannelType::ArchiveEnd {
-                    0
-                } else {
-                    cand
-                };
+                self.block_size = cand;
                 return Ok(Some(rec));
             }
         }
@@ -323,7 +344,7 @@ impl SpoolReader {
         let mut data = vec![0u8; MAX_BLOCK_SIZE];
         let n = read_full_or_eof(file, &mut data, path)?;
         data.truncate(n);
-        if let Some(rec_size) = Self::verified_subsequent_record_size(&data, file, path)? {
+        if let Some(rec_size) = Self::verified_subsequent_record_size(&data, base, file, path)? {
             seek(file, rec_size)?;
             data.truncate(rec_size);
             self.block_size = rec_size;
@@ -331,14 +352,15 @@ impl SpoolReader {
             return Ok(Some(data));
         }
 
-        // No verified subsequent record: accept the first offset whose header at least declares
-        // that exact offset as its record size (multiple-record damage at start of a file with
-        // a different block size). A multiple of the real size never satisfies `rec_size == off`.
+        // No verified subsequent record: accept the first offset whose header declares that exact
+        // offset as its record size and has `channel_frame_seq_num > 1` (multiple-record damage
+        // after an appended block-size change without matching multiples or nested `.NTS` files).
         if let Some(off) = (4096..=data.len().saturating_sub(FIXED_HEADER_SIZE))
             .step_by(1024)
             .find(|&off| {
                 parse_common_prefix(&data[off..])
                     .is_ok_and(|(_, kib)| usize::from(kib) * 1024 == off)
+                    && Self::possible_at_index(&data[off..], 1)
             })
         {
             seek(file, off)?;
@@ -351,7 +373,8 @@ impl SpoolReader {
         let len = usize::try_from(
             file.metadata()
                 .map_err(|e| MediaError::io(path.display().to_string(), "stat", e))?
-                .len(),
+                .len()
+                .saturating_sub(base),
         )
         .unwrap_or(usize::MAX);
         let size = if own == Some(len) || prev == 0 {
@@ -424,15 +447,7 @@ impl MediaDevice for SpoolReader {
             return self.end_of_file();
         }
 
-        // Reset framing after a verified archive_end so a following archive in the same
-        // spool can establish its own block size.
-        if let Ok((hdr, _)) = verify_record_integrity(&buf)
-            && hdr.channel_type == ChannelType::ArchiveEnd
-        {
-            self.prev_block_size = self.block_size;
-            self.block_size = 0;
-        }
-
+        // `end_of_file()` resets `block_size` at tape-file boundaries (never mid-file).
         Ok(RecordEvent::Record {
             data: buf,
             file_num,
@@ -833,6 +848,29 @@ mod tests {
         (r1, r2)
     }
 
+    /// Build `count` consecutive `ch_content` records of one slice, as one tape file holds them.
+    fn make_slice_records(kib: u16, uid_byte: u8, count: u64) -> Vec<Vec<u8>> {
+        let mut h = default_header_template(
+            PayloadKind::Raw,
+            kib,
+            format!("arch-{uid_byte}"),
+            [uid_byte; 32],
+            [0u8; 32],
+            1_718_400_000,
+        );
+        let body = vec![uid_byte; usize::from(kib) * 1024 - FIXED_HEADER_SIZE];
+        (1..=count)
+            .map(|seq| {
+                h.global_frame_seq_num = seq;
+                h.channel_frame_seq_num = seq;
+                h.flags = if seq == count { FLAG_END } else { 0 };
+                build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h, &body, None)
+                    .unwrap()
+                    .0
+            })
+            .collect()
+    }
+
     #[test]
     fn spool_filename_grammar_and_duplicate_rejection() {
         assert_eq!(spool_file_number(Path::new("NT000000.NTS")), Some(0));
@@ -1014,10 +1052,10 @@ mod tests {
     #[test]
     fn spool_corrupt_prefix_bytes_on_later_file_loses_only_one_record() {
         let (a1, _) = make_archive_records(4, 0x11, b"first-file-4k");
-        let (b1, b2) = make_archive_records(4, 0x11, b"second-file-4k");
+        let slice = make_slice_records(4, 0x11, 2);
+        let (b1, b2) = (&slice[0], &slice[1]);
         // Flip offset 0 (magic), offset 8 (version), offset 9 (kind), and offset 10 (block_size_kib
-        // changed from 4 to 1028 KiB): each must fall back to prev_block_size (4 KiB) so record 2
-        // (`b2`) in the same tape file is still read cleanly.
+        // changed from 4 to 1028 KiB): each must recover 4 KiB so record 2 (`b2`) reads cleanly.
         for (off, xor) in [(0usize, 0x01u8), (8, 0x02), (9, 0x04), (10, 0x04)] {
             let dir = TempDir::new().unwrap();
             let mut b1_bad = b1.clone();
@@ -1027,7 +1065,7 @@ mod tests {
                 w.write_record(&a1).unwrap();
                 w.write_filemark(1).unwrap();
                 w.write_record(&b1_bad).unwrap();
-                w.write_record(&b2).unwrap();
+                w.write_record(b2).unwrap();
                 w.write_filemark(1).unwrap();
             }
             let mut r = SpoolReader::open(dir.path()).unwrap();
@@ -1039,7 +1077,7 @@ mod tests {
             ));
             assert!(matches!(
                 r.read_record().unwrap(),
-                RecordEvent::Record { ref data, file_num: 1, .. } if data == &b2
+                RecordEvent::Record { ref data, file_num: 1, .. } if data == b2
             ));
         }
     }
@@ -1049,7 +1087,8 @@ mod tests {
         // (a) 4 KiB flipped to 12 KiB (an exact multiple where offset 12 KiB also starts with magic):
         //     must recover record 1 at 4 KiB rather than swallowing records 0..2 as one 12 KiB record.
         let (a1, _) = make_archive_records(4, 0x11, b"lead-4k");
-        let (r0, r1) = make_archive_records(4, 0x11, b"slice-4k-rec");
+        let slice = make_slice_records(4, 0x11, 4);
+        let (r0, r1) = (slice[0].clone(), slice[1].clone());
         let mut r0_12k = r0.clone();
         r0_12k[10..12].copy_from_slice(&12u16.to_le_bytes());
         let dir_a = TempDir::new().unwrap();
@@ -1059,8 +1098,8 @@ mod tests {
             w.write_filemark(1).unwrap();
             w.write_record(&r0_12k).unwrap();
             w.write_record(&r1).unwrap();
-            w.write_record(&r0).unwrap();
-            w.write_record(&r1).unwrap();
+            w.write_record(&slice[2]).unwrap();
+            w.write_record(&slice[3]).unwrap();
             w.write_filemark(1).unwrap();
         }
         let mut ra = SpoolReader::open(dir_a.path()).unwrap();
@@ -1086,7 +1125,8 @@ mod tests {
 
         // (c) Appended 8 KiB archive right after 4 KiB archive, with offset 0 (magic) damaged on
         //     the 8 KiB archive's first record: must detect 8 KiB from record 1, not fall back to 4 KiB.
-        let (b0, b1) = make_archive_records(8, 0x22, b"appended-8k");
+        let slice_b = make_slice_records(8, 0x22, 2);
+        let (b0, b1) = (slice_b[0].clone(), slice_b[1].clone());
         let mut b0_bad = b0.clone();
         b0_bad[0] ^= 0x01;
         let dir_c = TempDir::new().unwrap();
@@ -1111,10 +1151,11 @@ mod tests {
         //     corrupted payloads: must detect 16 KiB from the second header (offset == size)
         //     and deliver record 3 intact rather than falling back to 4 KiB.
         let (a1, _) = make_archive_records(4, 0x11, b"lead-4k");
-        let (b0, b2) = make_archive_records(16, 0x22, b"appended-16k");
-        let mut b0_bad = b0.clone();
+        let slice_b = make_slice_records(16, 0x22, 3);
+        let b2 = slice_b[2].clone();
+        let mut b0_bad = slice_b[0].clone();
         b0_bad[512] ^= 0xFF;
-        let mut b1_bad = b0.clone();
+        let mut b1_bad = slice_b[1].clone();
         b1_bad[513] ^= 0xFF;
         let dir1 = TempDir::new().unwrap();
         {
@@ -1134,21 +1175,116 @@ mod tests {
         assert!(matches!(r1.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data == &b2));
 
         // (2) First spool file (prev_block_size == 0) with 3 consecutive zeroed 4 KiB records
-        //     followed by a valid 4 KiB record: detects 4 KiB via aligned verified record 4.
+        //     followed by a valid 4 KiB record (ch_seq=4): detects 4 KiB via aligned verified record 4.
         let dir2 = TempDir::new().unwrap();
         let zeros = vec![0u8; 4096];
+        let fourth = make_slice_records(4, 0x11, 4)[3].clone();
         {
             let mut w = SpoolWriter::open(dir2.path()).unwrap();
             w.write_record(&zeros).unwrap();
             w.write_record(&zeros).unwrap();
             w.write_record(&zeros).unwrap();
-            w.write_record(&a1).unwrap();
+            w.write_record(&fourth).unwrap();
             w.write_filemark(1).unwrap();
         }
         let mut r2 = SpoolReader::open(dir2.path()).unwrap();
         for _ in 0..3 {
             assert!(matches!(r2.read_record().unwrap(), RecordEvent::Record { ref data, file_num: 0, .. } if data.len() == 4096));
         }
-        assert!(matches!(r2.read_record().unwrap(), RecordEvent::Record { ref data, file_num: 0, .. } if data == &a1));
+        assert!(matches!(r2.read_record().unwrap(), RecordEvent::Record { ref data, file_num: 0, .. } if data == &fourth));
+    }
+
+    #[test]
+    fn spool_framing_invariants_across_large_bot_nested_nts_appends_and_damage() {
+        let outer = make_slice_records(4, 0x11, 4);
+        let outer_16k = make_slice_records(16, 0x22, 4);
+        let nested_nts = make_slice_records(4, 0x77, 3).concat();
+
+        // 1. Large (>MAX_BLOCK_SIZE) BOT files — including one with a nested `.NTS` placed right
+        //    at the 8 MiB chunk boundary — plus 8 x 512-byte alignments of nested `.NTS` in BOT:
+        //    must terminate without repeating bytes, never frame inner `.NTS`, and read outer intact.
+        let mut bots: Vec<Vec<u8>> = (0..8usize)
+            .map(|align| {
+                let mut v = vec![0x33u8; 4096 + align * 512];
+                v.extend_from_slice(&nested_nts);
+                v
+            })
+            .collect();
+        bots.push(vec![0x55u8; MAX_BLOCK_SIZE + 8192]);
+        let mut boundary_bot = vec![0x66u8; MAX_BLOCK_SIZE];
+        boundary_bot.extend_from_slice(&nested_nts);
+        bots.push(boundary_bot);
+
+        for bot in bots {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("NT000000.NTS"), &bot).unwrap();
+            fs::write(dir.path().join("NT000001.NTS"), outer.concat()).unwrap();
+            fs::write(dir.path().join("NT000002.NTS"), outer_16k.concat()).unwrap();
+            let mut r = SpoolReader::open(dir.path()).unwrap();
+            let mut bot_bytes = 0usize;
+            let mut seen_outer = Vec::new();
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                assert!(steps <= 64, "spool reader looped excessively on BOT/nested case");
+                match r.read_record().unwrap() {
+                    RecordEvent::End => break,
+                    RecordEvent::Filemark { .. } => {}
+                    RecordEvent::Record { data, file_num: 0, .. } => {
+                        assert!(verify_record_integrity(&data).is_err());
+                        bot_bytes += data.len();
+                    }
+                    RecordEvent::Record { data, .. } => {
+                        if let Ok((hdr, _)) = verify_record_integrity(&data) {
+                            assert_ne!(hdr.archive_uid, [0x77; 32], "leaked nested .NTS record");
+                        }
+                        seen_outer.push(data);
+                    }
+                }
+            }
+            assert_eq!(bot_bytes, bot.len());
+            let mut expected = outer.clone();
+            expected.extend(outer_16k.clone());
+            assert_eq!(seen_outer, expected);
+        }
+
+        // 2. Matrix of appended block-size changes + leading damage (magic, block_size multiple,
+        //    huge block_size, payload, double payload, triple zero) preserves every intact frame.
+        for (lead_kib, app_kib) in [(4u16, 4u16), (4, 16), (16, 4)] {
+            let lead = make_slice_records(lead_kib, 0x11, 2);
+            let app = make_slice_records(app_kib, 0x22, 4);
+            let mut variants: Vec<(Vec<Vec<u8>>, usize)> = Vec::new();
+            for off in [0usize, 8, 9, 10, 512] {
+                let mut v = app.clone();
+                v[0][off] ^= if off == 10 { 0x0C } else { 0x01 };
+                variants.push((v, 1));
+            }
+            let mut dbl = app.clone();
+            dbl[0][512] ^= 0xFF;
+            dbl[1][512] ^= 0xFF;
+            variants.push((dbl, 2));
+            let mut z3 = app.clone();
+            for rec in z3.iter_mut().take(3) {
+                rec.fill(0);
+            }
+            variants.push((z3, 3));
+
+            for (damaged, intact_from) in variants {
+                let dir = TempDir::new().unwrap();
+                fs::write(dir.path().join("NT000000.NTS"), lead.concat()).unwrap();
+                fs::write(dir.path().join("NT000001.NTS"), damaged.concat()).unwrap();
+                let mut r = SpoolReader::open(dir.path()).unwrap();
+                let mut got_file1 = Vec::new();
+                for _ in 0..32 {
+                    match r.read_record().unwrap() {
+                        RecordEvent::End => break,
+                        RecordEvent::Record { data, file_num: 1, .. } => got_file1.push(data),
+                        RecordEvent::Filemark { .. } | RecordEvent::Record { .. } => {}
+                    }
+                }
+                assert_eq!(got_file1.len(), app.len(), "lead={lead_kib} app={app_kib} intact_from={intact_from}");
+                assert_eq!(got_file1[intact_from..], app[intact_from..]);
+            }
+        }
     }
 }
