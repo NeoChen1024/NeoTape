@@ -29,8 +29,8 @@ impl Write for PaxContentSink {
 }
 
 impl ExtractorContentSink for PaxContentSink {
-    fn on_salvage_gap(&mut self) {
-        self.0.notify_salvage_gap();
+    fn on_salvage_gap(&mut self, exact_missing_bytes: Option<u64>) {
+        self.0.notify_salvage_gap(exact_missing_bytes);
     }
 }
 
@@ -172,7 +172,7 @@ fn run_extract_dir(
     };
     let ext_sum = sink
         .0
-        .finish(!summary.reached_archive_end)
+        .finish(!summary.reached_archive_end || cli.salvage)
         .map_err(|e| CliError::runtime(e.to_string()))?;
     let prefix = if summary.reached_archive_end {
         "restore finished at archive_end"

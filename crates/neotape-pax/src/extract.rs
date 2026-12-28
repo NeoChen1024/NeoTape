@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use crate::extract_sys::{
     utimensat_nofollow,
 };
 use crate::pax_codec::PaxEntryMeta;
-use crate::pax_decode::{PaxDecodeError, PaxDecodeSink, PaxStreamDecoder};
+use crate::pax_decode::{PaxDecodeError, PaxDecodeSink, PaxStreamDecoder, SalvageGapOutcome};
 
 /// Maximum simultaneously open directory fds inside [`remove_dir_tree_nofollow`] so deeply
 /// nested directory trees never hit `EMFILE` even under tight `RLIMIT_NOFILE` (n1).
@@ -272,7 +272,7 @@ fn decode_dir_key(key: &[u8]) -> Vec<CString> {
 fn is_fatal_io_error(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
-        Some(libc::ENOSPC | libc::EDQUOT | libc::EIO | libc::EROFS | libc::EXDEV)
+        Some(libc::ENOSPC | libc::EDQUOT | libc::EIO | libc::EROFS)
     )
 }
 
@@ -308,7 +308,6 @@ impl fmt::Debug for ActiveFile {
 
 struct ExtractSink {
     root_fd: OwnedFd,
-    root_dev: u64,
     root_existed: bool,
     opts: ExtractOptions,
     restore_owner: bool,
@@ -332,7 +331,7 @@ impl fmt::Debug for ExtractSink {
 }
 
 impl ExtractSink {
-    fn new(root_fd: OwnedFd, root_dev: u64, root_existed: bool, opts: ExtractOptions) -> Self {
+    fn new(root_fd: OwnedFd, root_existed: bool, opts: ExtractOptions) -> Self {
         let restore_owner = match opts.owner_policy {
             OwnerRestorePolicy::Auto => current_euid() == 0,
             OwnerRestorePolicy::Always => true,
@@ -345,7 +344,6 @@ impl ExtractSink {
         };
         Self {
             root_fd,
-            root_dev,
             root_existed,
             opts,
             restore_owner,
@@ -355,6 +353,25 @@ impl ExtractSink {
             uid_cache: HashMap::new(),
             gid_cache: HashMap::new(),
             summary: ExtractSummary::default(),
+        }
+    }
+
+    /// Reject an unsafe/invalid archive entry in normal mode, or skip it with a warning in
+    /// `--salvage` mode so resynced inner tar fragments never abort recovery (M1b).
+    fn reject_or_skip_unsafe_entry(
+        &mut self,
+        is_regular: bool,
+        reason: String,
+    ) -> Result<(), String> {
+        if self.opts.mode == ExtractMode::Salvage {
+            self.warn(&format!("salvage skipped unsafe/invalid entry: {reason}"));
+            self.summary.skipped_entries += 1;
+            if is_regular {
+                self.active_file = Some(ActiveFile::Skipping);
+            }
+            Ok(())
+        } else {
+            Err(reason)
         }
     }
 
@@ -598,7 +615,7 @@ impl ExtractSink {
             return Ok(true);
         }
         if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-            if let Err(e) = remove_dir_tree_nofollow(parent_fd, leaf, self.root_dev) {
+            if let Err(e) = remove_dir_tree_nofollow(parent_fd, leaf) {
                 self.handle_os_err(
                     &format!("remove dir '{}'", format_components(full_components)),
                     &e,
@@ -721,7 +738,10 @@ impl ExtractSink {
         path_disp: String,
     ) -> Result<(), String> {
         let Some((leaf, parents)) = components.split_last() else {
-            return Err(format!("cannot extract regular file onto root '{path_disp}'"));
+            return self.reject_or_skip_unsafe_entry(
+                true,
+                format!("cannot extract regular file onto root '{path_disp}'"),
+            );
         };
         let Some(parent_fd) = self.ensure_parent_dirs(parents)? else {
             if self.opts.overwrite_policy == OverwritePolicy::KeepOld {
@@ -762,22 +782,34 @@ impl ExtractSink {
         path_disp: &str,
     ) -> Result<(), String> {
         let Some((leaf, parents)) = components.split_last() else {
-            return Err(format!("cannot extract symlink onto root '{path_disp}'"));
+            return self.reject_or_skip_unsafe_entry(
+                false,
+                format!("cannot extract symlink onto root '{path_disp}'"),
+            );
         };
-        let target = meta
-            .link_target
-            .as_deref()
-            .ok_or_else(|| format!("symlink '{path_disp}' missing target"))?;
+        let Some(target) = meta.link_target.as_deref() else {
+            return self.reject_or_skip_unsafe_entry(
+                false,
+                format!("symlink '{path_disp}' missing target"),
+            );
+        };
         if self.opts.symlink_policy == SymlinkPolicy::RejectUnsafe
             && !is_symlink_target_within_root(components, target)
         {
-            return Err(format!(
-                "unsafe symlink '{path_disp}' -> '{}': target escapes extraction root",
-                escape_bytes_for_diagnostic(target)
-            ));
+            return self.reject_or_skip_unsafe_entry(
+                false,
+                format!(
+                    "unsafe symlink '{path_disp}' -> '{}': target escapes extraction root",
+                    escape_bytes_for_diagnostic(target)
+                ),
+            );
         }
-        let ctarget = CString::new(target)
-            .map_err(|_| format!("symlink '{path_disp}' target contains NUL byte"))?;
+        let Ok(ctarget) = CString::new(target) else {
+            return self.reject_or_skip_unsafe_entry(
+                false,
+                format!("symlink '{path_disp}' target contains NUL byte"),
+            );
+        };
 
         let Some(parent_fd) = self.ensure_parent_dirs(parents)? else {
             if self.opts.overwrite_policy == OverwritePolicy::KeepOld {
@@ -810,40 +842,47 @@ impl ExtractSink {
         Ok(())
     }
 
-    fn handle_hardlink(
+    fn open_and_validate_hardlink_target(
         &mut self,
-        meta: &PaxEntryMeta,
         components: &[CString],
         path_disp: &str,
-    ) -> Result<(), String> {
-        let Some((leaf, parents)) = components.split_last() else {
-            return Err(format!("cannot extract hardlink onto root '{path_disp}'"));
+        raw_target: &[u8],
+    ) -> Result<Option<(OwnedFd, Vec<CString>)>, String> {
+        let target_parts = match validate_relative_components(raw_target) {
+            Ok(p) => p,
+            Err(e) => {
+                self.reject_or_skip_unsafe_entry(false, e.to_string())?;
+                return Ok(None);
+            }
         };
-        let raw_target = meta
-            .link_target
-            .as_deref()
-            .ok_or_else(|| format!("hardlink '{path_disp}' missing target"))?;
-        let target_parts = validate_relative_components(raw_target).map_err(|e| e.to_string())?;
         let Some((target_leaf, target_parents)) = target_parts.split_last() else {
-            return Err(format!(
-                "hardlink '{path_disp}' target cannot be root directory"
-            ));
+            self.reject_or_skip_unsafe_entry(
+                false,
+                format!("hardlink '{path_disp}' target cannot be root directory"),
+            )?;
+            return Ok(None);
         };
         let target_disp = escape_bytes_for_diagnostic(raw_target);
         let target_dir_fd = match self.open_existing_dir(target_parents) {
             Ok(fd) => fd,
-            Err(e) => {
-                // ELOOP / ENOTDIR on target path indicates a symlink traversal attempt -> fatal!
-                if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-                    return Err(format!(
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                // m2: under --keep-old-files, a pre-existing symlink or file blocking the parent
+                // simply skips the hardlink; otherwise report a per-entry error and continue.
+                if self.opts.overwrite_policy == OverwritePolicy::KeepOld {
+                    self.summary.skipped_entries += 1;
+                } else {
+                    self.record_entry_error(&format!(
                         "unsafe hardlink target '{target_disp}' for '{path_disp}': {e}"
                     ));
                 }
+                return Ok(None);
+            }
+            Err(e) => {
                 self.handle_os_err(
                     &format!("hardlink target dir '{target_disp}' for '{path_disp}'"),
                     &e,
                 )?;
-                return Ok(());
+                return Ok(None);
             }
         };
         let target_st = match fstatat_nofollow(target_dir_fd.as_raw_fd(), target_leaf) {
@@ -853,28 +892,65 @@ impl ExtractSink {
                     &format!("hardlink target '{target_disp}' for '{path_disp}'"),
                     &e,
                 )?;
-                return Ok(());
+                return Ok(None);
             }
         };
         if (target_st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-            return Err(format!(
-                "hardlink '{path_disp}' cannot target directory '{target_disp}'"
-            ));
+            self.reject_or_skip_unsafe_entry(
+                false,
+                format!("hardlink '{path_disp}' cannot target directory '{target_disp}'"),
+            )?;
+            return Ok(None);
         }
-
         // M2: re-check symlink target safety from the new hardlink's depth when targeting a symlink.
         if self.opts.symlink_policy == SymlinkPolicy::RejectUnsafe
             && (target_st.st_mode & libc::S_IFMT) == libc::S_IFLNK
         {
-            let link_bytes = readlinkat_entry(target_dir_fd.as_raw_fd(), target_leaf)
-                .map_err(|e| format!("readlink '{target_disp}': {e}"))?;
+            let link_bytes = match readlinkat_entry(target_dir_fd.as_raw_fd(), target_leaf) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.handle_os_err(&format!("readlink '{target_disp}'"), &e)?;
+                    return Ok(None);
+                }
+            };
             if !is_symlink_target_within_root(components, &link_bytes) {
-                return Err(format!(
-                    "unsafe hardlink '{path_disp}' to symlink '{target_disp}': target '{}' escapes extraction root from new location",
-                    escape_bytes_for_diagnostic(&link_bytes)
-                ));
+                self.reject_or_skip_unsafe_entry(
+                    false,
+                    format!(
+                        "unsafe hardlink '{path_disp}' to symlink '{target_disp}': target '{}' escapes extraction root from new location",
+                        escape_bytes_for_diagnostic(&link_bytes)
+                    ),
+                )?;
+                return Ok(None);
             }
         }
+        Ok(Some((target_dir_fd, target_parts)))
+    }
+
+    fn handle_hardlink(
+        &mut self,
+        meta: &PaxEntryMeta,
+        components: &[CString],
+        path_disp: &str,
+    ) -> Result<(), String> {
+        let Some((leaf, parents)) = components.split_last() else {
+            return self.reject_or_skip_unsafe_entry(
+                false,
+                format!("cannot extract hardlink onto root '{path_disp}'"),
+            );
+        };
+        let Some(raw_target) = meta.link_target.as_deref() else {
+            return self.reject_or_skip_unsafe_entry(
+                false,
+                format!("hardlink '{path_disp}' missing target"),
+            );
+        };
+        let Some((target_dir_fd, target_parts)) =
+            self.open_and_validate_hardlink_target(components, path_disp, raw_target)?
+        else {
+            return Ok(());
+        };
+        let target_leaf = target_parts.last().expect("validated non-empty");
 
         // n2: hardlink pointing to itself preserves the existing file (matching GNU tar).
         if target_parts == components {
@@ -924,7 +1000,10 @@ impl ExtractSink {
             return Ok(());
         }
         let Some((leaf, parents)) = components.split_last() else {
-            return Err(format!("cannot extract special file onto root '{path_disp}'"));
+            return self.reject_or_skip_unsafe_entry(
+                false,
+                format!("cannot extract special file onto root '{path_disp}'"),
+            );
         };
         let Some(parent_fd) = self.ensure_parent_dirs(parents)? else {
             if self.opts.overwrite_policy == OverwritePolicy::KeepOld {
@@ -939,18 +1018,21 @@ impl ExtractSink {
             return Ok(());
         }
 
-        let target_mode = u32::from(meta.mode) & self.mode_mask;
+        let mut target_mode = u32::from(meta.mode) & self.mode_mask;
         let create_res = match meta.kind {
-            PlanKind::Fifo => mkfifoat_entry(parent_fd.as_raw_fd(), leaf, target_mode),
+            PlanKind::Fifo => mkfifoat_entry(parent_fd.as_raw_fd(), leaf, 0o600),
             PlanKind::CharDevice | PlanKind::BlockDevice => {
-                let rdev = meta
-                    .rdev
-                    .ok_or_else(|| format!("device '{path_disp}' missing major/minor"))?;
+                let Some(rdev) = meta.rdev else {
+                    return self.reject_or_skip_unsafe_entry(
+                        false,
+                        format!("device '{path_disp}' missing major/minor"),
+                    );
+                };
                 mknodat_device(
                     parent_fd.as_raw_fd(),
                     leaf,
                     meta.kind == PlanKind::BlockDevice,
-                    target_mode,
+                    0o600,
                     rdev.major,
                     rdev.minor,
                 )
@@ -965,6 +1047,12 @@ impl ExtractSink {
         let (uid, gid) = self.resolve_owner(meta);
         if let Err(e) = fchownat_nofollow(parent_fd.as_raw_fd(), leaf, uid, gid) {
             self.handle_os_err(&format!("chown '{path_disp}'"), &e)?;
+            if (target_mode & 0o6000) != 0 {
+                target_mode &= !0o6000;
+                self.warn(&format!(
+                    "stripped setuid/setgid bits on '{path_disp}' because chown failed"
+                ));
+            }
         }
         // m3: fchmodat(..., AT_SYMLINK_NOFOLLOW) prevents any symlink-swap TOCTOU race.
         if let Err(e) = fchmodat_nofollow(parent_fd.as_raw_fd(), leaf, target_mode) {
@@ -1018,12 +1106,19 @@ impl ExtractSink {
                     }
                 }
             };
+            let mut mode = meta.mode;
             if meta.explicit
                 && let Err(e) = fchown_fd(dir_fd.as_raw_fd(), meta.uid, meta.gid)
             {
                 self.record_entry_error(&format!("fchown dir '{label}': {e}"));
+                if (mode & 0o6000) != 0 {
+                    mode &= !0o6000;
+                    self.warn(&format!(
+                        "stripped setuid/setgid bits on dir '{label}' because chown failed"
+                    ));
+                }
             }
-            if let Err(e) = fchmod_fd(dir_fd.as_raw_fd(), meta.mode) {
+            if let Err(e) = fchmod_fd(dir_fd.as_raw_fd(), mode) {
                 self.record_entry_error(&format!("fchmod dir '{label}': {e}"));
             }
             if let Some(mtime) = meta.mtime
@@ -1037,14 +1132,21 @@ impl ExtractSink {
 
 impl PaxDecodeSink for ExtractSink {
     fn begin_entry(&mut self, meta: PaxEntryMeta) -> Result<(), String> {
+        let is_regular = meta.kind == PlanKind::Regular;
         if meta.kind != PlanKind::Directory && meta.path.ends_with(b"/") {
-            return Err(ExtractError::UnsafePath {
-                path: escape_bytes_for_diagnostic(&meta.path),
-                reason: "non-directory path cannot end with '/'",
-            }
-            .to_string());
+            return self.reject_or_skip_unsafe_entry(
+                is_regular,
+                ExtractError::UnsafePath {
+                    path: escape_bytes_for_diagnostic(&meta.path),
+                    reason: "non-directory path cannot end with '/'",
+                }
+                .to_string(),
+            );
         }
-        let components = validate_relative_components(&meta.path).map_err(|e| e.to_string())?;
+        let components = match validate_relative_components(&meta.path) {
+            Ok(c) => c,
+            Err(e) => return self.reject_or_skip_unsafe_entry(is_regular, e.to_string()),
+        };
         let path_disp = escape_bytes_for_diagnostic(&meta.path);
         match meta.kind {
             PlanKind::Directory => self.handle_directory(&meta, &components, &path_disp),
@@ -1093,10 +1195,16 @@ impl PaxDecodeSink for ExtractSink {
                     return Err(format!("flush '{path_disp}': {e}"));
                 }
                 let (uid, gid) = self.resolve_owner(&meta);
+                let mut target_mode = u32::from(meta.mode) & self.mode_mask;
                 if let Err(e) = fchown_fd(file.as_raw_fd(), uid, gid) {
                     self.handle_os_err(&format!("fchown '{path_disp}'"), &e)?;
+                    if (target_mode & 0o6000) != 0 {
+                        target_mode &= !0o6000;
+                        self.warn(&format!(
+                            "stripped setuid/setgid bits on '{path_disp}' because chown failed"
+                        ));
+                    }
                 }
-                let target_mode = u32::from(meta.mode) & self.mode_mask;
                 if let Err(e) = fchmod_fd(file.as_raw_fd(), target_mode) {
                     self.handle_os_err(&format!("fchmod '{path_disp}'"), &e)?;
                 }
@@ -1170,8 +1278,9 @@ fn evict_oldest_open_fd(stack: &mut [RemoveFrame], open_count: &mut usize) {
 /// Iteratively remove a directory tree under `(parent_fd, name)` using `O_NOFOLLOW` fds only:
 /// - Bounded call stack (iterative).
 /// - Bounded open fd count (`<= MAX_OPEN_REMOVE_FDS`, preventing `EMFILE` on 1500+ deep trees — n1).
-/// - Refuses to cross filesystem mount points (`st_dev != expected_dev` -> `EXDEV` — m2).
-fn remove_dir_tree_nofollow(parent_fd: RawFd, name: &CStr, expected_dev: u64) -> io::Result<()> {
+/// - Refuses to cross filesystem mount points relative to `parent_fd`'s device (`st_dev != parent_dev` -> `EXDEV` — m2/M2).
+fn remove_dir_tree_nofollow(parent_fd: RawFd, name: &CStr) -> io::Result<()> {
+    let expected_dev = fstat_fd(parent_fd)?.st_dev;
     let top_st = fstatat_nofollow(parent_fd, name)?;
     if top_st.st_dev != expected_dev {
         return Err(io::Error::from_raw_os_error(libc::EXDEV));
@@ -1280,13 +1389,6 @@ impl PaxExtractor {
             path: disp.clone(),
             source,
         })?;
-        let root_dev = fstat_fd(root_fd.as_raw_fd())
-            .map_err(|source| ExtractError::Fs {
-                op: "stat target directory",
-                path: disp.clone(),
-                source,
-            })?
-            .st_dev;
         if opts.require_empty {
             let entries = list_dir_fd_names(root_fd.as_raw_fd()).map_err(|source| {
                 ExtractError::Fs {
@@ -1302,34 +1404,128 @@ impl PaxExtractor {
         let salvage = opts.mode == ExtractMode::Salvage;
         Ok(Self {
             decoder: PaxStreamDecoder::with_salvage(salvage),
-            sink: ExtractSink::new(root_fd, root_dev, root_existed, opts),
+            sink: ExtractSink::new(root_fd, root_existed, opts),
             fatal_error: None,
             finalized: false,
         })
     }
 
-    /// Notify the extractor that a damaged frame was skipped in `--salvage` mode (M3).
+    /// Notify the extractor of missing/damaged `ch_content` frame(s) in `--salvage` mode (M1/m1).
     ///
-    /// Closes any active partially-written regular file (naming it on stderr) and instructs
-    /// the decoder to scan forward in 512-byte steps for the next valid tar header.
-    pub fn notify_salvage_gap(&mut self) {
-        if let Some(ActiveFile::Writing {
-            mut file,
-            path_disp,
-            ..
-        }) = self.sink.active_file.take()
-        {
-            let _ = file.flush();
-            drop(file);
-            self.sink.warn(&format!(
-                "salvage gap interrupted '{path_disp}' (file is incomplete/corrupt); resyncing to next tar header"
-            ));
-        } else {
-            self.sink.active_file = None;
-            self.sink
-                .warn("salvage gap in PAX stream; resyncing to next tar header");
+    /// When `exact_missing_bytes` is known (intra-slice missing full frames) and falls within an
+    /// active regular file, advances the file offset to leave a zero-filled hole and preserves
+    /// stream alignment for the remainder of the file and archive. Otherwise closes any active
+    /// truncated file (naming it on stderr) and resyncs forward in 512-byte steps.
+    pub fn notify_salvage_gap(&mut self, exact_missing_bytes: Option<u64>) {
+        match self.decoder.handle_salvage_gap(exact_missing_bytes) {
+            SalvageGapOutcome::SeekActiveFile { missing_bytes } => {
+                self.apply_salvage_file_hole(missing_bytes);
+            }
+            SalvageGapOutcome::FinishActiveFile {
+                missing_file_bytes,
+                total_missing,
+            } => {
+                self.finish_salvage_truncated_tail(missing_file_bytes, total_missing);
+            }
+            SalvageGapOutcome::PreservedAlignment => {
+                self.sink
+                    .warn("salvage gap fell inside padding or after EOA; stream remains aligned");
+            }
+            SalvageGapOutcome::EnteredResync => {
+                if let Some(ActiveFile::Writing {
+                    mut file,
+                    path_disp,
+                    ..
+                }) = self.sink.active_file.take()
+                {
+                    let _ = file.flush();
+                    drop(file);
+                    self.sink.warn(&format!(
+                        "salvage gap interrupted '{path_disp}' (file is incomplete/corrupt); resyncing to next tar header"
+                    ));
+                } else {
+                    self.sink.active_file = None;
+                    self.sink
+                        .warn("salvage gap in PAX stream; resyncing to next tar header");
+                }
+            }
         }
-        self.decoder.enter_salvage_resync();
+    }
+
+    fn apply_salvage_file_hole(&mut self, missing_bytes: u64) {
+        let seek_outcome = match self.sink.active_file.as_mut() {
+            Some(ActiveFile::Writing {
+                file, path_disp, ..
+            }) => {
+                let offset = i64::try_from(missing_bytes).expect("checked in decoder");
+                Some((path_disp.clone(), file.seek(SeekFrom::Current(offset))))
+            }
+            Some(ActiveFile::Skipping) => {
+                self.sink.warn(&format!(
+                    "salvage gap of {missing_bytes} bytes inside skipped file; preserved stream alignment"
+                ));
+                return;
+            }
+            None => {
+                self.decoder.enter_salvage_resync();
+                return;
+            }
+        };
+        if let Some((path, res)) = seek_outcome {
+            match res {
+                Ok(_) => self.sink.warn(&format!(
+                    "salvage gap of {missing_bytes} bytes inside '{path}' (left zero-filled hole; preserved remaining file data)"
+                )),
+                Err(e) => {
+                    let _ = self.sink.active_file.take();
+                    if is_fatal_io_error(&e) {
+                        self.fatal_error = Some(format!("seek '{path}': {e}"));
+                    } else {
+                        self.sink.record_entry_error(&format!("seek '{path}': {e}"));
+                        self.decoder.enter_salvage_resync();
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_salvage_truncated_tail(&mut self, missing_file_bytes: u64, total_missing: u64) {
+        let extend_outcome = match self.sink.active_file.as_mut() {
+            Some(ActiveFile::Writing {
+                file,
+                meta,
+                path_disp,
+            }) => Some((path_disp.clone(), file.set_len(meta.size))),
+            Some(ActiveFile::Skipping) => {
+                let _ = self.sink.active_file.take();
+                self.sink.warn(&format!(
+                    "salvage gap of {total_missing} bytes crossed end of skipped file; stream remains aligned"
+                ));
+                return;
+            }
+            None => return,
+        };
+        if let Some((path, res)) = extend_outcome {
+            match res {
+                Ok(()) => {
+                    self.sink.warn(&format!(
+                        "salvage gap of {total_missing} bytes truncated tail of '{path}' ({missing_file_bytes} trailing bytes zero-filled); stream remains aligned"
+                    ));
+                    if let Err(err) = self.sink.end_file() {
+                        self.fatal_error = Some(err);
+                    }
+                }
+                Err(e) => {
+                    let _ = self.sink.active_file.take();
+                    if is_fatal_io_error(&e) {
+                        self.fatal_error = Some(format!("extend '{path}': {e}"));
+                    } else {
+                        self.sink
+                            .record_entry_error(&format!("extend '{path}': {e}"));
+                    }
+                }
+            }
+        }
     }
 
     /// Finalize the PAX stream and apply deferred bottom-up directory permissions and timestamps.
@@ -1413,6 +1609,9 @@ impl Write for PaxExtractor {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(ref err) = self.fatal_error {
+            return Err(io::Error::other(err.clone()));
+        }
         if let Some(ActiveFile::Writing { ref mut file, .. }) = self.sink.active_file {
             file.flush()?;
         }
@@ -1779,5 +1978,244 @@ mod tests {
         assert_eq!(sum_c.errors, 1);
         assert_eq!(sum_c.entries_extracted, 1);
         assert_eq!(fs::read(t_cont.join("after.txt")).unwrap(), b"alive");
+    }
+
+    #[test]
+    fn chown_failure_strips_special_bits_keep_old_skips_blocked_hardlink_and_exdev_is_nonfatal() {
+        let tmp = TempDir::new().unwrap();
+
+        // M2: EXDEV must be treated as a per-entry non-fatal OS error, not a fatal storage fault.
+        assert!(!is_fatal_io_error(&io::Error::from_raw_os_error(libc::EXDEV)));
+
+        // M3: when chown fails under --preserve-special-bits, setuid/setgid (0o6000) MUST be
+        // stripped on regular files, FIFOs, and directories (sticky 0o1000 remains intact).
+        if current_euid() != 0 {
+            let t_suid = tmp.path().join("suid");
+            let mut s_suid = Vec::new();
+            let mut d = make_meta(b"sdir", PlanKind::Directory, 0o7755, 0);
+            d.uid = Some(0);
+            d.gid = Some(0);
+            write_entry_bytes(&d, &[], &mut s_suid).unwrap();
+            let mut f = make_meta(b"sdir/suid.bin", PlanKind::Regular, 0o6755, 2);
+            f.uid = Some(0);
+            f.gid = Some(0);
+            write_entry_bytes(&f, b"ok", &mut s_suid).unwrap();
+            let mut p = make_meta(b"sdir/suid.fifo", PlanKind::Fifo, 0o6640, 0);
+            p.uid = Some(0);
+            p.gid = Some(0);
+            write_entry_bytes(&p, &[], &mut s_suid).unwrap();
+            write_eoa_marker(&mut s_suid).unwrap();
+
+            let mut ext = PaxExtractor::open(
+                &t_suid,
+                ExtractOptions {
+                    owner_policy: OwnerRestorePolicy::Always,
+                    numeric_owner: true,
+                    preserve_special_bits: true,
+                    ..ExtractOptions::default()
+                },
+            )
+            .unwrap();
+            ext.write_all(&s_suid).unwrap();
+            let sum = ext.finish(false).unwrap();
+            assert_eq!(sum.errors, 3);
+            assert!(sum.warnings >= 3);
+            assert_eq!(
+                fs::symlink_metadata(t_suid.join("sdir/suid.bin")).unwrap().permissions().mode()
+                    & 0o7777,
+                0o0755
+            );
+            assert_eq!(
+                fs::symlink_metadata(t_suid.join("sdir/suid.fifo")).unwrap().permissions().mode()
+                    & 0o7777,
+                0o0640
+            );
+            assert_eq!(
+                fs::symlink_metadata(t_suid.join("sdir")).unwrap().permissions().mode() & 0o7777,
+                0o1755
+            );
+        }
+
+        // m2: --keep-old-files skips hardlinks whose parent is blocked by an existing symlink/file
+        // and continues extracting subsequent entries without error.
+        let t_ko = tmp.path().join("keep_old_hl");
+        fs::create_dir(&t_ko).unwrap();
+        std::os::unix::fs::symlink("elsewhere", t_ko.join("d")).unwrap();
+        fs::write(t_ko.join("r"), b"file").unwrap();
+        let mut s_ko = Vec::new();
+        write_entry_bytes(&make_meta(b"d/f", PlanKind::Regular, 0o644, 1), b"a", &mut s_ko)
+            .unwrap();
+        let mut hl_d = make_meta(b"d/h", PlanKind::Hardlink, 0o644, 0);
+        hl_d.link_target = Some(b"d/f".to_vec());
+        write_entry_bytes(&hl_d, &[], &mut s_ko).unwrap();
+        write_entry_bytes(&make_meta(b"r/f", PlanKind::Regular, 0o644, 1), b"b", &mut s_ko)
+            .unwrap();
+        let mut hl_r = make_meta(b"r/h", PlanKind::Hardlink, 0o644, 0);
+        hl_r.link_target = Some(b"r/f".to_vec());
+        write_entry_bytes(&hl_r, &[], &mut s_ko).unwrap();
+        write_entry_bytes(
+            &make_meta(b"after.txt", PlanKind::Regular, 0o644, 4),
+            b"good",
+            &mut s_ko,
+        )
+        .unwrap();
+        write_eoa_marker(&mut s_ko).unwrap();
+
+        let mut ext_ko = PaxExtractor::open(
+            &t_ko,
+            ExtractOptions {
+                overwrite_policy: OverwritePolicy::KeepOld,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        ext_ko.write_all(&s_ko).unwrap();
+        let sum_ko = ext_ko.finish(false).unwrap();
+        assert_eq!(sum_ko.errors, 0);
+        assert_eq!(sum_ko.skipped_entries, 4);
+        assert_eq!(fs::read(t_ko.join("after.txt")).unwrap(), b"good");
+    }
+
+    fn append_raw_ustar_file(out: &mut Vec<u8>, path: &[u8], payload: &[u8]) {
+        let mut blk = [0u8; 512];
+        blk[..path.len()].copy_from_slice(path);
+        blk[100..108].copy_from_slice(b"0000644\0");
+        blk[108..116].copy_from_slice(b"0001750\0");
+        blk[116..124].copy_from_slice(b"0001750\0");
+        blk[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
+        blk[136..148].copy_from_slice(b"14567012345\0");
+        blk[148..156].fill(b' ');
+        blk[156] = b'0';
+        blk[257..263].copy_from_slice(b"ustar\0");
+        blk[263..265].copy_from_slice(b"00");
+        let sum: u32 = blk.iter().map(|&b| u32::from(b)).sum();
+        blk[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&blk);
+        out.extend_from_slice(payload);
+        let rem = payload.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+
+    #[test]
+    fn salvage_gap_seeks_hole_in_nested_tar_handles_tail_gap_and_skips_unsafe_paths() {
+        let tmp = TempDir::new().unwrap();
+
+        // Build an inner tar with a conflicting path `d0/keep.txt` and an absolute path `/etc/pwn`.
+        let mut inner_tar = Vec::new();
+        write_entry_bytes(
+            &make_meta(b"d0/keep.txt", PlanKind::Regular, 0o644, 9),
+            b"CLOBBERED",
+            &mut inner_tar,
+        )
+        .unwrap();
+        append_raw_ustar_file(&mut inner_tar, b"/etc/pwn", b"evil");
+        write_entry_bytes(
+            &make_meta(b"inner_leak.txt", PlanKind::Regular, 0o644, 4),
+            b"leak",
+            &mut inner_tar,
+        )
+        .unwrap();
+        write_eoa_marker(&mut inner_tar).unwrap();
+        inner_tar.resize(16_384, 0xA5);
+
+        let mut outer = Vec::new();
+        write_entry_bytes(
+            &make_meta(b"d0/keep.txt", PlanKind::Regular, 0o644, 8),
+            b"ORIGINAL",
+            &mut outer,
+        )
+        .unwrap();
+        let before_backup_len = outer.len();
+        write_entry_bytes(
+            &make_meta(
+                b"backup.tar",
+                PlanKind::Regular,
+                0o644,
+                u64::try_from(inner_tar.len()).unwrap(),
+            ),
+            &inner_tar,
+            &mut outer,
+        )
+        .unwrap();
+        let backup_payload_start = outer.len() - inner_tar.len();
+        assert!(backup_payload_start > before_backup_len);
+        // Second file whose tail+padding gap tests `FinishActiveFile`.
+        let tail_data = vec![0x55u8; 7000];
+        let before_tail_len = outer.len();
+        write_entry_bytes(&make_meta(b"tail_gap.bin", PlanKind::Regular, 0o644, 7000), &tail_data, &mut outer)
+            .unwrap();
+        let tail_padded_len = 7168usize; // 7000 bytes + 168 bytes padding to 512B block
+        let tail_payload_start = outer.len() - tail_padded_len;
+        assert!(tail_payload_start > before_tail_len);
+        write_entry_bytes(
+            &make_meta(b"survivor.txt", PlanKind::Regular, 0o644, 8),
+            b"SURVIVED",
+            &mut outer,
+        )
+        .unwrap();
+        write_eoa_marker(&mut outer).unwrap();
+
+        // Gap 1: 3584 bytes strictly inside `backup.tar` (starting 2048 bytes into payload).
+        // Gap 2: exact remainder (3416 file bytes + 168 pad = 3584 bytes) at end of `tail_gap.bin`.
+        let gap_len = 3584usize;
+        let hole_off = 2048usize;
+        let gap1_start = backup_payload_start + hole_off;
+        let gap2_start = tail_payload_start + (7000 - 3416);
+
+        let dst = tmp.path().join("salv_unit");
+        let mut ext = PaxExtractor::open(
+            &dst,
+            ExtractOptions {
+                mode: ExtractMode::Salvage,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        ext.write_all(&outer[..gap1_start]).unwrap();
+        ext.notify_salvage_gap(Some(gap_len as u64));
+        ext.write_all(&outer[gap1_start + gap_len..gap2_start]).unwrap();
+        ext.notify_salvage_gap(Some(gap_len as u64));
+        ext.write_all(&outer[gap2_start + gap_len..]).unwrap();
+        let sum = ext.finish(false).unwrap();
+        assert_eq!(sum.errors, 0);
+        assert!(sum.warnings >= 2);
+        assert_eq!(fs::read(dst.join("d0/keep.txt")).unwrap(), b"ORIGINAL");
+        assert!(!dst.join("inner_leak.txt").exists());
+        let got_tar = fs::read(dst.join("backup.tar")).unwrap();
+        assert_eq!(got_tar.len(), inner_tar.len());
+        assert_eq!(&got_tar[..hole_off], &inner_tar[..hole_off]);
+        assert!(got_tar[hole_off..hole_off + gap_len].iter().all(|&b| b == 0));
+        assert_eq!(&got_tar[hole_off + gap_len..], &inner_tar[hole_off + gap_len..]);
+        let got_tail = fs::read(dst.join("tail_gap.bin")).unwrap();
+        assert_eq!(got_tail.len(), 7000);
+        assert!(got_tail[..3584].iter().all(|&b| b == 0x55));
+        assert!(got_tail[3584..].iter().all(|&b| b == 0));
+        assert_eq!(fs::read(dst.join("survivor.txt")).unwrap(), b"SURVIVED");
+    }
+
+    #[test]
+    fn salvage_skips_unsafe_paths_without_aborting_m1b() {
+        let tmp = TempDir::new().unwrap();
+        let dst_unsafe = tmp.path().join("salv_unsafe");
+        let mut s_unsafe = Vec::new();
+        append_raw_ustar_file(&mut s_unsafe, b"/etc/abs", b"ignore");
+        write_entry_bytes(&make_meta(b"good.txt", PlanKind::Regular, 0o644, 2), b"ok", &mut s_unsafe)
+            .unwrap();
+        write_eoa_marker(&mut s_unsafe).unwrap();
+        let mut ext_u = PaxExtractor::open(
+            &dst_unsafe,
+            ExtractOptions {
+                mode: ExtractMode::Salvage,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        ext_u.write_all(&s_unsafe).unwrap();
+        let sum_u = ext_u.finish(false).unwrap();
+        assert_eq!(sum_u.errors, 0);
+        assert_eq!(sum_u.skipped_entries, 1);
+        assert_eq!(fs::read(dst_unsafe.join("good.txt")).unwrap(), b"ok");
     }
 }

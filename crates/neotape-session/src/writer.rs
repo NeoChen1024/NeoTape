@@ -620,6 +620,7 @@ struct SessionState {
     input_closed: bool,
     status: SessionStatus,
     error: Option<WriterError>,
+    tx_error: Option<String>,
     input_bytes: u64,
     output_bytes: u64,
     frames: u64,
@@ -641,6 +642,7 @@ impl SessionState {
             input_closed: false,
             status: SessionStatus::Running,
             error: None,
+            tx_error: None,
             input_bytes: 0,
             output_bytes: 0,
             frames: 0,
@@ -722,7 +724,7 @@ fn tx_thread_main(
     shared: &Arc<SharedSession>,
     mut tx_stream: SocketStream,
     rx: &mpsc::Receiver<TxCommand>,
-) {
+) -> Option<String> {
     let mut write_err: Option<String> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -749,30 +751,32 @@ fn tx_thread_main(
             }
             TxCommand::ShutdownWrite => {
                 let _ = tx_stream.shutdown_write();
-                return;
+                return None;
             }
             TxCommand::SendErrorAndShutdownWrite(msg) => {
                 let _ = tx_stream.send_error(msg);
                 let _ = tx_stream.shutdown_write();
-                return;
+                return None;
             }
         }
     }
 
-    if let Some(msg) = write_err {
+    if let Some(ref msg) = write_err {
         {
             let mut st = shared
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.stop_credits = true;
+            st.tx_error = Some(msg.clone());
             if st.status == SessionStatus::Running {
                 st.status = SessionStatus::Failed;
-                st.error = Some(WriterError::Protocol(msg));
+                st.error = Some(WriterError::Protocol(msg.clone()));
             }
         }
         shared.cv.notify_all();
     }
+    write_err
 }
 
 /// Options for [`write_volume`].
@@ -970,16 +974,34 @@ fn output_thread_main(
     sink
 }
 
-fn discard_until_close(rx: &mut SocketStream) {
+fn discard_until_close(rx: &mut SocketStream, shared: &SharedSession) {
+    let _ = rx.set_read_timeout(Some(std::time::Duration::from_millis(200)));
     let mut scratch = vec![0u8; 65536];
     loop {
         match rx.read(&mut scratch) {
-            Ok(0) => return,
+            Ok(0) => break,
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let tx_failed = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .tx_error
+                    .is_some();
+                if tx_failed {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
+    let _ = rx.set_read_timeout(None);
 }
 
 fn start_writer_progress(
@@ -1281,7 +1303,7 @@ fn finish_write_volume(
     rx_stream: &mut SocketStream,
     returned_sink: RecordSink,
     receive_error: Option<WriterError>,
-    tx_handle: thread::JoinHandle<()>,
+    tx_handle: thread::JoinHandle<Option<String>>,
 ) -> Result<(RecordSink, WriteResult), WriterError> {
     let is_source_err = |e: &WriterError| {
         matches!(e, WriterError::Protocol(msg) if msg.starts_with("source error:"))
@@ -1294,14 +1316,16 @@ fn finish_write_volume(
     if matches!(cur_status, SessionStatus::Complete | SessionStatus::VolumeFull) {
         // Drain any remaining inbound bytes BEFORE joining tx_handle so an archiver blocked
         // mid-frame unblocks, drains our final ACKs + ShutdownWrite, and closes cleanly.
-        discard_until_close(rx_stream);
+        discard_until_close(rx_stream, shared);
     } else if receive_error.as_ref().is_some_and(|e| !is_source_err(e)) {
         // Local receiver error (not a producer Error frame): unblock a peer stuck writing so
         // tx_handle cannot stall waiting to flush earlier ACKs.
         let _ = rx_stream.shutdown_read();
     }
     shared.close_tx_chan();
-    let _ = tx_handle.join();
+    let tx_err = tx_handle
+        .join()
+        .unwrap_or_else(|_| Some("writer tx thread panicked".to_owned()));
 
     let (status, out_err, frames, final_global_seq) = {
         let mut st = shared
@@ -1326,6 +1350,13 @@ fn finish_write_volume(
     }
     if let Some(err) = receive_error {
         return Err(err);
+    }
+    // m3: surface final-ACK delivery failures even when output_thread already reached
+    // Complete or VolumeFull (so the caller knows the source never got the final ACK).
+    if let Some(msg) = tx_err {
+        return Err(WriterError::Protocol(format!(
+            "failed to send acknowledgement to source: {msg}"
+        )));
     }
 
     match status {
@@ -2124,5 +2155,89 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         let summary = srv.join().unwrap().unwrap();
         assert_eq!(summary.committed_frames, 129);
+    }
+
+    #[test]
+    fn writer_returns_error_when_peer_closes_read_half_before_final_ack_m3() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("m3-final-ack.sock");
+        let listener = SocketListener::bind(&EndpointAddress::Unix(sock.clone())).unwrap();
+        let uid = [0xC3u8; 32];
+        let (f1, _, lh1) = make_frame(
+            uid,
+            ChannelType::Content,
+            1,
+            1,
+            FLAG_END,
+            b"final-ack-test",
+            [0u8; 128],
+        );
+        let sb = ArchiveEndSideband {
+            total_slices: 1,
+            total_content_bytes: 14,
+            archive_digest: chain_archive_digest_step(&[0u8; 32], &lh1),
+        }
+        .encode();
+        let (f2, _, _) = make_frame(
+            uid,
+            ChannelType::ArchiveEnd,
+            0,
+            2,
+            FLAG_END | FLAG_SIDEBAND,
+            &[],
+            sb,
+        );
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let srv = thread::spawn(move || {
+            let mut client = listener.accept().unwrap();
+            let req = client.read_message().unwrap().unwrap();
+            assert_eq!(req.msg_type, MessageType::NextFrame);
+            client.write_message(&Message::frame_record(f1)).unwrap();
+            let ack1 = client.read_message().unwrap().unwrap();
+            assert_eq!(ack1.msg_type, MessageType::AckFrame);
+            // Close read half BEFORE sending archive_end so writer finishes NullDevice commit
+            // (status == Complete) while tx_thread fails to deliver the final ACK (m3).
+            client.shutdown_read().unwrap();
+            client.write_message(&Message::tape_eof()).unwrap();
+            client.write_message(&Message::frame_record(f2)).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !done_srv.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let stream = SocketStream::connect(&EndpointAddress::Unix(sock)).unwrap();
+        let sink =
+            RecordSink::new(Box::new(neotape_media::null::NullDevice::new()), false, None, 0)
+                .unwrap();
+        let res = write_volume(
+            stream,
+            sink,
+            WriteVolumeOptions {
+                sig_policy: SignaturePolicy::IntegrityOnly,
+                pinned_uid: None,
+                buffer_capacity: 64 * 1024,
+                resume_mode: false,
+                before_first_write: None,
+                progress_mode: ProgressMode::Never,
+                total_bytes: None,
+                debug: false,
+            },
+        );
+        let elapsed = start.elapsed();
+        done.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "writer hung waiting for half-closed peer after Complete: {elapsed:?}"
+        );
+        assert!(
+            matches!(res, Err(WriterError::Protocol(_))),
+            "expected protocol error when final ACK cannot be delivered, got {res:?}"
+        );
     }
 }

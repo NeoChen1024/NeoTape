@@ -121,9 +121,13 @@ pub enum ExtractorError {
 
 /// Sink receiving verified `ch_content` payload bytes from [`run_tcp_extractor`].
 pub trait ExtractorContentSink: Write {
-    /// Called in `--salvage` mode when a damaged frame is skipped after `ch_content` bytes
-    /// have already begun streaming, allowing structured extractors to resync cleanly (M3).
-    fn on_salvage_gap(&mut self) {}
+    /// Called in `--salvage` mode when missing or damaged `ch_content` frames create a gap
+    /// before the next accepted frame (M1/m1).
+    ///
+    /// When the gap falls strictly within a single content slice, `exact_missing_bytes` carries
+    /// the exact missing payload byte count (`missing_frames * (block_size - 512)`); when a gap
+    /// crosses a slice boundary or misses the start/end of a slice, it is `None`.
+    fn on_salvage_gap(&mut self, _exact_missing_bytes: Option<u64>) {}
 }
 
 impl<W: Write + ?Sized> ExtractorContentSink for Box<W> {}
@@ -157,6 +161,13 @@ enum SigWarningPolicy {
     RequireSigned,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ContentCursor {
+    slice: u64,
+    ch_seq: u64,
+    ended: bool,
+}
+
 struct ExtractorState {
     validator: FrameValidator,
     mode: ValidationMode,
@@ -165,7 +176,7 @@ struct ExtractorState {
     debug: bool,
     saw_archive_end: bool,
     warned_sig_notice: bool,
-    output_slice_seq: Option<u64>,
+    last_content: Option<ContentCursor>,
     emitted_content_bytes: u64,
     processed_frames: u64,
     fatal_error: Option<String>,
@@ -211,11 +222,83 @@ impl ExtractorState {
         }
     }
 
+    fn notify_salvage_content_gap(
+        &self,
+        header: &neotape_core::format::FrameHeader,
+        output: &mut dyn ExtractorContentSink,
+    ) {
+        if self.mode != ValidationMode::Salvage {
+            return;
+        }
+        let slice = header.slice_seq_num;
+        let ch_seq = header.channel_frame_seq_num;
+        match self.last_content {
+            None => {
+                if ch_seq > 1 {
+                    write_diagnostic(&format!(
+                        "neotape-extractor: warning: salvage missed {} leading frame(s) of slice {slice}",
+                        ch_seq - 1
+                    ));
+                    output.on_salvage_gap(None);
+                } else if slice > 1 {
+                    write_diagnostic(&format!(
+                        "neotape-extractor: warning: salvage started at slice {slice} (earlier slices missing)"
+                    ));
+                }
+            }
+            Some(prev) if slice == prev.slice => {
+                if !prev.ended && ch_seq == prev.ch_seq + 1 {
+                    return;
+                }
+                if !prev.ended && ch_seq > prev.ch_seq + 1 {
+                    let missing_frames = ch_seq - prev.ch_seq - 1;
+                    let cap = u64::try_from(header.max_payload_size()).expect("usize fits in u64");
+                    let missing_bytes = missing_frames.checked_mul(cap);
+                    write_diagnostic(&format!(
+                        "neotape-extractor: warning: salvage detected {missing_frames} missing frame(s) in slice {slice} (ch_seq {}..{ch_seq})",
+                        prev.ch_seq + 1
+                    ));
+                    output.on_salvage_gap(missing_bytes);
+                } else {
+                    write_diagnostic(&format!(
+                        "neotape-extractor: warning: salvage detected unexpected frame sequence in slice {slice} (prev_ch_seq={} ended={} cur_ch_seq={ch_seq})",
+                        prev.ch_seq, prev.ended
+                    ));
+                    output.on_salvage_gap(None);
+                }
+            }
+            Some(prev) if slice > prev.slice => {
+                if prev.ended && ch_seq == 1 {
+                    if slice > prev.slice + 1 {
+                        write_diagnostic(&format!(
+                            "neotape-extractor: warning: salvage skipped missing slice(s) {}..={}",
+                            prev.slice + 1,
+                            slice - 1
+                        ));
+                    }
+                    return;
+                }
+                write_diagnostic(&format!(
+                    "neotape-extractor: warning: salvage gap across slice boundary (prev slice {} ended={}, next slice {slice} ch_seq={ch_seq})",
+                    prev.slice, prev.ended
+                ));
+                output.on_salvage_gap(None);
+            }
+            Some(prev) => {
+                write_diagnostic(&format!(
+                    "neotape-extractor: warning: salvage detected out-of-order slice {slice} after slice {}",
+                    prev.slice
+                ));
+                output.on_salvage_gap(None);
+            }
+        }
+    }
+
     fn emit_accepted_payload(
         &mut self,
         header: &neotape_core::format::FrameHeader,
         payload: &[u8],
-        output: &mut dyn Write,
+        output: &mut dyn ExtractorContentSink,
         catalog_output: &mut Option<Box<dyn Write>>,
     ) -> Result<(), String> {
         if let Some(required) = self.require_payload_kind
@@ -248,13 +331,14 @@ impl ExtractorState {
             }
             ChannelType::Content => {
                 if self
-                    .output_slice_seq
-                    .is_some_and(|prev| prev != header.slice_seq_num)
+                    .last_content
+                    .is_some_and(|prev| prev.slice != header.slice_seq_num)
                 {
                     output
                         .flush()
                         .map_err(|e| format!("flush output failed: {e}"))?;
                 }
+                self.notify_salvage_content_gap(header, output);
                 output
                     .write_all(payload)
                     .map_err(|e| format!("write output failed: {e}"))?;
@@ -265,9 +349,23 @@ impl ExtractorState {
                     u64::try_from(payload.len()).expect("payload fits in u64"),
                     Ordering::Relaxed,
                 );
-                self.output_slice_seq = Some(header.slice_seq_num);
+                self.last_content = Some(ContentCursor {
+                    slice: header.slice_seq_num,
+                    ch_seq: header.channel_frame_seq_num,
+                    ended: header.is_end(),
+                });
             }
             ChannelType::ArchiveEnd => {
+                if self.mode == ValidationMode::Salvage
+                    && let Some(prev) = self.last_content
+                    && !prev.ended
+                {
+                    write_diagnostic(&format!(
+                        "neotape-extractor: warning: salvage reached archive_end before slice {} ended",
+                        prev.slice
+                    ));
+                    output.on_salvage_gap(None);
+                }
                 output
                     .flush()
                     .map_err(|e| format!("flush output failed: {e}"))?;
@@ -300,9 +398,6 @@ impl ExtractorState {
         match decision {
             FrameDecision::SalvageSkipped { warning } => {
                 write_diagnostic(&format!("neotape-extractor: {warning}"));
-                if self.emitted_content_bytes > 0 {
-                    output.on_salvage_gap();
-                }
                 self.counters.input_bytes.fetch_add(
                     u64::try_from(data.len()).expect("usize fits in u64"),
                     Ordering::Relaxed,
@@ -679,7 +774,7 @@ pub fn run_tcp_extractor(
         debug: opts.debug,
         saw_archive_end: false,
         warned_sig_notice: false,
-        output_slice_seq: None,
+        last_content: None,
         emitted_content_bytes: 0,
         processed_frames: 0,
         fatal_error: None,

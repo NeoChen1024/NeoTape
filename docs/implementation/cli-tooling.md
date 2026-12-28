@@ -404,12 +404,21 @@ neotape-read --spool ./in --connect unix:///tmp/extractor.sock
 Extraction policy flags (`neotape-extractor --extract-dir` and `mt-pax --extract`):
 
 By default, the extractor restores `01777` mode bits and strips `setuid` and
-`setgid` bits. It overwrites existing entries without following symlinks. It
-allows symlink targets, skips `c` and `b` device nodes with a warning, and
-restores ownership only when running as root. Non-fatal per-entry OS errors
-log a message, allow remaining entries to finish, and exit with status `1`.
-With `--salvage --extract-dir`, skipped frames resync forward on 512-byte
-blocks and log interrupted filenames.
+`setgid` bits. If ownership restoration fails with `--preserve-special-bits`,
+the extractor strips `setuid` and `setgid` bits and logs a warning. The
+extractor overwrites existing entries without following symlinks. It allows
+symlink targets, skips `c` and `b` device nodes with a warning, and restores
+ownership only when running as root. In `--salvage --extract-dir` mode,
+intra-slice frame gaps inside a file leave a zero-filled hole and preserve
+remaining bytes. If a gap crosses a header or slice boundary, the extractor
+logs the affected filename and resyncs on 512-byte blocks.
+
+Extraction stops immediately on storage faults (`ENOSPC`, `EDQUOT`, `EIO`,
+`EROFS`). Outside `--salvage`, extraction also stops on PAX decode errors,
+unsafe paths, and `--reject-unsafe-symlinks` violations. On other per-entry OS
+errors (such as `EACCES`, `EINVAL`, `EPERM`, or `EXDEV`), the extractor logs
+the error and continues. If any per-entry error occurs, the extractor exits
+with status `1` after finalizing directories.
 
 - `--reject-unsafe-symlinks`: reject symlinks (and hardlinks to symlinks) whose
   target is absolute, contains `..` after a name, or escapes the root.

@@ -126,9 +126,31 @@ enum DecoderState {
         filled: usize,
         skipped_blocks: u64,
     },
-    /// Reached clean end-of-archive (first all-zero 512-byte block); ignore trailing zero
-    /// padding blocks (standard tar blocking factor), reject non-zero trailing garbage.
-    EndOfArchive,
+    /// Reached clean end-of-archive (first all-zero 512-byte block); buffer 512-byte blocks
+    /// so salvage resync after trailing non-zero bytes stays block-aligned (n1).
+    EndOfArchive {
+        buf: [u8; TAR_BLOCK_SIZE],
+        filled: usize,
+    },
+}
+
+/// Outcome of advancing [`PaxStreamDecoder`] across a known-length salvage frame gap (M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SalvageGapOutcome {
+    /// Gap lies strictly inside the active regular file; caller should seek forward by
+    /// `missing_bytes` (leaving a zero-filled hole) and keep streaming the file's tail.
+    SeekActiveFile { missing_bytes: u64 },
+    /// Gap covers the remainder of the active regular file (and at most its 512-byte padding);
+    /// caller should zero-extend the file to its declared size and finalize it.
+    FinishActiveFile {
+        missing_file_bytes: u64,
+        total_missing: u64,
+    },
+    /// Gap fell strictly inside trailing block padding or after clean EOA; no file was damaged.
+    PreservedAlignment,
+    /// Gap crossed an entry header, PAX payload, or slice boundary; decoder entered 512-byte
+    /// resync mode and caller should close any active truncated file.
+    EnteredResync,
 }
 
 impl fmt::Debug for DecoderState {
@@ -169,7 +191,10 @@ impl fmt::Debug for DecoderState {
                 .field("filled", filled)
                 .field("skipped_blocks", skipped_blocks)
                 .finish(),
-            Self::EndOfArchive => f.write_str("EndOfArchive"),
+            Self::EndOfArchive { filled, .. } => f
+                .debug_struct("EndOfArchive")
+                .field("filled", filled)
+                .finish(),
         }
     }
 }
@@ -221,6 +246,87 @@ impl PaxStreamDecoder {
             filled: 0,
             skipped_blocks: 0,
         };
+    }
+
+    /// Advance the decoder across a salvage frame gap (M1).
+    ///
+    /// When `exact_missing_bytes` is `Some(missing)` (derived from intra-slice missing full
+    /// frames per `02-frame-header.md`) and falls within the active regular file or its trailing
+    /// padding, stream alignment is preserved without resyncing into file contents. Otherwise
+    /// the decoder transitions to 512-byte header resync mode.
+    pub fn handle_salvage_gap(&mut self, exact_missing_bytes: Option<u64>) -> SalvageGapOutcome {
+        if matches!(self.state, DecoderState::EndOfArchive { .. }) {
+            return SalvageGapOutcome::PreservedAlignment;
+        }
+        let Some(missing) = exact_missing_bytes.filter(|&n| n > 0) else {
+            self.enter_salvage_resync();
+            return SalvageGapOutcome::EnteredResync;
+        };
+        match &mut self.state {
+            DecoderState::FileData {
+                remaining,
+                pad_remaining,
+            } => {
+                if missing < *remaining && i64::try_from(missing).is_ok() {
+                    *remaining -= missing;
+                    SalvageGapOutcome::SeekActiveFile {
+                        missing_bytes: missing,
+                    }
+                } else {
+                    let total_left = remaining.saturating_add(
+                        u64::try_from(*pad_remaining).expect("usize fits in u64"),
+                    );
+                    if missing <= total_left {
+                        let missing_file_bytes = *remaining;
+                        let pad_consumed =
+                            usize::try_from(missing - *remaining).expect("<= pad_remaining");
+                        let new_pad = *pad_remaining - pad_consumed;
+                        self.state = if new_pad > 0 {
+                            DecoderState::Padding { remaining: new_pad }
+                        } else {
+                            DecoderState::Header {
+                                buf: [0u8; TAR_BLOCK_SIZE],
+                                filled: 0,
+                            }
+                        };
+                        SalvageGapOutcome::FinishActiveFile {
+                            missing_file_bytes,
+                            total_missing: missing,
+                        }
+                    } else {
+                        self.enter_salvage_resync();
+                        SalvageGapOutcome::EnteredResync
+                    }
+                }
+            }
+            DecoderState::Padding { remaining } => {
+                let rem_u64 = u64::try_from(*remaining).expect("usize fits in u64");
+                match missing.cmp(&rem_u64) {
+                    std::cmp::Ordering::Less => {
+                        *remaining -= usize::try_from(missing).expect("< remaining");
+                        SalvageGapOutcome::PreservedAlignment
+                    }
+                    std::cmp::Ordering::Equal => {
+                        self.state = DecoderState::Header {
+                            buf: [0u8; TAR_BLOCK_SIZE],
+                            filled: 0,
+                        };
+                        SalvageGapOutcome::PreservedAlignment
+                    }
+                    std::cmp::Ordering::Greater => {
+                        self.enter_salvage_resync();
+                        SalvageGapOutcome::EnteredResync
+                    }
+                }
+            }
+            DecoderState::Header { .. }
+            | DecoderState::PaxPayload { .. }
+            | DecoderState::Resyncing { .. } => {
+                self.enter_salvage_resync();
+                SalvageGapOutcome::EnteredResync
+            }
+            DecoderState::EndOfArchive { .. } => unreachable!("handled above"),
+        }
     }
 
     /// Returns `true` if a zero end-of-archive block was decoded.
@@ -315,23 +421,48 @@ impl PaxStreamDecoder {
                         };
                     }
                 }
-                DecoderState::EndOfArchive => {
-                    if input.iter().any(|&b| b != 0) {
-                        if self.salvage {
-                            sink.on_salvage_warning(
-                                "non-zero data after EOA marker in salvage mode; resyncing",
-                            );
-                            self.enter_salvage_resync();
-                        } else {
-                            return Err(PaxDecodeError::TrailingGarbageAfterEoa);
-                        }
-                    } else {
-                        input = &[];
+                DecoderState::EndOfArchive { buf, filled } => {
+                    let take = (TAR_BLOCK_SIZE - *filled).min(input.len());
+                    buf[*filled..*filled + take].copy_from_slice(&input[..take]);
+                    *filled += take;
+                    input = &input[take..];
+                    if !self.salvage && buf[..*filled].iter().any(|&b| b != 0) {
+                        return Err(PaxDecodeError::TrailingGarbageAfterEoa);
+                    }
+                    if *filled == TAR_BLOCK_SIZE {
+                        let block = *buf;
+                        *filled = 0;
+                        self.handle_eoa_block(&block, sink)?;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn handle_eoa_block(
+        &mut self,
+        block: &[u8; TAR_BLOCK_SIZE],
+        sink: &mut dyn PaxDecodeSink,
+    ) -> Result<(), PaxDecodeError> {
+        if is_all_zero(block) {
+            return Ok(());
+        }
+        if !self.salvage {
+            return Err(PaxDecodeError::TrailingGarbageAfterEoa);
+        }
+        sink.on_salvage_warning("non-zero data after EOA marker in salvage mode; resyncing");
+        self.next_pax = None;
+        if is_valid_resync_header(block) {
+            self.handle_header_or_resync(block, sink)
+        } else {
+            self.state = DecoderState::Resyncing {
+                buf: [0u8; TAR_BLOCK_SIZE],
+                filled: 0,
+                skipped_blocks: 1,
+            };
+            Ok(())
+        }
     }
 
     fn finish_file_data(
@@ -414,9 +545,14 @@ impl PaxStreamDecoder {
             ));
         }
         match self.state {
-            DecoderState::EndOfArchive
-            | DecoderState::Header { filled: 0, .. }
-            | DecoderState::Resyncing { .. } => Ok(()),
+            DecoderState::EndOfArchive { buf, filled } => {
+                if !self.salvage && buf[..filled].iter().any(|&b| b != 0) {
+                    Err(PaxDecodeError::TrailingGarbageAfterEoa)
+                } else {
+                    Ok(())
+                }
+            }
+            DecoderState::Header { filled: 0, .. } | DecoderState::Resyncing { .. } => Ok(()),
             DecoderState::Header { .. } => Err(PaxDecodeError::UnexpectedEof(
                 "truncated 512-byte tar header block",
             )),
@@ -445,7 +581,10 @@ impl PaxStreamDecoder {
             }
             // Stop at the first all-zero 512-byte block (matching GNU tar and bsdtar).
             self.saw_eoa = true;
-            self.state = DecoderState::EndOfArchive;
+            self.state = DecoderState::EndOfArchive {
+                buf: [0u8; TAR_BLOCK_SIZE],
+                filled: 0,
+            };
             return Ok(());
         }
 
@@ -1115,5 +1254,46 @@ mod tests {
         assert!(dec.saw_eoa());
         assert_eq!(sink.entries.len(), 1);
         assert_eq!(sink.entries[0].0.path, b"plain.txt");
+    }
+
+    #[test]
+    fn salvage_eoa_resync_stays_512_aligned_across_unaligned_chunks() {
+        let m1 = PaxEntryMeta {
+            path: b"first.txt".to_vec(),
+            kind: PlanKind::Regular,
+            mode: 0o644,
+            size: 5,
+            mtime: Some(PlanTimestamp { sec: 1_700_000_000, nsec: 0 }),
+            uid: Some(1000),
+            uname: Vec::new(),
+            gid: Some(1000),
+            gname: Vec::new(),
+            link_target: None,
+            rdev: None,
+        };
+        let m2 = PaxEntryMeta {
+            path: b"second.txt".to_vec(),
+            ..m1.clone()
+        };
+        let mut stream = Vec::new();
+        write_entry_bytes(&m1, b"11111", &mut stream).unwrap();
+        write_eoa_marker(&mut stream).unwrap();
+        // Extra zero block followed by a valid entry after EOA.
+        stream.extend_from_slice(&[0u8; TAR_BLOCK_SIZE]);
+        write_entry_bytes(&m2, b"22222", &mut stream).unwrap();
+        write_eoa_marker(&mut stream).unwrap();
+
+        // Feed in 73-byte unaligned chunks so chunk boundaries cross inside the EOA zero padding (n1).
+        let mut dec = PaxStreamDecoder::with_salvage(true);
+        let mut sink = CollectSink::default();
+        for chunk in stream.chunks(73) {
+            dec.feed(chunk, &mut sink).unwrap();
+        }
+        dec.finish().unwrap();
+        assert_eq!(sink.entries.len(), 2);
+        assert_eq!(sink.entries[0].0.path, b"first.txt");
+        assert_eq!(sink.entries[0].1, b"11111");
+        assert_eq!(sink.entries[1].0.path, b"second.txt");
+        assert_eq!(sink.entries[1].1, b"22222");
     }
 }

@@ -701,3 +701,253 @@ fn mt_pax_per_entry_nonfatal_error_continues_and_exits_1() {
     assert!(String::from_utf8_lossy(&cont_out.stderr).contains("errors=1"));
     assert_eq!(fs::read(cont_dst.join("survivor.txt")).unwrap(), b"survived");
 }
+
+fn append_raw_ustar_file(out: &mut Vec<u8>, path: &[u8], payload: &[u8]) {
+    let mut blk = [0u8; 512];
+    blk[..path.len()].copy_from_slice(path);
+    blk[100..108].copy_from_slice(b"0000644\0");
+    blk[108..116].copy_from_slice(b"0001750\0");
+    blk[116..124].copy_from_slice(b"0001750\0");
+    blk[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
+    blk[136..148].copy_from_slice(b"14567012345\0");
+    blk[148..156].fill(b' ');
+    blk[156] = b'0';
+    blk[257..263].copy_from_slice(b"ustar\0");
+    blk[263..265].copy_from_slice(b"00");
+    let sum: u32 = blk.iter().map(|&b| u32::from(b)).sum();
+    blk[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    out.extend_from_slice(&blk);
+    out.extend_from_slice(payload);
+    let rem = payload.len() % 512;
+    if rem != 0 {
+        out.resize(out.len() + (512 - rem), 0);
+    }
+}
+
+fn build_m1_salvage_source(src: &Path) -> Vec<u8> {
+    fs::create_dir_all(src.join("d0")).unwrap();
+    fs::write(src.join("d0/keep.txt"), b"ORIGINAL-KEEP").unwrap();
+
+    let mut inner_tar = Vec::new();
+    write_entry_bytes(
+        &make_raw_meta(b"d0/keep.txt", PlanKind::Regular, 0o644, 9),
+        b"CLOBBERED",
+        &mut inner_tar,
+    )
+    .unwrap();
+    append_raw_ustar_file(&mut inner_tar, b"/etc/trap", b"trap");
+    write_entry_bytes(
+        &make_raw_meta(b"leaked_inner.txt", PlanKind::Regular, 0o644, 4),
+        b"leak",
+        &mut inner_tar,
+    )
+    .unwrap();
+    write_eoa_marker(&mut inner_tar).unwrap();
+    inner_tar.resize(32_768, 0x7E);
+    fs::write(src.join("nested.tar"), &inner_tar).unwrap();
+
+    let big_data: Vec<u8> = (0u32..65_536)
+        .map(|i| u8::try_from(((i.wrapping_mul(17)) % 251) + 1).unwrap())
+        .collect();
+    fs::write(src.join("big.bin"), &big_data).unwrap();
+    fs::write(src.join("tail.txt"), b"TAIL-INTACT").unwrap();
+    big_data
+}
+
+#[test]
+fn salvage_extract_dir_preserves_nested_tar_large_file_and_detects_missing_frame_and_volume() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("m1_src");
+    let big_data = build_m1_salvage_source(&src);
+
+    let plan = tmp.path().join("m1.plan");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+            .args(["-C"])
+            .arg(&src)
+            .args(["-o"])
+            .arg(&plan)
+            .args(["--progress=never", "d0", "nested.tar", "big.bin", "tail.txt"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    let spool = tmp.path().join("spool");
+    fs::create_dir(&spool).unwrap();
+    let arch_sock = tmp.path().join("m1-arch.sock");
+    let arch_uri = format!("unix://{}", arch_sock.display());
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["-l", &arch_uri, "-p"])
+            .arg(&plan)
+            .args(["-b", "4K", "-B", "64K", "-n", "m1-salv", "--progress=never"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&arch_sock, &mut arch);
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(["-c", &arch_uri, "--spool"])
+            .arg(&spool)
+            .arg("--progress=never")
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    assert_eq!(arch.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+
+    // Locate content frames inside NT000001.NTS (NT000000.NTS is ch_catalog).
+    let nts1 = spool.join("NT000001.NTS");
+    let mut raw = fs::read(&nts1).unwrap();
+    let n_frames = raw.len() / 4096;
+    assert!(n_frames >= 28, "expected >= 28 content frames, got {n_frames}");
+    // Corrupt frame 5 (inside nested.tar) and completely DELETE frame 18 (inside big.bin -> m1!).
+    raw[5 * 4096 + 600] ^= 0xff;
+    let mut edited = Vec::with_capacity(raw.len() - 4096);
+    edited.extend_from_slice(&raw[..18 * 4096]);
+    edited.extend_from_slice(&raw[19 * 4096..]);
+    fs::write(&nts1, &edited).unwrap();
+
+    let ext_sock = tmp.path().join("m1-ext.sock");
+    let ext_uri = format!("unix://{}", ext_sock.display());
+    let dst = tmp.path().join("m1_dst");
+    let mut ext = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &ext_uri, "--salvage", "--extract-dir"])
+            .arg(&dst)
+            .arg("--progress=never")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&ext_sock, &mut ext);
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+            .args(["-c", &ext_uri, "--spool"])
+            .arg(&spool)
+            .arg("--progress=never")
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    let ext_out = ext.wait_with_timeout(Duration::from_secs(10));
+    let ext_err = String::from_utf8_lossy(&ext_out.stderr);
+    assert_eq!(ext_out.status.code(), Some(0), "stderr:\n{ext_err}");
+    assert_eq!(fs::read(dst.join("d0/keep.txt")).unwrap(), b"ORIGINAL-KEEP");
+    assert!(!dst.join("leaked_inner.txt").exists());
+    assert_eq!(fs::read(dst.join("tail.txt")).unwrap(), b"TAIL-INTACT");
+    let got_big = fs::read(dst.join("big.bin")).unwrap();
+    assert_eq!(got_big.len(), big_data.len());
+    let matching_bytes = got_big
+        .iter()
+        .zip(big_data.iter())
+        .filter(|(a, b)| a == b)
+        .count();
+    assert_eq!(matching_bytes, big_data.len() - 3584);
+    assert!(
+        ext_err.contains("nested.tar") && ext_err.contains("big.bin"),
+        "expected both damaged filenames on stderr:\n{ext_err}"
+    );
+}
+
+#[test]
+fn salvage_extract_dir_detects_missing_middle_volume_m1() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("vol_src");
+    fs::create_dir(&src).unwrap();
+    for i in 0..16u32 {
+        fs::write(
+            src.join(format!("f_{i:02}.bin")),
+            vec![u8::try_from(i + 1).unwrap(); 4096],
+        )
+        .unwrap();
+    }
+
+    let arch_sock = tmp.path().join("v3-arch.sock");
+    let arch_uri = format!("unix://{}", arch_sock.display());
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["-l", &arch_uri, "-C"])
+            .arg(&src)
+            .args(["-b", "4K", "-B", "64K", "-n", "v3-salv", "--progress=never", "."])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&arch_sock, &mut arch);
+
+    let mut vols = Vec::new();
+    for idx in 1..=5u32 {
+        let v = tmp.path().join(format!("vol{idx}"));
+        fs::create_dir(&v).unwrap();
+        let w = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(["-c", &arch_uri, "--spool"])
+            .arg(&v)
+            .args(["--max-volume-bytes", "32K", "--progress=never"])
+            .output()
+            .unwrap();
+        vols.push(v);
+        if w.status.code() == Some(0) {
+            break;
+        }
+        assert_eq!(w.status.code(), Some(3), "stderr: {}", String::from_utf8_lossy(&w.stderr));
+    }
+    assert!(vols.len() >= 3, "expected >= 3 volumes, got {}", vols.len());
+    assert_eq!(arch.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+
+    // Skip vol2 completely; restore only vol1 and vol3..last!
+    let ext_sock = tmp.path().join("v3-ext.sock");
+    let ext_uri = format!("unix://{}", ext_sock.display());
+    let dst = tmp.path().join("v3_dst");
+    let mut ext = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &ext_uri, "--salvage", "--extract-dir"])
+            .arg(&dst)
+            .arg("--progress=never")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&ext_sock, &mut ext);
+    for (idx, v) in vols.iter().enumerate() {
+        if idx == 1 {
+            continue;
+        }
+        let r = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+            .args(["-c", &ext_uri, "--spool"])
+            .arg(v)
+            .arg("--progress=never")
+            .output()
+            .unwrap();
+        assert_eq!(r.status.code(), Some(0), "reader stderr: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    let ext_out = ext.wait_with_timeout(Duration::from_secs(10));
+    let ext_err = String::from_utf8_lossy(&ext_out.stderr);
+    assert_eq!(ext_out.status.code(), Some(0), "stderr:\n{ext_err}");
+    assert!(
+        ext_err.contains("missing frame(s)") && ext_err.contains("salvage gap"),
+        "expected sequence-gap diagnostic when volume 2 is omitted:\n{ext_err}"
+    );
+    let mut intact = 0u32;
+    for i in 0..16u32 {
+        if let Ok(got) = fs::read(dst.join(format!("f_{i:02}.bin")))
+            && got == vec![u8::try_from(i + 1).unwrap(); 4096]
+        {
+            intact += 1;
+        }
+    }
+    assert!(intact >= 8, "expected >= 8 intact files from vol1+vol3, got {intact}");
+}
