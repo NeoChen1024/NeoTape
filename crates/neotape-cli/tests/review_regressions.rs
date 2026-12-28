@@ -1014,8 +1014,9 @@ fn salvage_interrupts_idle_reader_and_rejects_zero_recovered_frames() {
     );
     assert_eq!(fs::read(&out_b).unwrap(), b"");
 
-    // Case C (N2): spool with offset-0 corrupted content file followed by archive_end in
-    // next file -> salvage warns with both emitted=0 and declared=<payload.len()>.
+    // Case C: spool with offset-0 corrupted first content frame followed by archive_end in
+    // next file recovers frames 2..3 (losing only frame 1) and warns with content byte mismatch;
+    // when all content frames are missing, salvage warns with emitted=0 declared=<payload.len()>.
     let (records, payload) = build_four_frame_archive([0x74u8; 32], "n2-offset0");
     let mut bad_magic_f1 = records[0].clone();
     bad_magic_f1[0] ^= 0xFF;
@@ -1031,13 +1032,31 @@ fn salvage_interrupts_idle_reader_and_rejects_zero_recovered_frames() {
     let res_c = run_salvage_over_spools(&[&n2_spool], &out_c, false);
     assert_eq!(res_c.status.code(), Some(0));
     let err_c = String::from_utf8_lossy(&res_c.stderr);
-    let expected_warn = format!(
+    let recovered_c = payload.len() - 3584;
+    let expected_partial = format!(
+        "content byte mismatch: emitted={recovered_c} declared={}",
+        payload.len()
+    );
+    assert!(
+        err_c.contains(&expected_partial),
+        "expected mismatch warning ({expected_partial}) in stderr:\n{err_c}"
+    );
+    assert_eq!(fs::read(&out_c).unwrap(), &payload[3584..]);
+
+    let end_only_spool = tmp.path().join("n2-end-only");
+    fs::create_dir(&end_only_spool).unwrap();
+    fs::write(end_only_spool.join("NT000000.NTS"), &records[3]).unwrap();
+    let out_d = tmp.path().join("n2-empty.out");
+    let res_d = run_salvage_over_spools(&[&end_only_spool], &out_d, false);
+    assert_eq!(res_d.status.code(), Some(0));
+    let err_d = String::from_utf8_lossy(&res_d.stderr);
+    let expected_zero = format!(
         "content byte mismatch: emitted=0 declared={}",
         payload.len()
     );
     assert!(
-        err_c.contains(&expected_warn),
-        "expected N2 mismatch warning ({expected_warn}) in stderr:\n{err_c}"
+        err_d.contains(&expected_zero),
+        "expected zero-emitted mismatch warning ({expected_zero}) in stderr:\n{err_d}"
     );
 }
 

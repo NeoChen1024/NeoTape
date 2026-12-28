@@ -172,6 +172,9 @@ pub struct SpoolReader {
     current_file: Option<File>,
     file_num: u64,
     block_size: usize,
+    /// Last confirmed NeoTape record size in this spool, used as a safe fallback if the
+    /// first 12 bytes of a later tape file are corrupted (avoiding an 8 MiB over-read).
+    prev_block_size: usize,
 }
 
 impl SpoolReader {
@@ -185,6 +188,7 @@ impl SpoolReader {
             current_file: None,
             file_num: 0,
             block_size: 0,
+            prev_block_size: 0,
         };
         reader.open_file(0)?;
         Ok((reader, scan.warnings))
@@ -222,13 +226,200 @@ impl SpoolReader {
             .into_owned();
         let file_num = self.file_num;
         // Re-detect the record size at the start of every tape file so a damaged archive_end
-        // never mis-frames a following appended archive with a different block size.
+        // never mis-frames a following appended archive with a different block size, while
+        // retaining `prev_block_size` as a fallback if bytes 0..12 of the next file are damaged.
+        if self.block_size != 0 {
+            self.prev_block_size = self.block_size;
+        }
         self.block_size = 0;
         self.open_file(self.index + 1)?;
         Ok(RecordEvent::Filemark {
             file_num,
             source_name,
         })
+    }
+
+    /// Validate a candidate record size `cand != prev_block_size` at the start of a spool file.
+    /// Returns `Some(record)` if `cand` is confirmed (by hash integrity or next-record magic),
+    /// or `None` after rewinding to `FIXED_HEADER_SIZE` so caller falls back to `prev_block_size`.
+    fn probe_new_block_size(
+        &mut self,
+        header_prefix: &[u8],
+        cand: usize,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>, MediaError> {
+        let mut probe = vec![0u8; cand];
+        probe[..FIXED_HEADER_SIZE].copy_from_slice(header_prefix);
+        let file = self.current_file.as_mut().expect("file open");
+        let extra = read_full_or_eof(file, &mut probe[FIXED_HEADER_SIZE..], path)?;
+        if FIXED_HEADER_SIZE + extra == cand {
+            if verify_record_integrity(&probe).is_ok() {
+                self.block_size = cand;
+                self.prev_block_size = cand;
+                return Ok(Some(probe));
+            }
+            let mut next_magic = [0u8; 8];
+            let next_got = read_full_or_eof(file, &mut next_magic, path)?;
+            if next_got == 8 && has_frame_magic(&next_magic) {
+                file.seek(SeekFrom::Start(
+                    u64::try_from(cand).expect("usize fits in u64"),
+                ))
+                .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
+                self.block_size = cand;
+                self.prev_block_size = cand;
+                return Ok(Some(probe));
+            }
+            if next_got == 0 {
+                // Single-record file of exact size `cand`: accept `cand` unless `prev_block_size`
+                // aligns with a valid second NeoTape record inside it.
+                let mut prev_has_magic = false;
+                if self.prev_block_size < cand {
+                    let prev_off = u64::try_from(self.prev_block_size).expect("usize fits in u64");
+                    if file.seek(SeekFrom::Start(prev_off)).is_ok() {
+                        let mut prev_magic = [0u8; 8];
+                        if read_full_or_eof(file, &mut prev_magic, path)? == 8
+                            && has_frame_magic(&prev_magic)
+                        {
+                            prev_has_magic = true;
+                        }
+                    }
+                }
+                if !prev_has_magic {
+                    file.seek(SeekFrom::Start(
+                        u64::try_from(cand).expect("usize fits in u64"),
+                    ))
+                    .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
+                    self.block_size = cand;
+                    self.prev_block_size = cand;
+                    return Ok(Some(probe));
+                }
+            }
+        }
+        // Candidate size failed both integrity and next-record magic; rewind to byte 512
+        // and fall back to `prev_block_size`.
+        file.seek(SeekFrom::Start(
+            u64::try_from(FIXED_HEADER_SIZE).expect("const fits"),
+        ))
+        .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
+        Ok(None)
+    }
+
+    /// When the very first file in a spool (`prev_block_size == 0`) has corrupted bytes in
+    /// `0..12`, scan 1 KiB-aligned offsets in `buf` for a cryptographically valid second NeoTape
+    /// frame whose offset equals its own `block_size_kib * 1024`. If found, rewind the file to
+    /// that record boundary and truncate `buf` to record 0 so only 1 record is lost.
+    fn try_recover_first_file_block_size(
+        &mut self,
+        buf: &mut Vec<u8>,
+        path: &Path,
+    ) -> Result<(), MediaError> {
+        let orig_pos = u64::try_from(buf.len()).expect("usize fits in u64");
+        let mut seeked = false;
+        let mut off = 4096usize;
+        while off + FIXED_HEADER_SIZE <= buf.len() {
+            if has_frame_magic(&buf[off..])
+                && let Ok((_, kib)) = parse_common_prefix(&buf[off..])
+                && usize::from(kib) * 1024 == off
+            {
+                let valid = if off.saturating_mul(2) <= buf.len() {
+                    verify_record_integrity(&buf[off..off * 2]).is_ok()
+                } else {
+                    // For block sizes > 4 MiB, read record 1 directly from the file to verify.
+                    seeked = true;
+                    let file = self.current_file.as_mut().expect("file open");
+                    if file
+                        .seek(SeekFrom::Start(u64::try_from(off).expect("usize fits in u64")))
+                        .is_ok()
+                    {
+                        let mut rec1 = vec![0u8; off];
+                        read_full_or_eof(file, &mut rec1, path)? == off
+                            && verify_record_integrity(&rec1).is_ok()
+                    } else {
+                        false
+                    }
+                };
+                if valid {
+                    let file = self.current_file.as_mut().expect("file open");
+                    file.seek(SeekFrom::Start(
+                        u64::try_from(off).expect("usize fits in u64"),
+                    ))
+                    .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
+                    buf.truncate(off);
+                    self.block_size = off;
+                    self.prev_block_size = off;
+                    return Ok(());
+                }
+            }
+            off += 1024;
+        }
+        if seeked {
+            let file = self.current_file.as_mut().expect("file open");
+            file.seek(SeekFrom::Start(orig_pos))
+                .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
+        }
+        Ok(())
+    }
+
+    /// Resolve `self.block_size` at the start of a spool file (`self.block_size == 0`).
+    /// Returns `Ok(Some(record))` when the entire first record has already been read (either via
+    /// block-size probing or unframed non-NeoTape BOT read), or `Ok(None)` when `self.block_size`
+    /// is now set and caller should finish reading the current record.
+    fn resolve_file_block_size(
+        &mut self,
+        buf: &mut Vec<u8>,
+        got: usize,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>, MediaError> {
+        if got == FIXED_HEADER_SIZE && has_frame_magic(buf) {
+            if let Ok((_, kib)) = parse_common_prefix(buf) {
+                let cand = usize::from(kib) * 1024;
+                if self.prev_block_size != 0 && cand != self.prev_block_size {
+                    if let Some(record) = self.probe_new_block_size(buf, cand, path)? {
+                        if let Ok((hdr, _)) = verify_record_integrity(&record)
+                            && hdr.channel_type == ChannelType::ArchiveEnd
+                        {
+                            self.prev_block_size = self.block_size;
+                            self.block_size = 0;
+                        }
+                        return Ok(Some(record));
+                    }
+                    self.block_size = self.prev_block_size;
+                } else {
+                    self.block_size = cand;
+                    self.prev_block_size = cand;
+                }
+                return Ok(None);
+            }
+            if self.prev_block_size != 0 {
+                self.block_size = self.prev_block_size;
+                return Ok(None);
+            }
+            let mut rest = vec![0u8; MAX_BLOCK_SIZE - FIXED_HEADER_SIZE];
+            let extra = {
+                let file = self.current_file.as_mut().expect("file open");
+                read_full_or_eof(file, &mut rest, path)?
+            };
+            buf.extend_from_slice(&rest[..extra]);
+            self.try_recover_first_file_block_size(buf, path)?;
+            return Ok(Some(std::mem::take(buf)));
+        }
+        if self.prev_block_size != 0 {
+            // Magic bytes damaged on a later file after NeoTape framing was already seen:
+            // keep the previous record size so only this single record is lost.
+            self.block_size = self.prev_block_size;
+            return Ok(None);
+        }
+        // Non-NeoTape prefix file (or first spool file with damaged magic bytes): read up to
+        // MAX_BLOCK_SIZE and check whether a verified NeoTape record 1 begins at its block boundary.
+        let mut rest = vec![0u8; MAX_BLOCK_SIZE - got];
+        let extra = {
+            let file = self.current_file.as_mut().expect("file open");
+            read_full_or_eof(file, &mut rest, path)?
+        };
+        buf.truncate(got);
+        buf.extend_from_slice(&rest[..extra]);
+        self.try_recover_first_file_block_size(buf, path)?;
+        Ok(Some(std::mem::take(buf)))
     }
 }
 
@@ -258,41 +449,14 @@ impl MediaDevice for SpoolReader {
             return self.end_of_file();
         }
 
-        if self.block_size == 0 {
-            if got == FIXED_HEADER_SIZE && has_frame_magic(&buf) {
-                if let Ok((_, kib)) = parse_common_prefix(&buf) {
-                    self.block_size = usize::from(kib) * 1024;
-                } else {
-                    // Corrupted NeoTape prefix at start of stream: return the whole file
-                    // (capped at MAX_BLOCK_SIZE) so conformance tools can report the exact error.
-                    let mut rest = vec![0u8; MAX_BLOCK_SIZE - FIXED_HEADER_SIZE];
-                    let extra = {
-                        let file = self.current_file.as_mut().expect("file open");
-                        read_full_or_eof(file, &mut rest, &path)?
-                    };
-                    buf.extend_from_slice(&rest[..extra]);
-                    return Ok(RecordEvent::Record {
-                        data: buf,
-                        file_num,
-                        source_name,
-                    });
-                }
-            } else {
-                // Non-NeoTape prefix file (for example a BOT tar dumped by neotape-dump):
-                // yield up to MAX_BLOCK_SIZE bytes as a raw non-NeoTape record so callers skip it.
-                let mut rest = vec![0u8; MAX_BLOCK_SIZE - got];
-                let extra = {
-                    let file = self.current_file.as_mut().expect("file open");
-                    read_full_or_eof(file, &mut rest, &path)?
-                };
-                buf.truncate(got);
-                buf.extend_from_slice(&rest[..extra]);
-                return Ok(RecordEvent::Record {
-                    data: buf,
-                    file_num,
-                    source_name,
-                });
-            }
+        if self.block_size == 0
+            && let Some(data) = self.resolve_file_block_size(&mut buf, got, &path)?
+        {
+            return Ok(RecordEvent::Record {
+                data,
+                file_num,
+                source_name,
+            });
         }
 
         let size = self.block_size;
@@ -319,6 +483,7 @@ impl MediaDevice for SpoolReader {
         if let Ok((hdr, _)) = verify_record_integrity(&buf)
             && hdr.channel_type == ChannelType::ArchiveEnd
         {
+            self.prev_block_size = self.block_size;
             self.block_size = 0;
         }
 
@@ -347,6 +512,7 @@ impl MediaDevice for SpoolReader {
 
     fn rewind(&mut self) -> Result<(), MediaError> {
         self.block_size = 0;
+        self.prev_block_size = 0;
         self.open_file(0)
     }
 
@@ -359,7 +525,10 @@ impl MediaDevice for SpoolReader {
             return Ok(());
         }
         // Reset cached block size so skipping over an archive boundary re-detects the next
-        // archive's record size cleanly.
+        // archive's record size cleanly while preserving `prev_block_size` as a damage fallback.
+        if self.block_size != 0 {
+            self.prev_block_size = self.block_size;
+        }
         self.block_size = 0;
         let step = usize::try_from(count).unwrap_or(0);
         self.open_file(self.index.saturating_add(step))
@@ -894,5 +1063,38 @@ mod tests {
         rr.skip_files((u64::MAX / 2) + 1).unwrap();
         assert!(t0.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(rr.next_record().unwrap(), RecordEvent::End);
+    }
+
+    #[test]
+    fn spool_corrupt_prefix_bytes_on_later_file_loses_only_one_record() {
+        let (a1, _) = make_archive_records(4, 0x11, b"first-file-4k");
+        let (b1, b2) = make_archive_records(4, 0x11, b"second-file-4k");
+        // Flip offset 0 (magic), offset 8 (version), offset 9 (kind), and offset 10 (block_size_kib
+        // changed from 4 to 1028 KiB): each must fall back to prev_block_size (4 KiB) so record 2
+        // (`b2`) in the same tape file is still read cleanly.
+        for (off, xor) in [(0usize, 0x01u8), (8, 0x02), (9, 0x04), (10, 0x04)] {
+            let dir = TempDir::new().unwrap();
+            let mut b1_bad = b1.clone();
+            b1_bad[off] ^= xor;
+            {
+                let mut w = SpoolWriter::open(dir.path()).unwrap();
+                w.write_record(&a1).unwrap();
+                w.write_filemark(1).unwrap();
+                w.write_record(&b1_bad).unwrap();
+                w.write_record(&b2).unwrap();
+                w.write_filemark(1).unwrap();
+            }
+            let mut r = SpoolReader::open(dir.path()).unwrap();
+            assert!(matches!(r.read_record().unwrap(), RecordEvent::Record { ref data, .. } if data == &a1));
+            assert!(matches!(r.read_record().unwrap(), RecordEvent::Filemark { .. }));
+            assert!(matches!(
+                r.read_record().unwrap(),
+                RecordEvent::Record { ref data, file_num: 1, .. } if data.len() == 4096
+            ));
+            assert!(matches!(
+                r.read_record().unwrap(),
+                RecordEvent::Record { ref data, file_num: 1, .. } if data == &b2
+            ));
+        }
     }
 }

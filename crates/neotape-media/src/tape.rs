@@ -589,8 +589,11 @@ impl RecordReader {
     /// Skip forward across `count` filemarks (`MTFSF` on tape, O(1) index jump on spool).
     /// Latches at `RecordEvent::End` cleanly if EOD is reached.
     pub fn skip_files(&mut self, mut count: u64) -> Result<(), MediaError> {
+        // Linux `st` encodes `MTFSF` into a 24-bit signed SCSI `SPACE` count (`0x7F_FFFF` max),
+        // so clamp every step to avoid truncating or inverting large counts on tape drives.
+        const MAX_MTFSF_STEP: u64 = 0x7F_FFFF;
         while count > 0 && !self.ended {
-            let step = i32::try_from(count.min(i32::MAX as u64)).expect("clamped to i32::MAX");
+            let step = i32::try_from(count.min(MAX_MTFSF_STEP)).expect("clamped to 24-bit signed");
             if let Err(err) = self.device.space_fwd_filemarks(step) {
                 if self.device.status()?.eod() {
                     self.ended = true;

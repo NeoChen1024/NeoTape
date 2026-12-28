@@ -687,7 +687,7 @@ impl ArchiveSummary {
         }
         let block_bytes = u64::from(self.identity.volume_block_size_kib) * 1024;
         let mut prev_vol: Option<u64> = None;
-        let mut end_vol_count = 0usize;
+        let mut saw_matching_end_vol = false;
         for v in &self.volumes {
             if prev_vol.is_some_and(|p| v.volume_seq <= p) {
                 return Err(format!(
@@ -724,19 +724,17 @@ impl ArchiveSummary {
                 }
                 prev_sl = s;
             }
-            if v.has_archive_end {
-                end_vol_count += 1;
-                if v.volume_seq != self.archive_end.volume_seq {
-                    return Err(format!(
-                        "volume {} marks has_archive_end=true but archive_end.volume_seq is {}",
-                        v.volume_seq, self.archive_end.volume_seq
-                    ));
-                }
+            // A lost ACK on `archive_end` can leave a physical copy on two consecutive volumes,
+            // so multiple volumes may set `has_archive_end = true` as long as `archive_end.volume_seq`
+            // is one of them.
+            if v.has_archive_end && v.volume_seq == self.archive_end.volume_seq {
+                saw_matching_end_vol = true;
             }
         }
-        if end_vol_count != 1 {
+        if !saw_matching_end_vol {
             return Err(format!(
-                "expected exactly one volume with has_archive_end=true, got {end_vol_count}"
+                "no volume with volume_seq={} marks has_archive_end=true",
+                self.archive_end.volume_seq
             ));
         }
         Ok(())
@@ -1017,5 +1015,41 @@ mod tests {
         });
         let empty = tz.finish(0, 0, [0x33; 32]).unwrap();
         assert_eq!(ArchiveSummary::from_json(&empty.to_json()).unwrap(), empty);
+
+        // Replayed archive_end across two volumes sets has_archive_end=true on both volumes.
+        let mut tr = SummaryTracker::new("scan", sample_identity());
+        tr.observe_frame(ObservedFrame {
+            volume_seq: 1,
+            media_file_num: Some(0),
+            global_seq: 1,
+            slice_seq: 1,
+            channel_type: ChannelType::Content,
+            payload_bytes: 512,
+            record_bytes: 4096,
+            is_replay: false,
+        });
+        tr.observe_frame(ObservedFrame {
+            volume_seq: 1,
+            media_file_num: Some(1),
+            global_seq: 2,
+            slice_seq: 0,
+            channel_type: ChannelType::ArchiveEnd,
+            payload_bytes: 0,
+            record_bytes: 4096,
+            is_replay: false,
+        });
+        tr.observe_frame(ObservedFrame {
+            volume_seq: 2,
+            media_file_num: Some(0),
+            global_seq: 2,
+            slice_seq: 0,
+            channel_type: ChannelType::ArchiveEnd,
+            payload_bytes: 0,
+            record_bytes: 4096,
+            is_replay: true,
+        });
+        let replayed = tr.finish(1, 512, [0x44; 32]).unwrap();
+        assert!(replayed.volumes[0].has_archive_end && replayed.volumes[1].has_archive_end);
+        assert_eq!(ArchiveSummary::from_json(&replayed.to_json()).unwrap(), replayed);
     }
 }

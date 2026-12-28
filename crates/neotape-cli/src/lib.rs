@@ -326,33 +326,26 @@ pub fn validate_summary_output_path(path: Option<&Path>) -> Result<(), CliError>
     Ok(())
 }
 
-/// Pre-opened atomic summary report writer created at startup so missing parent
-/// directories or permission errors fail before streaming media.
+/// Validated summary output path whose destination directory was write-probed at startup
+/// (removing the probe file immediately so SIGTERM/Ctrl-C leaves no stray temporary file).
+#[derive(Debug)]
 pub struct SummaryOutputHandle {
     path: PathBuf,
-    writer: AtomicOutputWriter,
-}
-
-impl std::fmt::Debug for SummaryOutputHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SummaryOutputHandle")
-            .field("path", &self.path)
-            .finish_non_exhaustive()
-    }
 }
 
 impl SummaryOutputHandle {
-    /// Validate and pre-open a staging temporary file for `--summary-output <FILE>`.
+    /// Validate `--summary-output <FILE>` and probe writability at startup without keeping a
+    /// temporary file around during long runs.
     pub fn open(path: Option<&Path>) -> Result<Option<Self>, CliError> {
         validate_summary_output_path(path)?;
         let Some(path) = path else {
             return Ok(None);
         };
-        let writer = AtomicOutputWriter::open(Some(path))
+        let probe = AtomicOutputWriter::open(Some(path))
             .map_err(|e| CliError::runtime(format!("open summary {}: {e}", path.display())))?;
+        drop(probe);
         Ok(Some(Self {
             path: path.to_path_buf(),
-            writer,
         }))
     }
 
@@ -364,7 +357,7 @@ impl SummaryOutputHandle {
     /// Write and atomically publish `summary`. When `archive_committed_on_media` is true,
     /// errors explicitly state that the archive itself already completed on media.
     pub fn finish(
-        mut self,
+        self,
         summary: &ArchiveSummary,
         archive_committed_on_media: bool,
     ) -> Result<(), CliError> {
@@ -374,10 +367,13 @@ impl SummaryOutputHandle {
         } else {
             "failed to "
         };
-        self.writer.write_all(json.as_bytes()).map_err(|e| {
+        let mut writer = AtomicOutputWriter::open(Some(&self.path)).map_err(|e| {
+            CliError::runtime(format!("{prefix}open summary {}: {e}", self.path.display()))
+        })?;
+        writer.write_all(json.as_bytes()).map_err(|e| {
             CliError::runtime(format!("{prefix}write summary {}: {e}", self.path.display()))
         })?;
-        self.writer.finish().map_err(|e| {
+        writer.finish().map_err(|e| {
             CliError::runtime(format!(
                 "{prefix}publish summary {}: {e}",
                 self.path.display()

@@ -273,6 +273,8 @@ struct ReadMediaState {
     /// Tracks an active multi-file fast skip `(target_uid, max_intermediate_files)` so an
     /// overshoot into EOD or a following appended archive probes backward for `archive_end`.
     last_multi_skip: Option<([u8; 32], u64)>,
+    /// Records already read via 1-record lookahead that must be forwarded in order.
+    pending_forward: VecDeque<ForwardedRecord>,
 }
 
 enum SelectedRecordAction {
@@ -433,6 +435,205 @@ fn apply_pending_media_seek(
     Ok(true)
 }
 
+fn corrupt_forwarded_record(data: Vec<u8>) -> ForwardedRecord {
+    ForwardedRecord {
+        ack_seq: raw_global_seq(&data),
+        data,
+        volume_seq: 0,
+        slice_seq: 0,
+        stop_media_after_send: false,
+    }
+}
+
+enum ProbeResolution {
+    Forward(ForwardedRecord),
+    Continue,
+    Stop,
+}
+
+fn apply_skip_files(
+    reader: &mut RecordReader,
+    media_state: &mut ReadMediaState,
+    req: &SelectSlicesRequest,
+    hdr: &neotape_core::format::FrameHeader,
+    n: u64,
+) -> Result<(), CliError> {
+    reader
+        .skip_files(n)
+        .map_err(|e| CliError::runtime(e.to_string()))?;
+    media_state.skipped_tapefiles += n;
+    if n > 1
+        && let Some(uid) = req.archive_uid
+        && hdr.archive_uid == uid
+    {
+        media_state.last_multi_skip = Some((uid, n - 1));
+    }
+    Ok(())
+}
+
+/// Resolve a damaged (or magic-corrupted) first record of a tape file using the immediately
+/// following record from the same tape file so damaged target headers (including UID or magic
+/// bit flips) are never misclassified as foreign/BOT files and skipped.
+fn resolve_corrupt_head_with_probe(
+    reader: &mut RecordReader,
+    media_state: &mut ReadMediaState,
+    req: &mut SelectSlicesRequest,
+    first_corrupt: Vec<u8>,
+    second_data: Vec<u8>,
+    debug: bool,
+) -> Result<ProbeResolution, CliError> {
+    if let Ok((hdr2, _)) = verify_record_integrity(&second_data) {
+        if let Some(want_uid) = req.archive_uid
+            && hdr2.archive_uid != want_uid
+        {
+            write_diagnostic(
+                "neotape-read: warning: skipping corrupt non-target tape file while searching for selected archive_uid",
+            );
+            reader
+                .skip_file()
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            media_state.skipped_tapefiles += 1;
+            return Ok(ProbeResolution::Continue);
+        }
+        return match decide_selected_record(req, &hdr2, second_data, media_state, debug) {
+            SelectedRecordAction::Forward(fwd2) => {
+                media_state.pending_forward.push_back(fwd2);
+                Ok(ProbeResolution::Forward(corrupt_forwarded_record(
+                    first_corrupt,
+                )))
+            }
+            SelectedRecordAction::SkipFiles(n) => {
+                apply_skip_files(reader, media_state, req, &hdr2, n)?;
+                Ok(ProbeResolution::Continue)
+            }
+            SelectedRecordAction::StopVolume => Ok(ProbeResolution::Stop),
+        };
+    }
+
+    // Both the first and second records failed integrity; skip as foreign only if an explicit
+    // archive_uid is requested and neither record's raw UID header matches it.
+    let matches_target = req.archive_uid.is_none_or(|want_uid| {
+        raw_header_archive_uid(&first_corrupt) == Some(&want_uid)
+            || raw_header_archive_uid(&second_data) == Some(&want_uid)
+    });
+    if !matches_target {
+        write_diagnostic(
+            "neotape-read: warning: skipping corrupt non-target tape file while searching for selected archive_uid",
+        );
+        reader
+            .skip_file()
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        media_state.skipped_tapefiles += 1;
+        return Ok(ProbeResolution::Continue);
+    }
+    media_state
+        .pending_forward
+        .push_back(corrupt_forwarded_record(second_data));
+    Ok(ProbeResolution::Forward(corrupt_forwarded_record(
+        first_corrupt,
+    )))
+}
+
+fn handle_non_magic_prefix_select(
+    reader: &mut RecordReader,
+    media_state: &mut ReadMediaState,
+    req: &mut SelectSlicesRequest,
+    first_data: Vec<u8>,
+    counters: &TransferCounters,
+    debug: bool,
+) -> Result<ProbeResolution, CliError> {
+    match reader
+        .next_record()
+        .map_err(|e| CliError::runtime(e.to_string()))?
+    {
+        RecordEvent::End => {
+            media_state.skipped_prefix_records += 1;
+            Ok(ProbeResolution::Stop)
+        }
+        RecordEvent::Filemark { .. } => {
+            media_state.skipped_prefix_records += 1;
+            media_state.filemarks += 1;
+            Ok(ProbeResolution::Continue)
+        }
+        RecordEvent::Record {
+            data: next_data, ..
+        } => {
+            counters.input_bytes.fetch_add(
+                u64::try_from(next_data.len()).expect("usize fits in u64"),
+                Ordering::Relaxed,
+            );
+            if !has_frame_magic(&next_data) {
+                // Two consecutive non-magic records confirm a non-NeoTape BOT prefix file.
+                media_state.skipped_prefix_records += 2;
+                reader
+                    .skip_file()
+                    .map_err(|e| CliError::runtime(e.to_string()))?;
+                media_state.skipped_tapefiles += 1;
+                return Ok(ProbeResolution::Continue);
+            }
+            media_state.saw_neotape_frame = true;
+            resolve_corrupt_head_with_probe(reader, media_state, req, first_data, next_data, debug)
+        }
+    }
+}
+
+fn handle_corrupt_before_target(
+    reader: &mut RecordReader,
+    media_state: &mut ReadMediaState,
+    req: &mut SelectSlicesRequest,
+    first_corrupt: Vec<u8>,
+    want_uid: [u8; 32],
+    counters: &TransferCounters,
+    debug: bool,
+) -> Result<ProbeResolution, CliError> {
+    match reader
+        .next_record()
+        .map_err(|e| CliError::runtime(e.to_string()))?
+    {
+        RecordEvent::End => {
+            if raw_header_archive_uid(&first_corrupt) == Some(&want_uid) {
+                Ok(ProbeResolution::Forward(corrupt_forwarded_record(
+                    first_corrupt,
+                )))
+            } else {
+                write_diagnostic(
+                    "neotape-read: warning: skipping corrupt non-target tape file while searching for selected archive_uid",
+                );
+                Ok(ProbeResolution::Stop)
+            }
+        }
+        RecordEvent::Filemark { .. } => {
+            media_state.filemarks += 1;
+            if raw_header_archive_uid(&first_corrupt) == Some(&want_uid) {
+                Ok(ProbeResolution::Forward(corrupt_forwarded_record(
+                    first_corrupt,
+                )))
+            } else {
+                write_diagnostic(
+                    "neotape-read: warning: skipping corrupt non-target tape file while searching for selected archive_uid",
+                );
+                Ok(ProbeResolution::Continue)
+            }
+        }
+        RecordEvent::Record {
+            data: next_data, ..
+        } => {
+            counters.input_bytes.fetch_add(
+                u64::try_from(next_data.len()).expect("usize fits in u64"),
+                Ordering::Relaxed,
+            );
+            resolve_corrupt_head_with_probe(
+                reader,
+                media_state,
+                req,
+                first_corrupt,
+                next_data,
+                debug,
+            )
+        }
+    }
+}
+
 fn read_next_media_record(
     reader: &mut RecordReader,
     media_state: &mut ReadMediaState,
@@ -440,6 +641,9 @@ fn read_next_media_record(
     counters: &TransferCounters,
     debug: bool,
 ) -> Result<Option<ForwardedRecord>, CliError> {
+    if let Some(fwd) = media_state.pending_forward.pop_front() {
+        return Ok(Some(fwd));
+    }
     let mut select = select;
     if !apply_pending_media_seek(reader, media_state, select.as_deref(), debug)? {
         return Ok(None);
@@ -465,43 +669,46 @@ fn read_next_media_record(
                     Ordering::Relaxed,
                 );
                 if !media_state.saw_neotape_frame && !has_frame_magic(&data) {
-                    media_state.skipped_prefix_records += 1;
-                    if select.is_some() {
-                        reader
-                            .skip_file()
-                            .map_err(|e| CliError::runtime(e.to_string()))?;
-                        media_state.skipped_tapefiles += 1;
+                    if let Some(ref mut req) = select {
+                        match handle_non_magic_prefix_select(
+                            reader,
+                            media_state,
+                            req,
+                            data,
+                            counters,
+                            debug,
+                        )? {
+                            ProbeResolution::Forward(fwd) => return Ok(Some(fwd)),
+                            ProbeResolution::Continue => continue,
+                            ProbeResolution::Stop => return Ok(None),
+                        }
                     }
+                    media_state.skipped_prefix_records += 1;
                     continue;
                 }
                 media_state.saw_neotape_frame = true;
 
-                // Forward structurally damaged records belonging to the target archive so normal
-                // mode fails with exact diagnostics and `--salvage` skips them. When searching for
-                // an explicit `archive_uid` before entering it, skip damaged foreign tape files
-                // with a warning so intact later archives on the same volume remain restorable.
                 let Ok((hdr, _)) = verify_record_integrity(&data) else {
                     media_state.last_multi_skip = None;
-                    if let Some(want_uid) = select.as_ref().and_then(|r| r.archive_uid)
-                        && !media_state.entered_target_archive
-                        && raw_header_archive_uid(&data) != Some(&want_uid)
+                    if !media_state.entered_target_archive
+                        && let Some(ref mut req) = select
+                        && let Some(want_uid) = req.archive_uid
                     {
-                        write_diagnostic(
-                            "neotape-read: warning: skipping corrupt non-target tape file while searching for selected archive_uid",
-                        );
-                        reader
-                            .skip_file()
-                            .map_err(|e| CliError::runtime(e.to_string()))?;
-                        media_state.skipped_tapefiles += 1;
-                        continue;
+                        match handle_corrupt_before_target(
+                            reader,
+                            media_state,
+                            req,
+                            data,
+                            want_uid,
+                            counters,
+                            debug,
+                        )? {
+                            ProbeResolution::Forward(fwd) => return Ok(Some(fwd)),
+                            ProbeResolution::Continue => continue,
+                            ProbeResolution::Stop => return Ok(None),
+                        }
                     }
-                    return Ok(Some(ForwardedRecord {
-                        ack_seq: raw_global_seq(&data),
-                        data,
-                        volume_seq: 0,
-                        slice_seq: 0,
-                        stop_media_after_send: false,
-                    }));
+                    return Ok(Some(corrupt_forwarded_record(data)));
                 };
 
                 if let Some((uid, max_steps)) = media_state.last_multi_skip.take()
@@ -514,16 +721,7 @@ fn read_next_media_record(
                     match decide_selected_record(req, &hdr, data, media_state, debug) {
                         SelectedRecordAction::Forward(fwd) => return Ok(Some(fwd)),
                         SelectedRecordAction::SkipFiles(n) => {
-                            reader
-                                .skip_files(n)
-                                .map_err(|e| CliError::runtime(e.to_string()))?;
-                            media_state.skipped_tapefiles += n;
-                            if n > 1
-                                && let Some(uid) = req.archive_uid
-                                && hdr.archive_uid == uid
-                            {
-                                media_state.last_multi_skip = Some((uid, n - 1));
-                            }
+                            apply_skip_files(reader, media_state, req, &hdr, n)?;
                             continue;
                         }
                         SelectedRecordAction::StopVolume => return Ok(None),

@@ -448,15 +448,18 @@ impl ExtractorState {
             Ok(d) => d,
             Err(e) => {
                 // Non-existent requested slices at archive_end return `ValidationError::ArchiveEnd`
-                // and must fail immediately; missing earlier slices return `ValidationError::Sequence`
-                // and stay recoverable as a wrong-volume connection.
-                let wrong_volume_candidate = if self.is_partial() {
-                    matches!(
-                        e,
-                        ValidationError::Sequence(_) | ValidationError::IdentityMismatch(_)
-                    )
-                } else {
+                // and must fail immediately. Once at least one frame has already been accepted
+                // from a prior volume (`processed_frames > 0`), any other first-frame rejection
+                // on a new connection is recoverable (matching full restore). Before any frame
+                // is accepted in partial mode, only wrong-slice / wrong-archive errors recover.
+                let wrong_volume_candidate = if self.processed_frames > 0 {
                     !matches!(e, ValidationError::ArchiveEnd(_))
+                } else {
+                    self.is_partial()
+                        && matches!(
+                            e,
+                            ValidationError::Sequence(_) | ValidationError::IdentityMismatch(_)
+                        )
                 };
                 return RecordOutcome::ValidationRejected {
                     message: e.to_string(),
@@ -644,6 +647,33 @@ enum FrameStep {
     Disconnect,
 }
 
+/// Send an error diagnostic, half-close writes, and briefly drain unread pipelined bytes
+/// from `client` so closing the socket does not emit TCP RST before the reader receives the error.
+fn send_error_and_drain(client: &mut SocketStream, text: &str) {
+    use std::io::Read as _;
+    use std::time::{Duration, Instant};
+
+    let _ = client.send_error(text);
+    let _ = client.shutdown_write();
+    let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut discard = [0u8; 8192];
+    while Instant::now() < deadline {
+        match client.read(&mut discard) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+}
+
 fn handle_reader_frame(
     client: &mut SocketStream,
     payload: &[u8],
@@ -655,7 +685,7 @@ fn handle_reader_frame(
 ) -> FrameStep {
     if *outstanding_credits == 0 {
         let err = "frame_record exceeded granted credits".to_owned();
-        let _ = client.send_error(&err);
+        send_error_and_drain(client, &err);
         state.fatal_error = Some(err);
         return FrameStep::Disconnect;
     }
@@ -673,8 +703,7 @@ fn handle_reader_frame(
         }
         RecordOutcome::LocalIoError(err) => {
             write_diagnostic(&format!("neotape-extractor: {err}"));
-            let _ = client.send_error(&err);
-            let _ = client.shutdown_write();
+            send_error_and_drain(client, &err);
             state.fatal_error = Some(err);
             return FrameStep::Disconnect;
         }
@@ -682,7 +711,7 @@ fn handle_reader_frame(
             message: err,
             wrong_volume_candidate,
         } => {
-            let _ = client.send_error(format!("frame validation failed: {err}"));
+            send_error_and_drain(client, &format!("frame validation failed: {err}"));
             state.validator.abort_pending_replay();
             // Recoverable wrong-volume rejection: if prior volumes were already accepted
             // (or in partial restore before any frame was accepted) and this connection

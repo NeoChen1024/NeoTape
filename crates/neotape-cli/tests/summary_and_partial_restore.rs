@@ -875,3 +875,101 @@ fn partial_restore_archive_uid_skips_corrupt_earlier_foreign_archive() {
     assert!(String::from_utf8_lossy(&reads_b[0].stderr).contains("skipping corrupt non-target tape file"));
     assert_eq!(fs::read(dst_b.join("targetB.bin")).unwrap(), fs::read(src_b.join("targetB.bin")).unwrap());
 }
+
+#[test]
+fn target_uid_and_magic_header_bitflips_are_not_skipped_and_sigterm_leaves_no_summary_tmp() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. SIGTERM while waiting for writers leaves no stray temporary summary file behind.
+    let probe_dir = tmp.path().join("sigterm_sum_dir");
+    fs::create_dir(&probe_dir).unwrap();
+    let probe_sum = probe_dir.join("out.summary.json");
+    let probe_sock = tmp.path().join("probe_sigterm.sock");
+    let mut raw_wait = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+            .args(["-l", &format!("unix://{}", probe_sock.display()), "-i", "/dev/null"])
+            .args(["--summary-output"]).arg(&probe_sum)
+            .stderr(Stdio::piped()).spawn().unwrap(),
+    );
+    wait_for_socket(&probe_sock, &mut raw_wait);
+    let pid = raw_wait.0.as_ref().unwrap().id();
+    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    let _ = raw_wait.wait_with_timeout(Duration::from_secs(5));
+    assert_eq!(
+        fs::read_dir(&probe_dir).unwrap().count(),
+        0,
+        "SIGTERM must not leave stray summary temporary files"
+    );
+
+    // 2. Archive with --catalog none and 4 small files in slice 1 (multi-frame slice).
+    let src = tmp.path().join("src_hdr_flip");
+    fs::create_dir(&src).unwrap();
+    for i in 1..=4usize {
+        fs::write(src.join(format!("g{i}.bin")), vec![u8::try_from(0x60 + i).unwrap(); 3072]).unwrap();
+    }
+    let plan = tmp.path().join("hf.plan");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+            .args(["-C"]).arg(&src).args(["--slice-size", "64K", "-o"]).arg(&plan).arg(".")
+            .status().unwrap().code(),
+        Some(0)
+    );
+    let sock = tmp.path().join("hf.sock");
+    let sum = tmp.path().join("hf.summary.json");
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["-l", &format!("unix://{}", sock.display()), "-p"]).arg(&plan)
+            .args(["--catalog", "none", "-b", "4K", "--summary-output"]).arg(&sum)
+            .stderr(Stdio::piped()).spawn().unwrap(),
+    );
+    wait_for_socket(&sock, &mut arch);
+    let base_spool = tmp.path().join("hf_spool");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(["-c", &format!("unix://{}", sock.display()), "--spool"]).arg(&base_spool)
+            .status().unwrap().code(),
+        Some(0)
+    );
+    assert_eq!(arch.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+    let uid_out = Command::new("python3")
+        .args(["-c", "import json,sys; print(json.load(open(sys.argv[1]))['archive']['archive_uid'])"])
+        .arg(&sum).output().unwrap();
+    let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_owned();
+
+    // Flip offset 85 (archive_uid) AND offset 0 (magic) on record 0 of slice 1:
+    // - normal mode --archive-uid must fail immediately (exit 1), NOT skip slice 1;
+    // - --salvage --archive-uid must recover the remaining intact files from slice 1.
+    for (tag, flip_off) in [("uid85", 85usize), ("magic0", 0usize)] {
+        let sp = tmp.path().join(format!("hf_spool_{tag}"));
+        fs::create_dir(&sp).unwrap();
+        for entry in fs::read_dir(&base_spool).unwrap() {
+            let p = entry.unwrap().path();
+            let dst = sp.join(p.file_name().unwrap());
+            let mut bytes = fs::read(&p).unwrap();
+            if p.file_name().unwrap() == "NT000000.NTS" {
+                bytes[flip_off] ^= 0x01;
+            }
+            fs::write(&dst, &bytes).unwrap();
+        }
+        let (ext_strict, _) = run_partial_extractor_readers(
+            &tmp.path().join(format!("strict_{tag}.sock")),
+            &["-o", tmp.path().join(format!("strict_{tag}.pax")).to_str().unwrap(), "--archive-uid", &uid, "--slices", "1"],
+            std::slice::from_ref(&sp),
+            &[1],
+        );
+        assert_eq!(ext_strict.status.code(), Some(1), "{tag} normal mode must fail loudly");
+
+        let dst_salv = tmp.path().join(format!("salv_{tag}"));
+        let (ext_salv, _) = run_partial_extractor_readers(
+            &tmp.path().join(format!("salv_{tag}.sock")),
+            &["--extract-dir", dst_salv.to_str().unwrap(), "--salvage", "--archive-uid", &uid, "--slices", "1"],
+            std::slice::from_ref(&sp),
+            &[0],
+        );
+        assert_eq!(ext_salv.status.code(), Some(0), "{tag} salvage stderr:\n{}", String::from_utf8_lossy(&ext_salv.stderr));
+        assert!(
+            fs::read_dir(&dst_salv).unwrap().count() >= 2,
+            "{tag} salvage must recover intact trailing files from slice 1 instead of skipping the file"
+        );
+    }
+}
