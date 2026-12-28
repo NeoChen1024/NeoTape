@@ -239,45 +239,44 @@ impl SpoolReader {
         })
     }
 
-    /// A tape file holds consecutive frames of one channel, so the record at 0-based `index`
-    /// has `channel_frame_seq_num > index`. Nested `.NTS` files embedded inside a BOT bundle or
-    /// archive payload restart at 1 and fail this check.
-    fn possible_at_index(header: &[u8], index: usize) -> bool {
-        raw_header_channel_frame_seq(header)
-            .is_some_and(|seq| seq > u64::try_from(index).expect("usize fits in u64"))
+    /// A tape file holds consecutive frames of one channel, so a record of `rec_size` bytes at
+    /// `file_off` starts on a record boundary and has `channel_frame_seq_num` greater than its
+    /// 0-based index. Nested `.NTS` files embedded inside a BOT bundle or archive payload restart
+    /// at 1 and fail this check.
+    fn possible_at(header: &[u8], file_off: u64, rec_size: usize) -> bool {
+        let size = u64::try_from(rec_size).expect("usize fits in u64");
+        file_off.is_multiple_of(size)
+            && raw_header_channel_frame_seq(header).is_some_and(|seq| seq > file_off / size)
     }
 
-    /// Return the record size `rec_size` of the first cryptographically verified NeoTape record
-    /// at a non-zero multiple of `rec_size` inside `data` (handles 1 or more damaged/zeroed
-    /// leading records at the start of a tape file).
+    /// Return `(off, rec_size)` of the first cryptographically verified NeoTape record strictly
+    /// after `base` inside `data` whose absolute file offset `base + off` is aligned to `rec_size`
+    /// with a valid `channel_frame_seq_num` (handles damaged/zeroed leading regions of any size).
     fn verified_subsequent_record_size(
         data: &[u8],
         base: u64,
         file: &mut File,
         path: &Path,
-    ) -> Result<Option<usize>, MediaError> {
-        let mut off = 4096usize;
+    ) -> Result<Option<(usize, usize)>, MediaError> {
+        let mut off = if base == 0 { 4096usize } else { 1024usize };
         while off + FIXED_HEADER_SIZE <= data.len() {
             if has_frame_magic(&data[off..])
                 && let Ok((_, kib)) = parse_common_prefix(&data[off..])
             {
                 let rec_size = usize::from(kib) * 1024;
-                if off.is_multiple_of(rec_size)
-                    && Self::possible_at_index(&data[off..], off / rec_size)
-                {
+                let file_off = base + u64::try_from(off).expect("usize fits in u64");
+                if Self::possible_at(&data[off..], file_off, rec_size) {
                     let ok = if off.saturating_add(rec_size) <= data.len() {
                         verify_record_integrity(&data[off..off + rec_size]).is_ok()
                     } else {
-                        file.seek(SeekFrom::Start(
-                            base + u64::try_from(off).expect("usize fits in u64"),
-                        ))
-                        .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
+                        file.seek(SeekFrom::Start(file_off))
+                            .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?;
                         let mut rec = vec![0u8; rec_size];
                         read_full_or_eof(file, &mut rec, path)? == rec_size
                             && verify_record_integrity(&rec).is_ok()
                     };
                     if ok {
-                        return Ok(Some(rec_size));
+                        return Ok(Some((off, rec_size)));
                     }
                 }
             }
@@ -286,34 +285,25 @@ impl SpoolReader {
         Ok(None)
     }
 
-    /// Resolve `self.block_size` at the start of a spool file (`self.block_size == 0`).
-    /// Order: (1) header's declared size if the record verifies, (2) a verified subsequent record
-    /// aligned to a multiple of its own size field with valid `channel_frame_seq_num`, (3) an
-    /// unverified second header whose offset equals its own size field and `ch_seq > 1`, (4)
-    /// `prev_block_size` (or `own`), else unframed BOT prefix chunks.
+    /// Resolve `self.block_size` while unframed (`self.block_size == 0`).
+    /// Order: (1) header's declared size if verified and valid at `base`, (2) a verified subsequent
+    /// record aligned in the file with valid `channel_frame_seq_num`, then at `base == 0` only:
+    /// (3) an unverified second header at its own size with `ch_seq > 1`, (4) `prev_block_size`
+    /// (or `own`), else unframed BOT prefix chunks.
     fn resolve_file_block_size(
         &mut self,
-        buf: &mut Vec<u8>,
+        buf: &[u8],
         got: usize,
         path: &Path,
     ) -> Result<Option<Vec<u8>>, MediaError> {
         let file = self.current_file.as_mut().expect("file open");
-        // All seeks are relative to `base` (start of the record being read). If `base > 0` with
-        // `block_size == 0`, we are already streaming an unframed >MAX_BLOCK_SIZE BOT file:
-        // keep streaming raw chunks forward without probing mid-file (which could match a nested
-        // `.NTS` file inside a large BOT tar).
+        // All seeks are relative to `base` (start of the current read). At `base > 0`, earlier
+        // MAX_BLOCK_SIZE chunks had no usable record (either a large BOT file or a large damaged
+        // prefix), so only verified records possible at their absolute file offset start framing.
         let base = file
             .stream_position()
             .map_err(|e| MediaError::io(path.display().to_string(), "seek", e))?
             - u64::try_from(got).expect("usize fits in u64");
-        if base > 0 {
-            let mut rest = vec![0u8; MAX_BLOCK_SIZE - got];
-            let extra = read_full_or_eof(file, &mut rest, path)?;
-            buf.truncate(got);
-            buf.extend_from_slice(&rest[..extra]);
-            return Ok(Some(std::mem::take(buf)));
-        }
-
         let own = if got == FIXED_HEADER_SIZE && has_frame_magic(buf) {
             parse_common_prefix(buf)
                 .ok()
@@ -333,7 +323,10 @@ impl SpoolReader {
             let mut rec = vec![0u8; cand];
             rec[..FIXED_HEADER_SIZE].copy_from_slice(buf);
             let n = read_full_or_eof(file, &mut rec[FIXED_HEADER_SIZE..], path)?;
-            if FIXED_HEADER_SIZE + n == cand && verify_record_integrity(&rec).is_ok() {
+            if FIXED_HEADER_SIZE + n == cand
+                && (base == 0 || Self::possible_at(&rec, base, cand))
+                && verify_record_integrity(&rec).is_ok()
+            {
                 self.prev_block_size = cand;
                 self.block_size = cand;
                 return Ok(Some(rec));
@@ -344,11 +337,19 @@ impl SpoolReader {
         let mut data = vec![0u8; MAX_BLOCK_SIZE];
         let n = read_full_or_eof(file, &mut data, path)?;
         data.truncate(n);
-        if let Some(rec_size) = Self::verified_subsequent_record_size(&data, base, file, path)? {
-            seek(file, rec_size)?;
-            data.truncate(rec_size);
+        if let Some((off, rec_size)) =
+            Self::verified_subsequent_record_size(&data, base, file, path)?
+        {
+            let first = if base == 0 { rec_size } else { off };
+            seek(file, first)?;
+            data.truncate(first);
             self.block_size = rec_size;
             self.prev_block_size = rec_size;
+            return Ok(Some(data));
+        }
+
+        if base > 0 {
+            seek(file, n)?;
             return Ok(Some(data));
         }
 
@@ -360,7 +361,11 @@ impl SpoolReader {
             .find(|&off| {
                 parse_common_prefix(&data[off..])
                     .is_ok_and(|(_, kib)| usize::from(kib) * 1024 == off)
-                    && Self::possible_at_index(&data[off..], 1)
+                    && Self::possible_at(
+                        &data[off..],
+                        u64::try_from(off).expect("usize fits in u64"),
+                        off,
+                    )
             })
         {
             seek(file, off)?;
@@ -419,7 +424,7 @@ impl MediaDevice for SpoolReader {
         }
 
         if self.block_size == 0
-            && let Some(data) = self.resolve_file_block_size(&mut buf, got, &path)?
+            && let Some(data) = self.resolve_file_block_size(&buf, got, &path)?
         {
             return Ok(RecordEvent::Record {
                 data,
@@ -1285,6 +1290,39 @@ mod tests {
                 assert_eq!(got_file1.len(), app.len(), "lead={lead_kib} app={app_kib} intact_from={intact_from}");
                 assert_eq!(got_file1[intact_from..], app[intact_from..]);
             }
+        }
+    }
+
+    #[test]
+    fn spool_recovers_records_behind_a_hole_larger_than_the_probe_window() {
+        // First tape file (no `prev_block_size`) with >=8 MiB leading zeros: covers exact 8 MiB
+        // boundary (`own` at `base > 0`), mid-window power-of-two (1 MiB behind 9 MiB hole),
+        // non-power-of-two `rec_size` with `off < rec_size` (3 MiB behind 8 MiB hole -> first
+        // intact record at 9 MiB, off = 1 MiB), and `off < 4 KiB` (5 KiB behind 8 MiB hole ->
+        // first intact record at 8195 KiB, off = 3 KiB).
+        for (kib, count, hole_bytes) in [
+            (1024u16, 11u64, 8usize << 20),
+            (1024, 11, 9 << 20),
+            (3072, 5, 8 << 20),
+            (5, 1645, 8 << 20),
+        ] {
+            let rec_size = usize::from(kib) * 1024;
+            let first_intact = hole_bytes.div_ceil(rec_size);
+            let slice = make_slice_records(kib, 0x33, count);
+            let mut bytes = slice.concat();
+            bytes[..hole_bytes].fill(0);
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("NT000000.NTS"), &bytes).unwrap();
+            let mut r = SpoolReader::open(dir.path()).unwrap();
+            let (mut total, mut valid) = (0usize, Vec::new());
+            while let RecordEvent::Record { data, .. } = r.read_record().unwrap() {
+                total += data.len();
+                if verify_record_integrity(&data).is_ok() {
+                    valid.push(data);
+                }
+            }
+            assert_eq!(total, bytes.len(), "kib={kib} hole={hole_bytes}");
+            assert_eq!(valid, slice[first_intact..], "kib={kib} hole={hole_bytes}");
         }
     }
 }
