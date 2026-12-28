@@ -1,5 +1,6 @@
 //! `neotape-inspect`: frame-by-frame inspection and full conformance validator.
 
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use neotape_cli::{
 };
 use neotape_core::common::{
     CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode,
-    json_quote_str,
 };
+use serde::Serialize;
 use neotape_core::format::{
     ArchiveEndSideband, ChannelType, FIXED_HEADER_SIZE, FrameHeader, compute_logical_frame_hash,
     decode_header, derive_frame_hash, has_frame_magic,
@@ -104,8 +105,11 @@ struct Cli {
     completions: Option<CliShell>,
 }
 
+#[derive(Serialize)]
 struct JsonFrameRow {
+    #[serde(rename = "frame")]
     frame_num: u64,
+    #[serde(rename = "file")]
     file_num: u64,
     volume_seq: Option<u64>,
     global_seq: Option<u64>,
@@ -114,10 +118,11 @@ struct JsonFrameRow {
     channel_seq: Option<u64>,
     payload_bytes: u64,
     flags: String,
+    #[serde(rename = "hash")]
     hash_status: &'static str,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 struct InspectStats {
     total_frames: u64,
     content_frames: u64,
@@ -284,10 +289,6 @@ fn print_summary(
     }
 }
 
-fn opt_u64_json(val: Option<u64>) -> String {
-    val.map_or_else(|| "null".to_owned(), |n| n.to_string())
-}
-
 #[derive(Clone, Copy)]
 enum InspectOutputMode {
     Summary,
@@ -295,59 +296,42 @@ enum InspectOutputMode {
     Json { include_frames: bool },
 }
 
-fn print_json_frames(frames: &[JsonFrameRow]) {
-    if frames.is_empty() {
-        println!("  \"frames\": []");
-        return;
-    }
-    println!("  \"frames\": [");
-    for (idx, row) in frames.iter().enumerate() {
-        let comma = if idx + 1 < frames.len() { "," } else { "" };
-        println!(
-            "    {{\"frame\":{},\"file\":{},\"volume_seq\":{},\"global_seq\":{},\"slice_seq\":{},\"channel\":{},\"channel_seq\":{},\"payload_bytes\":{},\"flags\":{},\"hash\":{}}}{comma}",
-            row.frame_num,
-            row.file_num,
-            opt_u64_json(row.volume_seq),
-            opt_u64_json(row.global_seq),
-            opt_u64_json(row.slice_seq),
-            json_quote_str(row.channel),
-            opt_u64_json(row.channel_seq),
-            row.payload_bytes,
-            json_quote_str(&row.flags),
-            json_quote_str(row.hash_status),
-        );
-    }
-    println!("  ]");
+#[derive(Serialize)]
+struct InspectJsonArchive {
+    archive_uid: String,
+    base_archive_uid: Option<String>,
+    archive_name: String,
+    created_utc: Option<String>,
+    payload_kind: &'static str,
+    volume_block_bytes: usize,
 }
 
-fn print_json_archive_header(hdr: &FrameHeader) {
-    let base_json = if hdr.has_base_archive() {
-        json_quote_str(&hex_encode(&hdr.base_archive_uid))
-    } else {
-        "null".to_owned()
-    };
-    let created_json = if hdr.created_utc == CREATED_UTC_UNSPECIFIED {
-        "null".to_owned()
-    } else {
-        json_quote_str(&format_utc_iso8601(hdr.created_utc))
-    };
-    println!("  \"archive\": {{");
-    println!(
-        "    \"archive_uid\": {},",
-        json_quote_str(&hex_encode(&hdr.archive_uid))
-    );
-    println!("    \"base_archive_uid\": {base_json},");
-    println!("    \"archive_name\": {},", json_quote_str(&hdr.archive_name));
-    println!("    \"created_utc\": {created_json},");
-    println!(
-        "    \"payload_kind\": {},",
-        json_quote_str(payload_kind_name(hdr.payload_kind))
-    );
-    println!("    \"volume_block_bytes\": {}", hdr.record_size());
-    println!("  }},");
+#[derive(Serialize)]
+struct InspectJsonArchiveEnd {
+    total_slices: u64,
+    total_content_bytes: u64,
+    archive_digest: String,
 }
 
-fn print_json_report(source_label: &str, session: &InspectSession, include_frames: bool) {
+#[derive(Serialize)]
+struct InspectJsonReport<'a> {
+    source: &'a str,
+    compliance: &'static str,
+    archive_completeness: &'static str,
+    stats: &'a InspectStats,
+    archive: Option<InspectJsonArchive>,
+    archive_end: Option<InspectJsonArchiveEnd>,
+    warnings: &'a [String],
+    issues: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frames: Option<&'a [JsonFrameRow]>,
+}
+
+fn print_json_report(
+    source_label: &str,
+    session: &InspectSession,
+    include_frames: bool,
+) -> Result<(), CliError> {
     let completeness =
         if session.starts_at_one && session.saw_archive_end && session.issues.is_empty() {
             "verified"
@@ -359,84 +343,37 @@ fn print_json_report(source_label: &str, session: &InspectSession, include_frame
     } else {
         "FAIL"
     };
-    let st = &session.stats;
-    println!("{{");
-    println!("  \"source\": {},", json_quote_str(source_label));
-    println!("  \"compliance\": {},", json_quote_str(compliance));
-    println!(
-        "  \"archive_completeness\": {},",
-        json_quote_str(completeness)
-    );
-    println!("  \"stats\": {{");
-    println!("    \"total_frames\": {},", st.total_frames);
-    println!("    \"content_frames\": {},", st.content_frames);
-    println!("    \"catalog_frames\": {},", st.catalog_frames);
-    println!("    \"archive_end_frames\": {},", st.archive_end_frames);
-    println!("    \"filemarks\": {},", st.filemarks);
-    println!("    \"prefix_records\": {},", st.prefix_records);
-    println!("    \"unsigned_frames\": {},", st.unsigned_frames);
-    println!("    \"signed_frames\": {},", st.signed_frames);
-    println!("    \"signed_unverified\": {},", st.signed_unverified);
-    println!("    \"signatures_verified\": {},", st.signatures_verified);
-    println!("    \"signature_errors\": {},", st.signature_errors);
-    println!("    \"replayed_frames\": {},", st.replayed_frames);
-    println!("    \"total_payload_bytes\": {}", st.total_payload_bytes);
-    println!("  }},");
-
-    if let Some(ref hdr) = session.last_header {
-        print_json_archive_header(hdr);
-    } else {
-        println!("  \"archive\": null,");
-    }
-
-    if let Some(end) = session.end_summary {
-        println!("  \"archive_end\": {{");
-        println!("    \"total_slices\": {},", end.total_slices);
-        println!("    \"total_content_bytes\": {},", end.total_content_bytes);
-        println!(
-            "    \"archive_digest\": {}",
-            json_quote_str(&hex_encode(&end.archive_digest))
-        );
-        println!("  }},");
-    } else {
-        println!("  \"archive_end\": null,");
-    }
-
-    if session.warnings.is_empty() {
-        println!("  \"warnings\": [],");
-    } else {
-        println!("  \"warnings\": [");
-        for (idx, warning) in session.warnings.iter().enumerate() {
-            let comma = if idx + 1 < session.warnings.len() {
-                ","
-            } else {
-                ""
-            };
-            println!("    {}{comma}", json_quote_str(warning));
-        }
-        println!("  ],");
-    }
-
-    let issues_comma = if include_frames { "," } else { "" };
-    if session.issues.is_empty() {
-        println!("  \"issues\": []{issues_comma}");
-    } else {
-        println!("  \"issues\": [");
-        for (idx, issue) in session.issues.iter().enumerate() {
-            let comma = if idx + 1 < session.issues.len() {
-                ","
-            } else {
-                ""
-            };
-            println!("    {}{comma}", json_quote_str(issue));
-        }
-        println!("  ]{issues_comma}");
-    }
-
-    if include_frames {
-        print_json_frames(&session.json_frames);
-    }
-    println!("}}");
+    let report = InspectJsonReport {
+        source: source_label,
+        compliance,
+        archive_completeness: completeness,
+        stats: &session.stats,
+        archive: session.last_header.as_ref().map(|hdr| InspectJsonArchive {
+            archive_uid: hex_encode(&hdr.archive_uid),
+            base_archive_uid: hdr
+                .has_base_archive()
+                .then(|| hex_encode(&hdr.base_archive_uid)),
+            archive_name: hdr.archive_name.clone(),
+            created_utc: (hdr.created_utc != CREATED_UTC_UNSPECIFIED)
+                .then(|| format_utc_iso8601(hdr.created_utc)),
+            payload_kind: payload_kind_name(hdr.payload_kind),
+            volume_block_bytes: hdr.record_size(),
+        }),
+        archive_end: session.end_summary.map(|end| InspectJsonArchiveEnd {
+            total_slices: end.total_slices,
+            total_content_bytes: end.total_content_bytes,
+            archive_digest: hex_encode(&end.archive_digest),
+        }),
+        warnings: &session.warnings,
+        issues: &session.issues,
+        frames: include_frames.then_some(session.json_frames.as_slice()),
+    };
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    serde_json::to_writer_pretty(&mut out, &report)
+        .map_err(|e| CliError::runtime(format!("failed to write JSON output: {e}")))?;
+    writeln!(out).map_err(|e| CliError::runtime(format!("failed to write JSON output: {e}")))?;
+    out.flush()
+        .map_err(|e| CliError::runtime(format!("failed to flush JSON output: {e}")))
 }
 
 struct InspectSession {
@@ -821,7 +758,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     }
 
     if cli.json {
-        print_json_report(&source.display_label(), &session, collect_json_frames);
+        print_json_report(&source.display_label(), &session, collect_json_frames)?;
     } else {
         if print_table {
             print_separator();

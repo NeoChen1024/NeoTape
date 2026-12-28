@@ -59,6 +59,17 @@ Release binaries live under `target/release/`. Use `cargo build --release
 - Comments explain intent, invariants, or non-obvious control flow, not the
   next statement.
 
+## Dependencies
+
+- Keep `rescue/` strictly free of external dependencies (pure C99, POSIX, and
+  vendored `3rdparty/BLAKE3/c/`).
+- In the Rust workspace, use mainstream, well-maintained crates for standard
+  formats and utilities (such as `serde`/`serde_json` for JSON, `jiff` for UTC
+  timestamps, `clap`, and cryptography) instead of hand-rolling replacements.
+- Hand-write code only for NeoTape-specific formats and protocols, or where
+  ecosystem crates cannot enforce NeoTape's exact semantics and safety
+  boundaries (such as `neotape-pax` and Linux `st` `ioctl`/`SG_IO` wrappers).
+
 ## Code sharing
 
 - Search existing crate APIs before adding parsers, codecs, I/O, progress, or

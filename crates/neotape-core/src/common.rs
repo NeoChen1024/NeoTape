@@ -227,45 +227,6 @@ pub fn parse_byte_size(text: &str, name: &str, min: u64, max: u64) -> Result<u64
     Ok(total)
 }
 
-// Howard Hinnant's civil-from-days / days-from-civil algorithms over the
-// proleptic Gregorian calendar, independent of host TZ or locale.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = i128::from(z) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = u64::try_from(z - era * 146_097).expect("day-of-era is in 0..146097");
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = i128::from(yoe) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).expect("day is in 1..=31");
-    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).expect("month is in 1..=12");
-    let year = i64::try_from(y + i128::from(m <= 2)).expect("year fits in i64");
-    (year, m, d)
-}
-
-fn is_leap_year(y: i64) -> bool {
-    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
-}
-
-fn days_in_month(y: i64, m: u32) -> u32 {
-    const TABLE: [u32; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if m == 2 && is_leap_year(y) {
-        29
-    } else {
-        TABLE[m as usize]
-    }
-}
-
-fn days_from_civil(y: i64, m: u32, d: u32) -> i128 {
-    let y = i128::from(y) - i128::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = u64::try_from(y - era * 400).expect("year-of-era is in 0..400");
-    let mp = u64::from(if m > 2 { m - 3 } else { m + 9 });
-    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + i128::from(doe) - 719_468
-}
-
 /// Format a Unix UTC timestamp as locale-independent ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`,
 /// or `"unspecified"` for [`CREATED_UTC_UNSPECIFIED`].
 #[must_use]
@@ -273,86 +234,27 @@ pub fn format_utc_iso8601(epoch_sec: i64) -> String {
     if epoch_sec == CREATED_UTC_UNSPECIFIED {
         return String::from("unspecified");
     }
-    let days = epoch_sec.div_euclid(86_400);
-    let secs_of_day = u32::try_from(epoch_sec.rem_euclid(86_400)).expect("0..86400 fits in u32");
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-    if year < 0 {
-        let abs_year = year.unsigned_abs();
-        format!("-{abs_year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-    } else {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    match jiff::Timestamp::from_second(epoch_sec) {
+        Ok(ts) => ts.to_string(),
+        Err(_) => epoch_sec.to_string(),
     }
 }
 
-fn parse_fixed_u32(text: &str) -> Option<u32> {
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-/// Parse a `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp into Unix epoch seconds.
+/// Parse a whole-second UTC `YYYY-MM-DDTHH:MM:SSZ` timestamp into Unix epoch seconds.
 pub fn parse_utc_iso8601(text: &str) -> Result<i64, CommonError> {
     let err = || CommonError::InvalidTimestamp(text.to_owned());
-    let (neg, rest) = match text.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, text),
+    let Some((_, time_part)) = text.split_once('T') else {
+        return Err(err());
     };
-    let rest = rest.strip_suffix('Z').ok_or_else(err)?;
-    let (date_part, time_part) = rest.split_once('T').ok_or_else(err)?;
-    let mut date_parts = date_part.split('-');
-    let year_str = date_parts.next().ok_or_else(err)?;
-    let month_str = date_parts.next().ok_or_else(err)?;
-    let day_str = date_parts.next().ok_or_else(err)?;
-    if date_parts.next().is_some()
-        || year_str.len() < 4
-        || month_str.len() != 2
-        || day_str.len() != 2
-    {
+    let Some(hms) = time_part.strip_suffix('Z') else {
         return Err(err());
-    }
-    if !year_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(err());
-    }
-    let year_abs: i64 = year_str.parse().map_err(|_| err())?;
-    let year = if neg {
-        year_abs.checked_neg().ok_or_else(err)?
-    } else {
-        year_abs
     };
-    let month = parse_fixed_u32(month_str).ok_or_else(err)?;
-    let day = parse_fixed_u32(day_str).ok_or_else(err)?;
-    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+    // Require exact HH:MM:SSZ (8 bytes before 'Z', no fractional seconds or non-UTC offsets).
+    if hms.len() != 8 || hms.as_bytes()[2] != b':' || hms.as_bytes()[5] != b':' {
         return Err(err());
     }
-
-    let mut time_parts = time_part.split(':');
-    let hour_str = time_parts.next().ok_or_else(err)?;
-    let min_str = time_parts.next().ok_or_else(err)?;
-    let sec_str = time_parts.next().ok_or_else(err)?;
-    if time_parts.next().is_some()
-        || hour_str.len() != 2
-        || min_str.len() != 2
-        || sec_str.len() != 2
-    {
-        return Err(err());
-    }
-    let hour = parse_fixed_u32(hour_str).ok_or_else(err)?;
-    let minute = parse_fixed_u32(min_str).ok_or_else(err)?;
-    let second = parse_fixed_u32(sec_str).ok_or_else(err)?;
-    if hour > 23 || minute > 59 || second > 59 {
-        return Err(err());
-    }
-
-    let days = days_from_civil(year, month, day);
-    let total = days
-        .checked_mul(86_400)
-        .and_then(|s| s.checked_add(i128::from(hour) * 3600 + i128::from(minute) * 60 + i128::from(second)))
-        .ok_or_else(err)?;
-    let sec = i64::try_from(total).map_err(|_| err())?;
+    let ts: jiff::Timestamp = text.parse().map_err(|_| err())?;
+    let sec = ts.as_second();
     if sec == CREATED_UTC_UNSPECIFIED {
         return Err(err());
     }
@@ -458,31 +360,6 @@ pub fn escape_bytes_for_diagnostic(bytes: &[u8]) -> String {
     out
 }
 
-/// Encode a UTF-8 string as an RFC 8259 JSON string literal including surrounding quotes.
-#[must_use]
-pub fn json_quote_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,10 +400,15 @@ mod tests {
         assert!(parse_created_utc_arg("-9223372036854775808").is_err());
         assert!(parse_utc_iso8601("2023-02-29T00:00:00Z").is_err());
         assert!(parse_utc_iso8601("2024-02-29T00:00:00Z").is_ok());
+        assert!(parse_utc_iso8601("2024-06-14T21:20Z").is_err());
+        assert!(parse_utc_iso8601("2024-06-14T21:20:00.5Z").is_err());
+        assert!(parse_utc_iso8601("2024-06-14T21:20:00+08:00").is_err());
         // Regression: extreme years must return Err rather than panicking on i64 overflow.
         assert!(parse_utc_iso8601("9223372036854775807-01-01T00:00:00Z").is_err());
         assert!(parse_utc_iso8601("-9223372036854775808-01-01T00:00:00Z").is_err());
         assert!(parse_utc_iso8601("292277026596-12-04T15:30:08Z").is_err());
+        // Out-of-range raw i64 epochs fall back to decimal rather than panicking.
+        assert_eq!(format_utc_iso8601(i64::MAX), i64::MAX.to_string());
     }
 
     #[test]
@@ -538,15 +420,6 @@ mod tests {
         assert_eq!(
             escape_bytes_for_diagnostic("a\u{202e}b".as_bytes()),
             "a\\xe2\\x80\\xaeb"
-        );
-    }
-
-    #[test]
-    fn json_quote_escapes_controls_quotes_and_backslashes() {
-        assert_eq!(json_quote_str("hello"), "\"hello\"");
-        assert_eq!(
-            json_quote_str("a\"b\\c\n\t\x01"),
-            "\"a\\\"b\\\\c\\n\\t\\u0001\""
         );
     }
 }

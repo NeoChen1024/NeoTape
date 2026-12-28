@@ -1,12 +1,15 @@
-//! Off-media archive summary report (`neotape-summary/1`) tracking and JSON rendering.
+//! Off-media archive summary report (`neotape-summary/1`) tracking and JSON serialization.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    CREATED_UTC_UNSPECIFIED, format_utc_iso8601, hex_encode, json_quote_str,
+    CREATED_UTC_UNSPECIFIED, format_utc_iso8601, hex_decode_fixed, hex_encode,
 };
-use crate::format::{ArchiveUid, ChannelType, Hash, PayloadKind};
+use crate::format::{
+    ArchiveUid, ChannelType, Hash, MAX_BLOCK_SIZE_KIB, MIN_BLOCK_SIZE_KIB, PayloadKind,
+};
 use crate::resume::ResumePoint;
 
 /// Schema version tag emitted in `"format"`.
@@ -26,7 +29,7 @@ pub struct ArchiveSummaryIdentity {
 }
 
 /// Physical/logical statistics for one backend volume (`volume_seq >= 1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeSummaryEntry {
     pub volume_seq: u64,
     pub frames: u64,
@@ -53,7 +56,7 @@ pub struct StreamPlacement {
 }
 
 /// Placement of the final `archive_end` control frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveEndPlacement {
     pub volume_seq: u64,
     pub archive_file_offset: Option<u64>,
@@ -77,7 +80,7 @@ pub struct ObservedFrame {
 /// Complete off-media summary report (`neotape-summary/1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveSummary {
-    pub source: &'static str,
+    pub source: String,
     pub partial_history: bool,
     pub identity: ArchiveSummaryIdentity,
     pub has_catalog: bool,
@@ -101,7 +104,7 @@ struct VolumeAcc {
 /// Incremental tracker assembling an [`ArchiveSummary`] from acknowledged or scanned frames.
 #[derive(Debug)]
 pub struct SummaryTracker {
-    source: &'static str,
+    source: String,
     identity: ArchiveSummaryIdentity,
     partial_history: bool,
     resumed_volume: Option<u64>,
@@ -113,9 +116,9 @@ pub struct SummaryTracker {
 
 impl SummaryTracker {
     #[must_use]
-    pub fn new(source: &'static str, identity: ArchiveSummaryIdentity) -> Self {
+    pub fn new(source: impl Into<String>, identity: ArchiveSummaryIdentity) -> Self {
         Self {
-            source,
+            source: source.into(),
             identity,
             partial_history: false,
             resumed_volume: None,
@@ -366,10 +369,6 @@ fn update_stream_placement(
     }
 }
 
-fn opt_u64(v: Option<u64>) -> String {
-    v.map_or_else(|| "null".to_owned(), |n| n.to_string())
-}
-
 fn payload_kind_str(kind: PayloadKind) -> &'static str {
     match kind {
         PayloadKind::Raw => "payload_raw",
@@ -377,159 +376,224 @@ fn payload_kind_str(kind: PayloadKind) -> &'static str {
     }
 }
 
-fn write_stream_placement_json(out: &mut String, indent: &str, sp: &StreamPlacement, include_slice: bool) {
-    let _ = writeln!(out, "{indent}{{");
-    if include_slice {
-        let _ = writeln!(out, "{indent}  \"slice_seq\": {},", sp.slice_seq);
+fn parse_payload_kind_str(s: &str) -> Result<PayloadKind, String> {
+    match s {
+        "payload_raw" => Ok(PayloadKind::Raw),
+        "payload_pax" => Ok(PayloadKind::Pax),
+        other => Err(format!("invalid payload_kind {other:?}")),
     }
-    let _ = writeln!(out, "{indent}  \"start_volume_seq\": {},", sp.start_volume_seq);
-    let _ = writeln!(out, "{indent}  \"end_volume_seq\": {},", opt_u64(sp.end_volume_seq));
-    let _ = writeln!(
-        out,
-        "{indent}  \"start_archive_file_offset\": {},",
-        opt_u64(sp.start_archive_file_offset)
-    );
-    let _ = writeln!(
-        out,
-        "{indent}  \"start_media_file_num\": {},",
-        opt_u64(sp.start_media_file_num)
-    );
-    let _ = writeln!(out, "{indent}  \"start_global_seq\": {},", sp.start_global_seq);
-    let _ = writeln!(out, "{indent}  \"end_global_seq\": {},", sp.end_global_seq);
-    let _ = writeln!(out, "{indent}  \"frames\": {},", sp.frames);
-    let _ = writeln!(out, "{indent}  \"payload_bytes\": {}", opt_u64(sp.payload_bytes));
-    let _ = write!(out, "{indent}}}");
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveSummarySectionWire {
+    archive_uid: String,
+    base_archive_uid: Option<String>,
+    archive_name: String,
+    created_utc: Option<String>,
+    created_utc_epoch: Option<i64>,
+    payload_kind: String,
+    volume_block_bytes: u64,
+    sign_key_id: Option<String>,
+    plan_blake3: Option<String>,
+    has_catalog: bool,
+    total_slices: u64,
+    total_content_bytes: u64,
+    total_frames: u64,
+    archive_digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CatalogPlacementWire {
+    start_volume_seq: u64,
+    end_volume_seq: Option<u64>,
+    start_archive_file_offset: Option<u64>,
+    start_media_file_num: Option<u64>,
+    start_global_seq: u64,
+    end_global_seq: u64,
+    frames: u64,
+    payload_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SlicePlacementWire {
+    slice_seq: u64,
+    #[serde(flatten)]
+    placement: CatalogPlacementWire,
+}
+
+impl From<&StreamPlacement> for CatalogPlacementWire {
+    fn from(sp: &StreamPlacement) -> Self {
+        Self {
+            start_volume_seq: sp.start_volume_seq,
+            end_volume_seq: sp.end_volume_seq,
+            start_archive_file_offset: sp.start_archive_file_offset,
+            start_media_file_num: sp.start_media_file_num,
+            start_global_seq: sp.start_global_seq,
+            end_global_seq: sp.end_global_seq,
+            frames: sp.frames,
+            payload_bytes: sp.payload_bytes,
+        }
+    }
+}
+
+impl From<CatalogPlacementWire> for StreamPlacement {
+    fn from(w: CatalogPlacementWire) -> Self {
+        Self {
+            slice_seq: 0,
+            start_volume_seq: w.start_volume_seq,
+            end_volume_seq: w.end_volume_seq,
+            start_archive_file_offset: w.start_archive_file_offset,
+            start_media_file_num: w.start_media_file_num,
+            start_global_seq: w.start_global_seq,
+            end_global_seq: w.end_global_seq,
+            frames: w.frames,
+            payload_bytes: w.payload_bytes,
+        }
+    }
+}
+
+impl From<&StreamPlacement> for SlicePlacementWire {
+    fn from(sp: &StreamPlacement) -> Self {
+        Self {
+            slice_seq: sp.slice_seq,
+            placement: CatalogPlacementWire::from(sp),
+        }
+    }
+}
+
+impl From<SlicePlacementWire> for StreamPlacement {
+    fn from(w: SlicePlacementWire) -> Self {
+        let mut sp = StreamPlacement::from(w.placement);
+        sp.slice_seq = w.slice_seq;
+        sp
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SummaryReportWire {
+    format: String,
+    source: String,
+    partial_history: bool,
+    archive: ArchiveSummarySectionWire,
+    volumes: Vec<VolumeSummaryEntry>,
+    catalog: Option<CatalogPlacementWire>,
+    slices: Vec<SlicePlacementWire>,
+    archive_end: ArchiveEndPlacement,
 }
 
 impl ArchiveSummary {
-    /// Render the canonical `neotape-summary/1` JSON document.
+    /// Render the canonical `neotape-summary/1` JSON document with trailing newline.
     #[must_use]
     pub fn to_json(&self) -> String {
         let id = &self.identity;
-        let base_json = if id.base_archive_uid == [0u8; 32] {
-            "null".to_owned()
+        let (created_utc, created_utc_epoch) = if id.created_utc == CREATED_UTC_UNSPECIFIED {
+            (None, None)
         } else {
-            json_quote_str(&hex_encode(&id.base_archive_uid))
+            (Some(format_utc_iso8601(id.created_utc)), Some(id.created_utc))
         };
-        let (created_iso, created_epoch) = if id.created_utc == CREATED_UTC_UNSPECIFIED {
-            ("null".to_owned(), "null".to_owned())
-        } else {
-            (
-                json_quote_str(&format_utc_iso8601(id.created_utc)),
-                id.created_utc.to_string(),
-            )
+        let wire = SummaryReportWire {
+            format: SUMMARY_FORMAT_VERSION.to_owned(),
+            source: self.source.clone(),
+            partial_history: self.partial_history,
+            archive: ArchiveSummarySectionWire {
+                archive_uid: hex_encode(&id.archive_uid),
+                base_archive_uid: (id.base_archive_uid != [0u8; 32])
+                    .then(|| hex_encode(&id.base_archive_uid)),
+                archive_name: id.archive_name.clone(),
+                created_utc,
+                created_utc_epoch,
+                payload_kind: payload_kind_str(id.payload_kind).to_owned(),
+                volume_block_bytes: u64::from(id.volume_block_size_kib) * 1024,
+                sign_key_id: id.sign_key_id.map(|k| hex_encode(&k)),
+                plan_blake3: id.plan_blake3.map(|h| hex_encode(&h)),
+                has_catalog: self.has_catalog,
+                total_slices: self.total_slices,
+                total_content_bytes: self.total_content_bytes,
+                total_frames: self.total_frames,
+                archive_digest: hex_encode(&self.archive_digest),
+            },
+            volumes: self.volumes.clone(),
+            catalog: self.catalog.as_ref().map(CatalogPlacementWire::from),
+            slices: self.slices.iter().map(SlicePlacementWire::from).collect(),
+            archive_end: self.archive_end,
         };
-        let sign_key_json = id
-            .sign_key_id
-            .map_or_else(|| "null".to_owned(), |k| json_quote_str(&hex_encode(&k)));
-        let plan_b3_json = id
-            .plan_blake3
-            .map_or_else(|| "null".to_owned(), |h| json_quote_str(&hex_encode(&h)));
-
-        let mut out = String::with_capacity(1024 + self.slices.len() * 256);
-        let _ = writeln!(out, "{{");
-        let _ = writeln!(out, "  \"format\": {},", json_quote_str(SUMMARY_FORMAT_VERSION));
-        let _ = writeln!(out, "  \"source\": {},", json_quote_str(self.source));
-        let _ = writeln!(out, "  \"partial_history\": {},", self.partial_history);
-        let _ = writeln!(out, "  \"archive\": {{");
-        let _ = writeln!(
-            out,
-            "    \"archive_uid\": {},",
-            json_quote_str(&hex_encode(&id.archive_uid))
-        );
-        let _ = writeln!(out, "    \"base_archive_uid\": {base_json},");
-        let _ = writeln!(out, "    \"archive_name\": {},", json_quote_str(&id.archive_name));
-        let _ = writeln!(out, "    \"created_utc\": {created_iso},");
-        let _ = writeln!(out, "    \"created_utc_epoch\": {created_epoch},");
-        let _ = writeln!(
-            out,
-            "    \"payload_kind\": {},",
-            json_quote_str(payload_kind_str(id.payload_kind))
-        );
-        let _ = writeln!(
-            out,
-            "    \"volume_block_bytes\": {},",
-            u64::from(id.volume_block_size_kib) * 1024
-        );
-        let _ = writeln!(out, "    \"sign_key_id\": {sign_key_json},");
-        let _ = writeln!(out, "    \"plan_blake3\": {plan_b3_json},");
-        let _ = writeln!(out, "    \"has_catalog\": {},", self.has_catalog);
-        let _ = writeln!(out, "    \"total_slices\": {},", self.total_slices);
-        let _ = writeln!(out, "    \"total_content_bytes\": {},", self.total_content_bytes);
-        let _ = writeln!(out, "    \"total_frames\": {},", self.total_frames);
-        let _ = writeln!(
-            out,
-            "    \"archive_digest\": {}",
-            json_quote_str(&hex_encode(&self.archive_digest))
-        );
-        let _ = writeln!(out, "  }},");
-
-        self.write_volumes_json(&mut out);
-
-        if let Some(ref cat) = self.catalog {
-            let _ = write!(out, "  \"catalog\": ");
-            write_stream_placement_json(&mut out, "  ", cat, false);
-            let _ = writeln!(out, ",");
-        } else {
-            let _ = writeln!(out, "  \"catalog\": null,");
-        }
-
-        if self.slices.is_empty() {
-            let _ = writeln!(out, "  \"slices\": [],");
-        } else {
-            let _ = writeln!(out, "  \"slices\": [");
-            for (idx, sp) in self.slices.iter().enumerate() {
-                write_stream_placement_json(&mut out, "    ", sp, true);
-                if idx + 1 < self.slices.len() {
-                    let _ = writeln!(out, ",");
-                } else {
-                    let _ = writeln!(out);
-                }
-            }
-            let _ = writeln!(out, "  ],");
-        }
-
-        let end = &self.archive_end;
-        let _ = writeln!(out, "  \"archive_end\": {{");
-        let _ = writeln!(out, "    \"volume_seq\": {},", end.volume_seq);
-        let _ = writeln!(
-            out,
-            "    \"archive_file_offset\": {},",
-            opt_u64(end.archive_file_offset)
-        );
-        let _ = writeln!(out, "    \"media_file_num\": {},", opt_u64(end.media_file_num));
-        let _ = writeln!(out, "    \"global_seq\": {}", end.global_seq);
-        let _ = writeln!(out, "  }}");
-        let _ = writeln!(out, "}}");
-        out
+        let mut json = serde_json::to_string_pretty(&wire)
+            .expect("ArchiveSummary JSON serialization is infallible");
+        json.push('\n');
+        json
     }
 
-    fn write_volumes_json(&self, out: &mut String) {
-        if self.volumes.is_empty() {
-            let _ = writeln!(out, "  \"volumes\": [],");
-            return;
+    /// Parse and validate a `neotape-summary/1` JSON document.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let wire: SummaryReportWire =
+            serde_json::from_str(json).map_err(|e| format!("invalid summary JSON: {e}"))?;
+        if wire.format != SUMMARY_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported summary format {:?}, expected {:?}",
+                wire.format, SUMMARY_FORMAT_VERSION
+            ));
         }
-        let _ = writeln!(out, "  \"volumes\": [");
-        for (idx, v) in self.volumes.iter().enumerate() {
-            let slices_str = v
-                .slices
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let comma = if idx + 1 < self.volumes.len() { "," } else { "" };
-            let _ = writeln!(out, "    {{");
-            let _ = writeln!(out, "      \"volume_seq\": {},", v.volume_seq);
-            let _ = writeln!(out, "      \"frames\": {},", v.frames);
-            let _ = writeln!(out, "      \"record_bytes\": {},", v.record_bytes);
-            let _ = writeln!(out, "      \"start_global_seq\": {},", v.start_global_seq);
-            let _ = writeln!(out, "      \"end_global_seq\": {},", v.end_global_seq);
-            let _ = writeln!(out, "      \"has_catalog\": {},", v.has_catalog);
-            let _ = writeln!(out, "      \"has_archive_end\": {},", v.has_archive_end);
-            let _ = writeln!(out, "      \"slices\": [{slices_str}]");
-            let _ = writeln!(out, "    }}{comma}");
+        let a = wire.archive;
+        let archive_uid =
+            hex_decode_fixed::<32>(&a.archive_uid, "archive_uid").map_err(|e| e.to_string())?;
+        let base_archive_uid = match a.base_archive_uid {
+            Some(hex) => hex_decode_fixed::<32>(&hex, "base_archive_uid")
+                .map_err(|e| e.to_string())?,
+            None => [0u8; 32],
+        };
+        let sign_key_id = match a.sign_key_id {
+            Some(hex) => Some(
+                hex_decode_fixed::<8>(&hex, "sign_key_id").map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let plan_blake3 = match a.plan_blake3 {
+            Some(hex) => Some(
+                hex_decode_fixed::<32>(&hex, "plan_blake3").map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let archive_digest = hex_decode_fixed::<32>(&a.archive_digest, "archive_digest")
+            .map_err(|e| e.to_string())?;
+        if a.volume_block_bytes % 1024 != 0 {
+            return Err(format!(
+                "volume_block_bytes {} is not a multiple of 1024",
+                a.volume_block_bytes
+            ));
         }
-        let _ = writeln!(out, "  ],");
+        let kib = u16::try_from(a.volume_block_bytes / 1024).map_err(|_| {
+            format!("volume_block_bytes {} out of range", a.volume_block_bytes)
+        })?;
+        if !(MIN_BLOCK_SIZE_KIB..=MAX_BLOCK_SIZE_KIB).contains(&kib) {
+            return Err(format!(
+                "volume_block_bytes {} out of range ({}..={} KiB)",
+                a.volume_block_bytes, MIN_BLOCK_SIZE_KIB, MAX_BLOCK_SIZE_KIB
+            ));
+        }
+        let created_utc = a.created_utc_epoch.unwrap_or(CREATED_UTC_UNSPECIFIED);
+        Ok(Self {
+            source: wire.source,
+            partial_history: wire.partial_history,
+            identity: ArchiveSummaryIdentity {
+                archive_uid,
+                base_archive_uid,
+                archive_name: a.archive_name,
+                created_utc,
+                payload_kind: parse_payload_kind_str(&a.payload_kind)?,
+                volume_block_size_kib: kib,
+                sign_key_id,
+                plan_blake3,
+            },
+            has_catalog: a.has_catalog,
+            total_slices: a.total_slices,
+            total_content_bytes: a.total_content_bytes,
+            total_frames: a.total_frames,
+            archive_digest,
+            volumes: wire.volumes,
+            catalog: wire.catalog.map(StreamPlacement::from),
+            slices: wire.slices.into_iter().map(StreamPlacement::from).collect(),
+            archive_end: wire.archive_end,
+        })
     }
 }
 
@@ -637,7 +701,11 @@ mod tests {
         let json = summary.to_json();
         assert!(json.contains("\"format\": \"neotape-summary/1\""));
         assert!(json.contains("\"archive_name\": \"demo\\\"quote\""));
+        assert!(json.contains("\"catalog\": {"));
         assert!(json.contains("\"total_frames\": 5"));
+        let parsed = ArchiveSummary::from_json(&json).unwrap();
+        assert_eq!(parsed, summary);
+        assert!(ArchiveSummary::from_json("{\"format\":\"other/1\"}").is_err());
     }
 
     #[test]
@@ -701,5 +769,6 @@ mod tests {
         assert_eq!(s.slices[2].start_archive_file_offset, None);
         assert_eq!(s.slices[2].payload_bytes, Some(512));
         assert_eq!(s.archive_end.archive_file_offset, None);
+        assert_eq!(ArchiveSummary::from_json(&s.to_json()).unwrap(), s);
     }
 }

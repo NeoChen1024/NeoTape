@@ -16,6 +16,8 @@ neotape-core.workspace = true
 neotape-media.workspace = true
 neotape-pax.workspace = true
 neotape-session.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
