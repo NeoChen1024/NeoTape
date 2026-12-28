@@ -878,7 +878,7 @@ impl PaxStreamDecoder {
                 sink.on_salvage_warning(&format!(
                     "salvage skipped corrupt PAX extended header ({err}); scanning for next valid header"
                 ));
-                self.enter_salvage_resync();
+                self.enter_salvage_resync_aligned(pad);
                 return Ok(());
             }
             Err(err) => return Err(err),
@@ -2206,5 +2206,76 @@ mod tests {
         salv.feed(&stream, &mut sink).unwrap();
         salv.finish().unwrap();
         assert!(sink.entries.iter().any(|(m, d)| m.path == b"after.txt" && d == b"ok"));
+    }
+
+    #[test]
+    fn salvage_rejected_pax_payload_preserves_512b_alignment() {
+        // Build a valid USTAR 'x' header whose payload is NOT a multiple of 512 bytes and gets
+        // rejected by parse_pax_records (e.g. legacy GNU.sparse 0.1 `GNU.sparse.map`), followed
+        // by a normal file `after.txt`.
+        let payload = b"22 GNU.sparse.map=0,4\n";
+        assert!(!payload.len().is_multiple_of(TAR_BLOCK_SIZE));
+
+        let mut x_hdr = [0u8; TAR_BLOCK_SIZE];
+        x_hdr[..11].copy_from_slice(b"PaxHeader/x");
+        x_hdr[100..108].copy_from_slice(b"0000644\0");
+        x_hdr[108..116].copy_from_slice(b"0000000\0");
+        x_hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", payload.len());
+        x_hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        x_hdr[136..148].copy_from_slice(b"00000000000\0");
+        x_hdr[148..156].fill(b' ');
+        x_hdr[156] = b'x';
+        x_hdr[257..263].copy_from_slice(b"ustar\0");
+        x_hdr[263..265].copy_from_slice(b"00");
+        let chksum: u32 = x_hdr.iter().map(|&b| u32::from(b)).sum();
+        x_hdr[148..156].copy_from_slice(format!("{chksum:06o}\0 ").as_bytes());
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&x_hdr);
+        stream.extend_from_slice(payload);
+        stream.resize(stream.len() + (TAR_BLOCK_SIZE - (payload.len() % TAR_BLOCK_SIZE)), 0);
+
+        // Following normal file MUST be recovered cleanly in both aligned and unaligned feeds.
+        let after_meta = PaxEntryMeta {
+            path: b"b/after.txt".to_vec(),
+            kind: PlanKind::Regular,
+            mode: 0o644,
+            size: 9,
+            mtime: Some(PlanTimestamp {
+                sec: 1_700_000_000,
+                nsec: 0,
+            }),
+            uid: Some(1000),
+            uname: Vec::new(),
+            gid: Some(1000),
+            gname: Vec::new(),
+            link_target: None,
+            rdev: None,
+        };
+        write_entry_bytes(&after_meta, b"recovered", &mut stream).unwrap();
+        write_eoa_marker(&mut stream).unwrap();
+
+        for chunk_size in [4096usize, 73usize] {
+            let mut dec = PaxStreamDecoder::with_salvage(true);
+            let mut sink = CollectSink::default();
+            for chunk in stream.chunks(chunk_size) {
+                dec.feed(chunk, &mut sink).unwrap();
+            }
+            dec.finish().unwrap();
+            assert!(
+                sink.warnings
+                    .iter()
+                    .any(|w| w.contains("corrupt PAX extended header")),
+                "expected PAX warning for chunk_size={chunk_size}, got {:?}",
+                sink.warnings
+            );
+            assert!(
+                sink.entries
+                    .iter()
+                    .any(|(m, d)| m.path == b"b/after.txt" && d == b"recovered"),
+                "expected b/after.txt recovered after rejected 'x' payload (chunk_size={chunk_size})"
+            );
+        }
     }
 }
