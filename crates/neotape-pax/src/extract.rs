@@ -1536,6 +1536,12 @@ impl PaxExtractor {
                 self.sink
                     .warn("salvage gap fell inside padding or after EOA; stream remains aligned");
             }
+            SalvageGapOutcome::AbortedSparseMap { path } => {
+                let disp = escape_bytes_for_diagnostic(&path);
+                self.sink.warn(&format!(
+                    "salvage gap interrupted GNU.sparse 1.0 map for '{disp}' (file cannot be recovered); resyncing to next tar header"
+                ));
+            }
             SalvageGapOutcome::EnteredResync => {
                 // Sparse-extend any active truncated regular file to its declared size and
                 // finalize mode/mtime/owner consistently before resyncing.
@@ -1684,6 +1690,12 @@ impl PaxExtractor {
         let mut decode_err = None;
         if self.fatal_error.is_none() {
             if allow_truncated_eof {
+                if let Some(map_path) = self.decoder.pending_sparse_map_path().map(<[u8]>::to_vec) {
+                    let disp = escape_bytes_for_diagnostic(&map_path);
+                    self.sink.warn(&format!(
+                        "salvage stopped mid-map for GNU.sparse 1.0 file '{disp}' (file cannot be recovered)"
+                    ));
+                }
                 if let Err(err) = self.decoder.finish() {
                     self.sink
                         .warn(&format!("incomplete PAX stream on salvage stop: {err}"));
@@ -1759,14 +1771,27 @@ fn write_with_sparse_hole_punching(
     data: &[u8],
     path_disp: &str,
 ) -> Result<(), String> {
-    for chunk in data.chunks(4096) {
+    let mut offset = 0usize;
+    let mut run_start: Option<usize> = None;
+    while offset < data.len() {
+        let end = (offset + 4096).min(data.len());
+        let chunk = &data[offset..end];
         if is_all_zero_bytes(chunk) {
+            if let Some(start) = run_start.take() {
+                flush_pending_hole(file, pending_hole, path_disp)?;
+                file.write_all(&data[start..offset])
+                    .map_err(|e| format!("write '{path_disp}': {e}"))?;
+            }
             *pending_hole = pending_hole.saturating_add(u64::try_from(chunk.len()).expect("fits"));
-        } else {
-            flush_pending_hole(file, pending_hole, path_disp)?;
-            file.write_all(chunk)
-                .map_err(|e| format!("write '{path_disp}': {e}"))?;
+        } else if run_start.is_none() {
+            run_start = Some(offset);
         }
+        offset = end;
+    }
+    if let Some(start) = run_start {
+        flush_pending_hole(file, pending_hole, path_disp)?;
+        file.write_all(&data[start..])
+            .map_err(|e| format!("write '{path_disp}': {e}"))?;
     }
     Ok(())
 }
@@ -2599,5 +2624,106 @@ mod tests {
         ext3.finish(false).unwrap();
         assert_eq!(fs::read(dst3.join("dense.bin")).unwrap(), dense_buf);
         assert!(fs::symlink_metadata(dst3.join("dense.bin")).unwrap().blocks() * 512 < 1024 * 1024);
+    }
+
+    #[test]
+    fn extract_salvage_sparse_map_gap_and_coalesced_hole_punching() {
+        use crate::pax_codec::{encode_sparse_entry_header, write_block_padding};
+        use crate::sparse::{SparseSegment, encode_gnu_sparse_1_0_map};
+
+        let tmp = TempDir::new().unwrap();
+        let realsize = 512 * 1024u64;
+        let segs = [SparseSegment { offset: 0, len: 4096 }];
+        let map = encode_gnu_sparse_1_0_map(&segs, realsize);
+        let data = vec![0x42u8; 4096];
+        let enc_size = u64::try_from(map.len() + data.len()).unwrap();
+        let hdr = encode_sparse_entry_header(
+            &make_meta(b"vm/lost_map.img", PlanKind::Regular, 0o640, realsize),
+            enc_size,
+        )
+        .unwrap();
+        let mut tail = Vec::new();
+        write_entry_bytes(&make_meta(b"after.txt", PlanKind::Regular, 0o644, 2), b"ok", &mut tail)
+            .unwrap();
+        write_eoa_marker(&mut tail).unwrap();
+
+        // 1. Gap during SparseMap skips vm/lost_map.img cleanly and recovers after.txt.
+        let dst1 = tmp.path().join("map_gap");
+        let mut ext1 = PaxExtractor::open(
+            &dst1,
+            ExtractOptions {
+                mode: ExtractMode::Salvage,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        ext1.write_all(&hdr).unwrap();
+        ext1.write_all(&map[..100]).unwrap();
+        ext1.notify_salvage_gap(Some(4096));
+        ext1.write_all(&tail).unwrap();
+        let sum1 = ext1.finish(false).unwrap();
+        assert_eq!(sum1.errors, 0);
+        assert!(!dst1.join("vm/lost_map.img").exists());
+        assert_eq!(fs::read(dst1.join("after.txt")).unwrap(), b"ok");
+
+        // 2. Salvage stop mid-map finishes cleanly without creating partial file.
+        let dst2 = tmp.path().join("map_eof");
+        let mut ext2 = PaxExtractor::open(
+            &dst2,
+            ExtractOptions {
+                mode: ExtractMode::Salvage,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        ext2.write_all(&hdr).unwrap();
+        ext2.write_all(&map[..64]).unwrap();
+        let sum2 = ext2.finish(true).unwrap();
+        assert_eq!(sum2.errors, 0);
+        assert!(!dst2.join("vm/lost_map.img").exists());
+
+        // 3. Coalesced non-zero runs + mixed holes in PunchZeroRuns across odd 13,000B chunks.
+        let mut mixed = vec![0u8; 224 * 1024];
+        for (i, b) in mixed[0..20 * 1024].iter_mut().enumerate() {
+            *b = u8::try_from((i % 251) + 1).unwrap();
+        }
+        // [20 KiB .. 148 KiB]: 128 KiB hole
+        for (i, b) in mixed[148 * 1024..160 * 1024].iter_mut().enumerate() {
+            *b = u8::try_from((i % 199) + 1).unwrap();
+        }
+        // [160 KiB .. 224 KiB]: 64 KiB trailing hole
+        let mut tar_buf = Vec::new();
+        write_entry_bytes(
+            &make_meta(
+                b"mixed.bin",
+                PlanKind::Regular,
+                0o644,
+                u64::try_from(mixed.len()).unwrap(),
+            ),
+            &mixed,
+            &mut tar_buf,
+        )
+        .unwrap();
+        write_block_padding(0, &mut tar_buf).unwrap();
+        write_eoa_marker(&mut tar_buf).unwrap();
+
+        let dst3 = tmp.path().join("coalesced");
+        let mut ext3 = PaxExtractor::open(
+            &dst3,
+            ExtractOptions {
+                sparse_extract: SparseExtractPolicy::PunchZeroRuns,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        for chunk in tar_buf.chunks(13_000) {
+            ext3.write_all(chunk).unwrap();
+        }
+        ext3.finish(false).unwrap();
+        assert_eq!(fs::read(dst3.join("mixed.bin")).unwrap(), mixed);
+        assert!(
+            fs::symlink_metadata(dst3.join("mixed.bin")).unwrap().blocks() * 512
+                < u64::try_from(mixed.len()).unwrap()
+        );
     }
 }

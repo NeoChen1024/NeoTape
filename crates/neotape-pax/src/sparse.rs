@@ -193,53 +193,12 @@ impl SparseCoalescer {
     }
 }
 
-/// Enumerate OS data extents in `[0..scan_limit)` via `SEEK_DATA`/`SEEK_HOLE`.
-/// Returns `Ok(None)` if the filesystem does not support `SEEK_DATA`/`SEEK_HOLE`.
-fn query_os_data_extents(
-    file: &File,
-    scan_limit: u64,
-    cap_segments: bool,
-) -> io::Result<Option<Vec<SparseSegment>>> {
-    let mut extents = Vec::new();
-    let mut pos = 0u64;
-    while pos < scan_limit {
-        let data_start = match lseek_whence(file, pos, libc::SEEK_DATA)? {
-            SeekOffsetResult::Offset(off) => off,
-            SeekOffsetResult::NoData => break,
-            SeekOffsetResult::Unsupported => return Ok(None),
-        };
-        if data_start >= scan_limit {
-            break;
-        }
-        let data_end = match lseek_whence(file, data_start, libc::SEEK_HOLE)? {
-            SeekOffsetResult::Offset(off) => off.min(scan_limit),
-            SeekOffsetResult::NoData => scan_limit,
-            SeekOffsetResult::Unsupported => return Ok(None),
-        };
-        if data_end <= data_start {
-            // Defensive guard against buggy filesystems returning non-advancing offsets.
-            return Ok(None);
-        }
-        extents.push(SparseSegment {
-            offset: data_start,
-            len: data_end - data_start,
-        });
-        pos = data_end;
-        if cap_segments && extents.len() > MAX_ENCODER_SPARSE_SEGMENTS.saturating_mul(4) {
-            // Merge remaining tail to keep pass-1 syscall count bounded on adversarial layouts.
-            extents.push(SparseSegment {
-                offset: pos,
-                len: scan_limit - pos,
-            });
-            break;
-        }
-    }
-    Ok(Some(extents))
-}
-
 /// Detect qualifying sparse data segments for `file`, scanning up to `scan_limit` live bytes
 /// inside a logical file of length `logical_size` (which may exceed `scan_limit` when a
 /// planned source file shrank in warning mode).
+///
+/// Streams `SEEK_DATA`/`SEEK_HOLE` extents one at a time so pass-1 memory stays strictly
+/// bounded by `MAX_ENCODER_SPARSE_SEGMENTS` even on heavily fragmented files.
 ///
 /// Returns `Ok(None)` when the file should be streamed densely, or `Ok(Some(segments))` when
 /// `GNU.sparse` 1.0 encoding saves at least `opts.min_hole_size` bytes. Always resets `file`
@@ -259,29 +218,13 @@ pub fn detect_sparse_segments(
     match opts.mode {
         SparseDetectMode::Disabled => unreachable!("handled above"),
         SparseDetectMode::SeekHole => {
-            let Some(extents) = query_os_data_extents(file, scan_limit, true)? else {
+            if !scan_os_extents_streaming(file, scan_limit, &mut coalescer)? {
                 file.seek(SeekFrom::Start(0))?;
                 return Ok(None);
-            };
-            for ext in extents {
-                coalescer.add_data(ext.offset, ext.offset + ext.len);
-                if coalescer.capped {
-                    break;
-                }
             }
         }
         SparseDetectMode::ZeroScan => {
-            let os_extents = query_os_data_extents(file, scan_limit, false)?.unwrap_or_else(|| {
-                if scan_limit > 0 {
-                    vec![SparseSegment {
-                        offset: 0,
-                        len: scan_limit,
-                    }]
-                } else {
-                    Vec::new()
-                }
-            });
-            scan_extents_for_zero_runs(file, &os_extents, &mut coalescer)?;
+            scan_zero_runs_streaming(file, scan_limit, &mut coalescer)?;
         }
     }
 
@@ -289,47 +232,120 @@ pub fn detect_sparse_segments(
     Ok(coalescer.finish())
 }
 
-fn scan_extents_for_zero_runs(
+/// Stream OS data extents via `SEEK_DATA`/`SEEK_HOLE` directly into `coalescer` with O(1)
+/// auxiliary memory. Returns `Ok(false)` if the filesystem does not support `SEEK_DATA`/`SEEK_HOLE`.
+fn scan_os_extents_streaming(
+    file: &File,
+    scan_limit: u64,
+    coalescer: &mut SparseCoalescer,
+) -> io::Result<bool> {
+    let max_probes = MAX_ENCODER_SPARSE_SEGMENTS.saturating_mul(4);
+    let mut pos = 0u64;
+    let mut probes = 0usize;
+    while pos < scan_limit && !coalescer.capped {
+        let data_start = match lseek_whence(file, pos, libc::SEEK_DATA)? {
+            SeekOffsetResult::Offset(off) => off,
+            SeekOffsetResult::NoData => break,
+            SeekOffsetResult::Unsupported => return Ok(false),
+        };
+        if data_start >= scan_limit {
+            break;
+        }
+        let data_end = match lseek_whence(file, data_start, libc::SEEK_HOLE)? {
+            SeekOffsetResult::Offset(off) => off.min(scan_limit),
+            SeekOffsetResult::NoData => scan_limit,
+            SeekOffsetResult::Unsupported => return Ok(false),
+        };
+        if data_end <= data_start {
+            return Ok(false);
+        }
+        coalescer.add_data(data_start, data_end);
+        pos = data_end;
+        probes += 1;
+        if probes >= max_probes && pos < scan_limit {
+            coalescer.add_data(pos, scan_limit);
+            break;
+        }
+    }
+    Ok(true)
+}
+
+/// Stream `SEEK_DATA`/`SEEK_HOLE` extents one at a time and scan each extent for inline zero
+/// runs with O(1) auxiliary memory (falling back to linear scan when `SEEK_HOLE` is unsupported).
+fn scan_zero_runs_streaming(
     file: &mut File,
-    os_extents: &[SparseSegment],
+    scan_limit: u64,
     coalescer: &mut SparseCoalescer,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; ZERO_SCAN_READ_BUF];
-    for ext in os_extents {
-        if coalescer.capped {
+    let mut pos = 0u64;
+    let mut seek_hole_supported = true;
+
+    while pos < scan_limit && !coalescer.capped {
+        let (ext_start, ext_end) = if seek_hole_supported {
+            match lseek_whence(file, pos, libc::SEEK_DATA)? {
+                SeekOffsetResult::Offset(ds) if ds >= scan_limit => break,
+                SeekOffsetResult::Offset(ds) => match lseek_whence(file, ds, libc::SEEK_HOLE)? {
+                    SeekOffsetResult::Offset(de) if de > ds => (ds, de.min(scan_limit)),
+                    SeekOffsetResult::NoData => (ds, scan_limit),
+                    SeekOffsetResult::Offset(_) | SeekOffsetResult::Unsupported => {
+                        seek_hole_supported = false;
+                        (pos, scan_limit)
+                    }
+                },
+                SeekOffsetResult::NoData => break,
+                SeekOffsetResult::Unsupported => {
+                    seek_hole_supported = false;
+                    (pos, scan_limit)
+                }
+            }
+        } else {
+            (pos, scan_limit)
+        };
+
+        scan_one_extent_for_zeros(file, ext_start, ext_end, &mut buf, coalescer)?;
+        pos = ext_end;
+    }
+    Ok(())
+}
+
+fn scan_one_extent_for_zeros(
+    file: &mut File,
+    ext_start: u64,
+    ext_end: u64,
+    buf: &mut [u8],
+    coalescer: &mut SparseCoalescer,
+) -> io::Result<()> {
+    file.seek(SeekFrom::Start(ext_start))?;
+    let mut cursor = ext_start;
+    let mut remaining = ext_end - ext_start;
+    while remaining > 0 && !coalescer.capped {
+        let want = usize::try_from(
+            remaining.min(u64::try_from(buf.len()).expect("usize fits u64")),
+        )
+        .expect("<= buf.len()");
+        let n = loop {
+            match file.read(&mut buf[..want]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        };
+        if n == 0 {
             break;
         }
-        file.seek(SeekFrom::Start(ext.offset))?;
-        let mut cursor = ext.offset;
-        let mut remaining = ext.len;
-        while remaining > 0 && !coalescer.capped {
-            let want = usize::try_from(
-                remaining.min(u64::try_from(buf.len()).expect("usize fits u64")),
-            )
-            .expect("<= buf.len()");
-            let n = loop {
-                match file.read(&mut buf[..want]) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            };
-            if n == 0 {
-                break;
+        let mut off = 0usize;
+        while off < n && !coalescer.capped {
+            let step = ZERO_SCAN_CHUNK.min(n - off);
+            let chunk = &buf[off..off + step];
+            let step_u64 = u64::try_from(step).expect("fits u64");
+            if !is_all_zero_bytes(chunk) {
+                coalescer.add_data(cursor, cursor + step_u64);
             }
-            let mut off = 0usize;
-            while off < n && !coalescer.capped {
-                let step = ZERO_SCAN_CHUNK.min(n - off);
-                let chunk = &buf[off..off + step];
-                let step_u64 = u64::try_from(step).expect("fits u64");
-                if !is_all_zero_bytes(chunk) {
-                    coalescer.add_data(cursor, cursor + step_u64);
-                }
-                cursor += step_u64;
-                off += step;
-            }
-            remaining -= u64::try_from(n).expect("fits u64");
+            cursor += step_u64;
+            off += step;
         }
+        remaining -= u64::try_from(n).expect("fits u64");
     }
     Ok(())
 }
@@ -393,6 +409,11 @@ pub fn parse_gnu_sparse_1_0_map(
     realsize: u64,
     expected_data_bytes: u64,
 ) -> Result<Vec<SparseSegment>, String> {
+    if realsize > i64::MAX.cast_unsigned() {
+        return Err(format!(
+            "GNU.sparse 1.0 realsize {realsize} exceeds maximum signed 64-bit file offset"
+        ));
+    }
     if buf.is_empty() || !buf.len().is_multiple_of(TAR_BLOCK_SIZE) {
         return Err("GNU.sparse 1.0 map must be a non-empty multiple of 512 bytes".to_owned());
     }
@@ -548,11 +569,18 @@ mod tests {
             Vec::new()
         );
 
-        // Overlapping segments or mismatched payload length must fail.
+        // Overlapping segments, mismatched payload length, or offsets/realsize >= 2^63 must fail.
         let mut overlap = b"2\n0\n4096\n2048\n4096\n".to_vec();
         overlap.resize(512, 0);
         assert!(parse_gnu_sparse_1_0_map(&overlap, 65536, 8192).is_err());
         assert!(parse_gnu_sparse_1_0_map(&encoded, 2 * 1024 * 1024, 4096).is_err());
+        let too_big = i64::MAX.cast_unsigned() + 1;
+        let mut huge_map = format!("1\n{too_big}\n0\n").into_bytes();
+        huge_map.resize(512, 0);
+        assert!(parse_gnu_sparse_1_0_map(&huge_map, too_big, 0).is_err());
+        let mut huge_off = format!("1\n{too_big}\n4096\n").into_bytes();
+        huge_off.resize(512, 0);
+        assert!(parse_gnu_sparse_1_0_map(&huge_off, i64::MAX.cast_unsigned(), 4096).is_err());
     }
 
     #[test]

@@ -269,7 +269,8 @@ produces bit-for-bit identical bytes for the same entry metadata and content:
    and at least one hole are at least `min_hole_size` bytes (default `64 KiB`):
    - Smaller holes coalesce into adjacent data segments. The encoder caps each
      file at `65536` segments and merges any remaining tail into the final
-     segment to bound memory.
+     segment to bound memory. Decoders enforce a maximum of `262144` segments,
+     a `16 MiB` map size, and signed 64-bit file offsets (`<= 2^63 - 1`).
    - The PAX `'x'` header emits `GNU.sparse.major=1`, `GNU.sparse.minor=0`,
      `GNU.sparse.name=<filepath>`, and `GNU.sparse.realsize=<size>`. It omits
      `path` and sets the encoded USTAR/PAX `size` to
@@ -277,11 +278,12 @@ produces bit-for-bit identical bytes for the same entry metadata and content:
    - The USTAR `name` field stores the deterministic placeholder
      `GNUSparseFile.0/<basename>` truncated to 100 bytes with zero `prefix`
      (no PID).
-   - The encoded payload begins with a 512-byte zero-padded ASCII map
-     containing `<count>\n` followed by `<offset>\n<numbytes>\n` pairs. If the
-     file has zero data segments or ends in a hole, the map appends a trailing
-     `<size>\n0\n` sentinel. Concatenated segment bytes and trailing 512-byte
-     zero padding follow the map.
+   - The encoded payload begins with an ASCII map zero-padded to a 512-byte
+     multiple. The map contains `<count>\n` followed by `<count>`
+     `<offset>\n<numbytes>\n` pairs. If the file has zero data segments or ends
+     in a hole, the map appends a `<size>\n0\n` sentinel included in `<count>`.
+     Concatenated segment bytes and trailing 512-byte zero padding follow the
+     map.
    - `<blake3>` verification and discrepancy checks always apply to the full
      `<size>` logical file content (hashing zero bytes for holes).
 6. **Source-file discrepancies during backup**: if a `<kind> = f` file cannot

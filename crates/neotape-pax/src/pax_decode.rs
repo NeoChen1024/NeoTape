@@ -173,10 +173,13 @@ enum DecoderState {
         remaining: usize,
     },
     /// Salvage mode: scanning 512-byte blocks forward until a valid USTAR/PAX header appears.
+    /// `align_skip` discards leftover bytes of a partially consumed 512-byte block first so
+    /// resync always stays 512-byte aligned even under unaligned feed chunks.
     Resyncing {
         buf: [u8; TAR_BLOCK_SIZE],
         filled: usize,
         skipped_blocks: u64,
+        align_skip: usize,
     },
     /// Reached clean end-of-archive (first all-zero 512-byte block); buffer 512-byte blocks
     /// so salvage resync after trailing non-zero bytes stays block-aligned.
@@ -187,7 +190,7 @@ enum DecoderState {
 }
 
 /// Outcome of advancing [`PaxStreamDecoder`] across a known-length salvage frame gap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SalvageGapOutcome {
     /// Gap lies strictly inside the active regular file; caller should seek forward by
     /// `missing_bytes` (leaving a zero-filled hole) and keep streaming the file's tail.
@@ -203,6 +206,9 @@ pub enum SalvageGapOutcome {
     },
     /// Gap fell strictly inside trailing block padding or after clean EOA; no file was damaged.
     PreservedAlignment,
+    /// Gap interrupted a `GNU.sparse` 1.0 map before the file was opened; decoder entered
+    /// 512-byte resync mode and caller should warn naming `path`.
+    AbortedSparseMap { path: Vec<u8> },
     /// Gap crossed an entry header, PAX payload, or slice boundary; decoder entered 512-byte
     /// resync mode and caller should close any active truncated file.
     EnteredResync,
@@ -320,13 +326,28 @@ impl PaxStreamDecoder {
     /// Drop any active file/header state after a skipped NeoTape frame in salvage mode and
     /// scan forward in 512-byte steps for the next valid tar header.
     pub fn enter_salvage_resync(&mut self) {
+        self.enter_salvage_resync_aligned(0);
+    }
+
+    fn enter_salvage_resync_aligned(&mut self, align_skip: usize) {
         self.next_pax = None;
         self.after_salvage_resync = true;
         self.state = DecoderState::Resyncing {
             buf: [0u8; TAR_BLOCK_SIZE],
             filled: 0,
             skipped_blocks: 0,
+            align_skip,
         };
+    }
+
+    /// Returns the archive path of a `GNU.sparse` 1.0 entry whose ASCII map has not finished
+    /// decoding yet (used to report the affected filename when salvage stops mid-map).
+    #[must_use]
+    pub fn pending_sparse_map_path(&self) -> Option<&[u8]> {
+        match &self.state {
+            DecoderState::SparseMap { meta, .. } => Some(&meta.path),
+            _ => None,
+        }
     }
 
     /// Advance the decoder across a salvage frame gap.
@@ -338,6 +359,23 @@ impl PaxStreamDecoder {
     pub fn handle_salvage_gap(&mut self, exact_missing_bytes: Option<u64>) -> SalvageGapOutcome {
         if matches!(self.state, DecoderState::EndOfArchive { .. }) {
             return SalvageGapOutcome::PreservedAlignment;
+        }
+        if matches!(self.state, DecoderState::SparseMap { .. }) {
+            let path = match std::mem::replace(
+                &mut self.state,
+                DecoderState::Resyncing {
+                    buf: [0u8; TAR_BLOCK_SIZE],
+                    filled: 0,
+                    skipped_blocks: 0,
+                    align_skip: 0,
+                },
+            ) {
+                DecoderState::SparseMap { meta, .. } => meta.path,
+                _ => unreachable!("checked"),
+            };
+            self.next_pax = None;
+            self.after_salvage_resync = true;
+            return SalvageGapOutcome::AbortedSparseMap { path };
         }
         let Some(missing) = exact_missing_bytes.filter(|&n| n > 0) else {
             self.enter_salvage_resync();
@@ -588,6 +626,7 @@ impl PaxStreamDecoder {
                 buf: [0u8; TAR_BLOCK_SIZE],
                 filled: 0,
                 skipped_blocks: 1,
+                align_skip: 0,
             };
             Ok(())
         }
@@ -602,10 +641,16 @@ impl PaxStreamDecoder {
             buf,
             filled,
             skipped_blocks,
+            align_skip,
         } = &mut self.state
         else {
             unreachable!("guarded by caller");
         };
+        if *align_skip > 0 {
+            let drop_n = (*align_skip).min(input.len());
+            *align_skip -= drop_n;
+            return Ok(&input[drop_n..]);
+        }
         let take = (TAR_BLOCK_SIZE - *filled).min(input.len());
         buf[*filled..*filled + take].copy_from_slice(&input[..take]);
         *filled += take;
@@ -670,7 +715,7 @@ impl PaxStreamDecoder {
             return self.handle_sparse_map_error(
                 format!("GNU.sparse 1.0 map exceeds maximum {MAX_SPARSE_MAP_BYTES} bytes"),
                 sink,
-                &input[max_take..],
+                input,
             );
         }
 
@@ -745,11 +790,20 @@ impl PaxStreamDecoder {
         sink: &mut dyn PaxDecodeSink,
         rest: &'a [u8],
     ) -> Result<&'a [u8], PaxDecodeError> {
+        let (path, align_skip) = match &self.state {
+            DecoderState::SparseMap { meta, buf, .. } => {
+                let rem = buf.len() % TAR_BLOCK_SIZE;
+                let to_block = if rem == 0 { 0 } else { TAR_BLOCK_SIZE - rem };
+                (meta.path.clone(), to_block)
+            }
+            _ => (Vec::new(), 0),
+        };
         if self.salvage {
             sink.on_salvage_warning(&format!(
-                "salvage skipped corrupt GNU.sparse 1.0 map ({msg}); scanning for next valid header"
+                "salvage skipped corrupt GNU.sparse 1.0 map for '{}' ({msg}); file cannot be recovered, scanning for next valid header",
+                escape_bytes_for_diagnostic(&path)
             ));
-            self.enter_salvage_resync();
+            self.enter_salvage_resync_aligned(align_skip);
             Ok(rest)
         } else {
             Err(PaxDecodeError::InvalidPaxHeader(msg))
@@ -1008,6 +1062,16 @@ impl PaxStreamDecoder {
             return;
         }
         self.after_salvage_resync = false;
+        let is_gnu_sparse_placeholder = path
+            .split(|&b| b == b'/')
+            .any(|seg| seg.starts_with(b"GNUSparseFile."));
+        if is_gnu_sparse_placeholder {
+            sink.on_salvage_warning(&format!(
+                "salvage recovered '{}' directly after gap without its PAX extended header; file contains raw GNU.sparse map and data segments (original path unknown and duplicate basenames may collide)",
+                escape_bytes_for_diagnostic(path)
+            ));
+            return;
+        }
         let ustar_name_full = c_bytes(&blk[0..100]).len() == 100;
         let ustar_link_full = matches!(kind, PlanKind::Hardlink | PlanKind::Symlink)
             && c_bytes(&blk[157..257]).len() == 100;
@@ -1040,6 +1104,11 @@ fn validate_sparse_overrides(kind: PlanKind, ov: &PaxOverrides) -> Result<Option
             "GNU.sparse 1.0 entry missing GNU.sparse.realsize".to_owned(),
         ));
     };
+    if realsize > i64::MAX.cast_unsigned() {
+        return Err(PaxDecodeError::InvalidPaxHeader(format!(
+            "GNU.sparse 1.0 realsize {realsize} exceeds maximum signed 64-bit file offset"
+        )));
+    }
     Ok(Some(realsize))
 }
 
@@ -1936,5 +2005,206 @@ mod tests {
         bad_salv.feed(&bad, &mut salv_sink).unwrap();
         bad_salv.finish().unwrap();
         assert!(salv_sink.entries.iter().any(|(m, d)| m.path == b"after.txt" && d == b"done"));
+    }
+
+    #[test]
+    fn salvage_warns_on_gnu_sparse_bare_ustar_placeholder() {
+        use crate::pax_codec::{encode_sparse_entry_header, write_block_padding};
+        use crate::sparse::encode_gnu_sparse_1_0_map;
+
+        let base_meta = PaxEntryMeta {
+            path: b"vm/disk.img".to_vec(),
+            kind: PlanKind::Regular,
+            mode: 0o640,
+            size: 1024 * 1024,
+            mtime: Some(PlanTimestamp {
+                sec: 1_700_000_000,
+                nsec: 0,
+            }),
+            uid: Some(1000),
+            uname: Vec::new(),
+            gid: Some(1000),
+            gname: Vec::new(),
+            link_target: None,
+            rdev: None,
+        };
+        let segs = [SparseSegment { offset: 0, len: 4096 }];
+        let map = encode_gnu_sparse_1_0_map(&segs, base_meta.size);
+        let data = vec![0x5Au8; 4096];
+        let enc_size = u64::try_from(map.len() + data.len()).unwrap();
+        let hdr = encode_sparse_entry_header(&base_meta, enc_size).unwrap();
+
+        // Dropped PAX 'x' header leaves bare USTAR `GNUSparseFile.0/disk.img`: keep & warn.
+        let mut bare = hdr[hdr.len() - TAR_BLOCK_SIZE..].to_vec();
+        bare.extend_from_slice(&map);
+        bare.extend_from_slice(&data);
+        write_block_padding(enc_size, &mut bare).unwrap();
+        write_eoa_marker(&mut bare).unwrap();
+        let mut dec_bare = PaxStreamDecoder::with_salvage(true);
+        dec_bare.enter_salvage_resync();
+        let mut sink_bare = CollectSink::default();
+        dec_bare.feed(&bare, &mut sink_bare).unwrap();
+        dec_bare.finish().unwrap();
+        assert_eq!(sink_bare.entries.len(), 1);
+        assert_eq!(sink_bare.entries[0].0.path, b"GNUSparseFile.0/disk.img");
+        assert!(sink_bare.warnings.iter().any(|w| {
+            w.contains("GNUSparseFile.0/disk.img") && w.contains("raw GNU.sparse map")
+        }));
+
+        // Also match bsdtar long-path style `dir/GNUSparseFile.0/disk.img`.
+        let mut nested_bare = Vec::new();
+        write_entry_bytes(
+            &PaxEntryMeta {
+                path: b"dir/GNUSparseFile.0/disk.img".to_vec(),
+                size: 4,
+                ..base_meta
+            },
+            b"data",
+            &mut nested_bare,
+        )
+        .unwrap();
+        write_eoa_marker(&mut nested_bare).unwrap();
+        let mut dec_nested = PaxStreamDecoder::with_salvage(true);
+        dec_nested.enter_salvage_resync();
+        let mut sink_nested = CollectSink::default();
+        dec_nested.feed(&nested_bare, &mut sink_nested).unwrap();
+        dec_nested.finish().unwrap();
+        assert!(sink_nested.warnings.iter().any(|w| {
+            w.contains("dir/GNUSparseFile.0/disk.img") && w.contains("raw GNU.sparse map")
+        }));
+    }
+
+    #[test]
+    fn salvage_sparse_map_gap_and_unaligned_corrupt_map_resync() {
+        use crate::pax_codec::{encode_sparse_entry_header, write_block_padding};
+        use crate::sparse::encode_gnu_sparse_1_0_map;
+
+        let base_meta = PaxEntryMeta {
+            path: b"vm/disk.img".to_vec(),
+            kind: PlanKind::Regular,
+            mode: 0o640,
+            size: 1024 * 1024,
+            mtime: Some(PlanTimestamp {
+                sec: 1_700_000_000,
+                nsec: 0,
+            }),
+            uid: Some(1000),
+            uname: Vec::new(),
+            gid: Some(1000),
+            gname: Vec::new(),
+            link_target: None,
+            rdev: None,
+        };
+        let segs = [SparseSegment { offset: 0, len: 4096 }];
+        let map = encode_gnu_sparse_1_0_map(&segs, base_meta.size);
+        let data = vec![0x5Au8; 4096];
+        let enc_size = u64::try_from(map.len() + data.len()).unwrap();
+        let hdr = encode_sparse_entry_header(&base_meta, enc_size).unwrap();
+
+        // 1. Salvage gap interrupting SparseMap returns AbortedSparseMap naming the file.
+        let mut dec_gap = PaxStreamDecoder::with_salvage(true);
+        let mut sink_gap = CollectSink::default();
+        dec_gap.feed(&hdr, &mut sink_gap).unwrap();
+        dec_gap.feed(&map[..100], &mut sink_gap).unwrap();
+        assert_eq!(
+            dec_gap.pending_sparse_map_path(),
+            Some(b"vm/disk.img".as_slice())
+        );
+        assert_eq!(
+            dec_gap.handle_salvage_gap(Some(4096)),
+            SalvageGapOutcome::AbortedSparseMap {
+                path: b"vm/disk.img".to_vec()
+            }
+        );
+
+        // 2. Corrupt sparse map fed in unaligned 73-byte chunks stays 512B-aligned and names path.
+        let mut corrupt = hdr;
+        let map_off = corrupt.len();
+        corrupt.extend_from_slice(&map);
+        corrupt.extend_from_slice(&data);
+        write_block_padding(enc_size, &mut corrupt).unwrap();
+        corrupt[map_off..map_off + 12].copy_from_slice(b"BAD_MAP_DATA");
+        write_entry_bytes(
+            &PaxEntryMeta {
+                path: b"after.txt".to_vec(),
+                size: 4,
+                ..base_meta
+            },
+            b"done",
+            &mut corrupt,
+        )
+        .unwrap();
+        write_eoa_marker(&mut corrupt).unwrap();
+        let mut dec_73 = PaxStreamDecoder::with_salvage(true);
+        let mut sink_73 = CollectSink::default();
+        for chunk in corrupt.chunks(73) {
+            dec_73.feed(chunk, &mut sink_73).unwrap();
+        }
+        dec_73.finish().unwrap();
+        assert!(
+            sink_73
+                .warnings
+                .iter()
+                .any(|w| w.contains("vm/disk.img") && w.contains("corrupt GNU.sparse 1.0 map")),
+            "expected corrupt map warning naming vm/disk.img, got {:?}",
+            sink_73.warnings
+        );
+        assert!(
+            sink_73
+                .entries
+                .iter()
+                .any(|(m, d)| m.path == b"after.txt" && d == b"done"),
+            "expected 73-byte unaligned salvage resync to recover after.txt"
+        );
+    }
+
+    #[test]
+    fn rejects_gnu_sparse_realsize_above_i64_max_consistently() {
+        use crate::pax_codec::encode_sparse_entry_header;
+
+        let huge_realsize = i64::MAX.cast_unsigned() + 1;
+        let huge_meta = PaxEntryMeta {
+            path: b"huge.img".to_vec(),
+            kind: PlanKind::Regular,
+            mode: 0o644,
+            size: huge_realsize,
+            mtime: Some(PlanTimestamp {
+                sec: 1_700_000_000,
+                nsec: 0,
+            }),
+            uid: Some(1000),
+            uname: Vec::new(),
+            gid: Some(1000),
+            gname: Vec::new(),
+            link_target: None,
+            rdev: None,
+        };
+        let mut stream = encode_sparse_entry_header(&huge_meta, 512).unwrap();
+        let mut map = format!("1\n{huge_realsize}\n0\n").into_bytes();
+        map.resize(TAR_BLOCK_SIZE, 0);
+        stream.extend_from_slice(&map);
+        write_entry_bytes(
+            &PaxEntryMeta {
+                path: b"after.txt".to_vec(),
+                size: 2,
+                ..huge_meta
+            },
+            b"ok",
+            &mut stream,
+        )
+        .unwrap();
+        write_eoa_marker(&mut stream).unwrap();
+
+        let mut normal = PaxStreamDecoder::new();
+        assert!(matches!(
+            normal.feed(&stream, &mut CollectSink::default()),
+            Err(PaxDecodeError::InvalidPaxHeader(_))
+        ));
+
+        let mut salv = PaxStreamDecoder::with_salvage(true);
+        let mut sink = CollectSink::default();
+        salv.feed(&stream, &mut sink).unwrap();
+        salv.finish().unwrap();
+        assert!(sink.entries.iter().any(|(m, d)| m.path == b"after.txt" && d == b"ok"));
     }
 }

@@ -598,9 +598,10 @@ fn bidirectional_gnu_sparse_1_0_interop_with_gnu_tar_and_bsdtar() {
     let sink = FileSink(fs::File::create(&out_tar).unwrap());
     let res = write_pax(&opts, dir.path(), Box::new(sink), progress_state).unwrap();
     assert_eq!(res.warning_count, 0);
-    // Logical source is 9.5 MiB; sparse PAX archive must be well under 128 KiB!
+    // Logical source is 9.5 MiB; sparse PAX archive must stay well below 2 MiB even on
+    // filesystems with a 128 KiB recordsize (such as ZFS).
     assert!(
-        fs::metadata(&out_tar).unwrap().len() < 128 * 1024,
+        fs::metadata(&out_tar).unwrap().len() < 2 * 1024 * 1024,
         "expected compact GNU.sparse 1.0 archive, got {} bytes",
         fs::metadata(&out_tar).unwrap().len()
     );

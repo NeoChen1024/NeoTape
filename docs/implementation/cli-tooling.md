@@ -137,7 +137,8 @@ neotape-write --connect tcp://tapehost:9000 --null --max-volume-bytes 1T
 - `-S, --sparse`: encode regular files with filesystem holes (`SEEK_DATA` /
   `SEEK_HOLE`) in POSIX PAX `GNU.sparse` 1.0 format.
 - `--zero-as-sparse`: scan regular-file data for inline zero runs (implies
-  `--sparse`).
+  `--sparse`). This reads each qualifying file twice, which can pause tape
+  streaming on multi-terabyte files on slow disks.
 - `--sparse-min-hole <SIZE>`: minimum hole size for `--sparse` and
   `--zero-as-sparse` (default `64K`, minimum `4K`).
 - `-B, --output-buffer-size <SIZE>`, `--buffer-waterline <PCT>` (`0..=100`),
@@ -314,7 +315,8 @@ Create options:
 - `-S, --sparse`: encode regular files with filesystem holes (`SEEK_DATA` /
   `SEEK_HOLE`) in POSIX PAX `GNU.sparse` 1.0 format.
 - `--zero-as-sparse`: scan regular-file data for inline zero runs (implies
-  `--sparse`).
+  `--sparse`). This reads each qualifying file twice, which can pause tape
+  streaming on multi-terabyte files on slow disks.
 - `--sparse-min-hole <SIZE>`: minimum hole size for `--sparse` and
   `--zero-as-sparse` (default `64K`, minimum `4K`).
 - `-B, --output-buffer-size <SIZE>`, `--buffer-waterline <PCT>` (`0..=100`),
@@ -425,7 +427,10 @@ ownership only when running as root.
 In `--salvage --extract-dir` mode, intra-slice frame gaps inside a file leave
 a sparse zero-filled hole and preserve remaining bytes. If a gap crosses a
 header or slice boundary, the extractor sparse-extends any interrupted file,
-logs its name, and resyncs on 512-byte blocks. If a nested tar file loses its
+logs its name, and resyncs on 512-byte blocks. If a `GNU.sparse` 1.0 file
+loses its sparse map during salvage, the extractor logs its name and skips that
+file. If a `GNU.sparse` 1.0 file loses its PAX `'x'` header, salvage logs a
+warning and extracts the raw placeholder entry. If a nested tar file loses its
 own header, 512-byte resync can extract inner entries and overwrite matching
 paths.
 
