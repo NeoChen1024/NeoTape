@@ -8,4 +8,5 @@ pub mod plan;
 pub mod protocol;
 pub mod resume;
 pub mod signature;
+pub mod summary;
 pub mod validate;

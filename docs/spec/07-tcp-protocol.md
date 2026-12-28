@@ -34,6 +34,7 @@ Message direction depends on the pipeline (see
 | 0x05 | `ack_frame`      | `uint64` LE `global_frame_seq_num` |
 | 0x06 | `auth_challenge` | 32-byte random nonce (Writer to Archiver) |
 | 0x07 | `auth_response`  | 104 bytes: 32-byte `archive_uid` + 8-byte key ID + 64-byte Ed25519 signature (Archiver to Writer) |
+| 0x08 | `select_slices`  | `37 + 16*R` bytes: optional `archive_uid` and canonical 1-based slice ranges (Extractor to Reader) |
 
 ## Wire Format
 
@@ -111,34 +112,68 @@ unacknowledged.
 
 ### Reading Pipeline (Extractor = Server, Reader = Client)
 
-1. Reader connects, and Extractor sends initial `next_frame(credit)` bounded by
-   buffer capacity and `max_replay_window`.
+1. Reader connects. If Extractor filters by `archive_uid` or slice set,
+   Extractor sends one `select_slices` message before the initial `next_frame`.
+   Extractor then sends initial `next_frame(credit)` bounded by buffer capacity
+   and `max_replay_window`.
 2. While credit is positive and fewer than `max_replay_window` frames are
    unacknowledged, Reader skips tape filemarks or spool file boundaries and
-   sends each record as `frame_record` (consuming `1` credit per record).
-   Filemarks are not forwarded as `tape_eof`.
+   sends each matching record as `frame_record` (consuming `1` credit per
+   record). Filemarks are not forwarded as `tape_eof`.
 3. Extractor validates each record in order, applies replay and optional
    salvage rules, sends `ack_frame(seq)`, and replenishes credits. Reader MUST
    verify that each `ack_frame` has an 8-byte payload matching sent frames in
    exact order.
-4. **Stop-on-`archive_end` rule**: immediately after sending a `frame_record`
-   with `channel_type = archive_end`, Reader MUST stop reading the medium and
-   discard unused credits so pipelining cannot advance the tape head into a
-   subsequent archive. Extractor finishes output, sends the final ACK, and
-   closes; Reader awaits ACKs through `archive_end` and treats the close as
-   clean completion.
+4. **Stop-on-end rule**: Reader MUST stop reading media and discard unused
+   credits immediately after sending an end frame. An end frame is
+   `channel_type = archive_end`, or `END = 1` on the final selected slice under
+   `select_slices`. Extractor finishes output, sends the final ACK, and closes;
+   Reader awaits remaining ACKs and treats the close as clean completion.
 5. At the end of readable data on the current volume (EOD, physical EOT, or
    last spool file), Reader stops reading, discards unused credits, sends
    `tape_eof`, and waits until every sent `frame_record` receives `ack_frame`
    before disconnecting.
 6. If the archive has not finished, Extractor keeps archive state until the
-   operator loads the next volume and reconnects Reader.
+   operator loads the next volume and reconnects Reader. On each new volume,
+   Extractor sends an updated `select_slices` carrying the learned
+   `archive_uid` and remaining uncompleted slices.
 
 An unexpected disconnect is never an implicit `archive_end`. A recoverable
 missing tape block may be skipped only if the backend can reach a known record
 boundary; sequence checks then expose the gap, which Extractor rejects outside
 salvage mode. If the next boundary cannot be established, Reader MUST stop with
 an error.
+
+### Slice Selection (`select_slices`, `0x08`)
+
+`select_slices` is an optional control message sent by Extractor to Reader once
+at connection start before the first `next_frame`. Readers MUST reject
+`select_slices` after streaming begins, and Writers/Archivers MUST reject it as
+an unexpected message type.
+
+Payload layout (`37 + 16 * R` bytes):
+
+```text
+[1 byte flags][32 bytes archive_uid][4 bytes range_count R LE][R * (8B start LE, 8B end LE)]
+```
+
+- `flags` bit `0` (`0x01`, `HAS_ARCHIVE_UID`): filter media to the 32-byte
+  `archive_uid` in bytes `1..33`. When `0`, bytes `1..33` MUST be all zero.
+  When `1`, `archive_uid` MUST be non-zero.
+- `flags` bit `1` (`0x02`, `ALL_SLICES`): forward every slice of the matched
+  `archive_uid`. When `1`, `HAS_ARCHIVE_UID` MUST be `1` and `R` MUST be `0`.
+  When `0`, `R` MUST satisfy `1 <= R <= 65536`.
+- Undefined bits in `flags` (`0xFC`) MUST be `0`.
+- Each `(start, end)` pair defines a 1-based inclusive slice range with
+  `1 <= start <= end`. Ranges MUST be strictly ascending and non-adjacent
+  (`prev.end + 1 < next.start`).
+
+When `select_slices` is active, Reader uses forward tape-file skips (`MTFSF` on
+tape or file-index jumps on spool). These skips bypass BOT prefix files,
+foreign archives, `ch_catalog`, and unselected slices. Reader forwards corrupt
+records verbatim so Extractor enforces strict or salvage validation. If a
+multi-file skip overshoots into EOD or another archive, Reader probes backward
+for a skipped `archive_end` of the target archive.
 
 ## Error Handling
 
@@ -192,7 +227,7 @@ binds the connection to the Archiver's active `archive_uid`, preventing an
 attacker who relays a challenge to a live Archiver from feeding a different
 offline signed archive. However, an active network attacker can still replay
 frames from that same active archive or forge unauthenticated control messages
-(`next_frame`, `ack_frame`, `tape_eof`, and `error`). Operators who need
+(`next_frame`, `ack_frame`, `tape_eof`, `error`, and `select_slices`). Operators who need
 confidentiality, mutual authentication, or protection of control messages MUST
 use an external encrypted, authenticated tunnel.
 

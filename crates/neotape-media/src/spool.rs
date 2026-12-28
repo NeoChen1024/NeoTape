@@ -355,8 +355,38 @@ impl MediaDevice for SpoolReader {
         if count <= 0 {
             return Ok(());
         }
+        // Reset cached block size so skipping over an archive boundary re-detects the next
+        // archive's record size cleanly.
+        self.block_size = 0;
         let step = usize::try_from(count).unwrap_or(0);
         self.open_file(self.index.saturating_add(step))
+    }
+
+    fn probe_skipped_archive_end(
+        &mut self,
+        target_uid: &[u8; 32],
+        max_steps: u64,
+    ) -> Result<Option<Vec<u8>>, MediaError> {
+        let mut idx = self.index.min(self.files.len());
+        let mut remaining = max_steps;
+        while idx > 0 && remaining > 0 {
+            idx -= 1;
+            remaining -= 1;
+            self.block_size = 0;
+            self.open_file(idx)?;
+            let Ok(RecordEvent::Record { data, .. }) = self.read_record() else {
+                break;
+            };
+            let Ok((hdr, _)) = verify_record_integrity(&data) else {
+                break;
+            };
+            if &hdr.archive_uid == target_uid {
+                self.open_file(self.files.len())?;
+                return Ok((hdr.channel_type == ChannelType::ArchiveEnd).then_some(data));
+            }
+        }
+        self.open_file(self.files.len())?;
+        Ok(None)
     }
 
     fn space_back_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
@@ -792,6 +822,35 @@ mod tests {
         assert!(matches!(
             SpoolWriter::open(full_dir.path()),
             Err(MediaError::InvalidSpool(_))
+        ));
+    }
+
+    #[test]
+    fn spool_skip_files_resets_block_size_across_archive_boundary() {
+        let dir = TempDir::new().unwrap();
+        let (a1, a2) = make_archive_records(4, 0x11, b"archive-a-4k");
+        let (b1, b2) = make_archive_records(8, 0x22, b"archive-b-8k");
+        {
+            let mut w = SpoolWriter::open(dir.path()).unwrap();
+            w.write_record(&a1).unwrap();
+            w.write_filemark(1).unwrap();
+            w.write_record(&a2).unwrap();
+            w.write_filemark(1).unwrap();
+            w.write_record(&b1).unwrap();
+            w.write_filemark(1).unwrap();
+            w.write_record(&b2).unwrap();
+            w.write_filemark(1).unwrap();
+        }
+        let mut r = SpoolReader::open(dir.path()).unwrap();
+        assert!(matches!(
+            r.read_record().unwrap(),
+            RecordEvent::Record { ref data, file_num: 0, .. } if data.len() == 4096
+        ));
+        // Skip past archive A's remaining file (file 1) directly onto archive B (file 2, 8 KiB).
+        r.space_fwd_filemarks(2).unwrap();
+        assert!(matches!(
+            r.read_record().unwrap(),
+            RecordEvent::Record { ref data, file_num: 2, .. } if data == &b1 && data.len() == 8192
         ));
     }
 }

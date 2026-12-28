@@ -1,17 +1,226 @@
 //! Binary TCP / Unix-domain socket wire protocol (`07-tcp-protocol.md`).
 
+use std::fmt;
 use std::io::{Read, Write};
 
 use thiserror::Error;
 
+use crate::format::ArchiveUid;
 use crate::signature::{AuthNonce, AuthResponseBytes};
 
 /// Maximum message payload size permitted by `07-tcp-protocol.md` (16 MiB).
 pub const MAX_MESSAGE_PAYLOAD_SIZE: u64 = 16 * 1024 * 1024;
 /// Maximum unacknowledged in-flight `frame_record` messages in either pipeline.
 pub const MAX_REPLAY_WINDOW: u64 = 1024;
+/// Maximum canonical disjoint slice ranges carried in one `select_slices` message.
+pub const MAX_SLICE_RANGES: usize = 65_536;
 
-/// Wire message type tags (`0x01..=0x07`).
+/// Inclusive 1-based content slice range (`1 <= start <= end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SliceRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl SliceRange {
+    /// Construct a validated inclusive 1-based range (`1 <= start <= end`).
+    pub fn new(start: u64, end: u64) -> Result<Self, &'static str> {
+        if start == 0 || end == 0 {
+            return Err("slice numbers must be >= 1");
+        }
+        if start > end {
+            return Err("slice range start must be <= end");
+        }
+        Ok(Self { start, end })
+    }
+}
+
+/// Canonical, sorted, non-overlapping, non-adjacent set of 1-based content slice ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceSelection {
+    ranges: Vec<SliceRange>,
+}
+
+impl SliceSelection {
+    /// Parse a user-facing slice specification such as `"3"`, `"1,4,7-9"`, or `"10-12,2"`.
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        if spec.is_empty() {
+            return Err("slice selection must not be empty".to_owned());
+        }
+        let mut parsed = Vec::new();
+        for token in spec.split(',') {
+            if token.is_empty() {
+                return Err(format!("empty item in slice selection '{spec}'"));
+            }
+            let range = if let Some((a, b)) = token.split_once('-') {
+                if a.is_empty() || b.is_empty() || b.contains('-') {
+                    return Err(format!("invalid slice range '{token}'"));
+                }
+                let start = parse_positive_slice(a)?;
+                let end = parse_positive_slice(b)?;
+                SliceRange::new(start, end)
+                    .map_err(|e| format!("invalid slice range '{token}': {e}"))?
+            } else {
+                let n = parse_positive_slice(token)?;
+                SliceRange { start: n, end: n }
+            };
+            parsed.push(range);
+        }
+        parsed.sort_unstable_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<SliceRange> = Vec::with_capacity(parsed.len());
+        for r in parsed {
+            if let Some(last) = merged.last_mut()
+                && r.start <= last.end.saturating_add(1)
+            {
+                if r.end > last.end {
+                    last.end = r.end;
+                }
+                continue;
+            }
+            merged.push(r);
+        }
+        if merged.is_empty() {
+            return Err("slice selection must contain at least one slice".to_owned());
+        }
+        if merged.len() > MAX_SLICE_RANGES {
+            return Err(format!(
+                "slice selection exceeds maximum {MAX_SLICE_RANGES} disjoint ranges"
+            ));
+        }
+        Ok(Self { ranges: merged })
+    }
+
+    /// Construct from already-canonical strictly increasing, non-overlapping ranges.
+    pub fn from_canonical_ranges(ranges: Vec<SliceRange>) -> Result<Self, &'static str> {
+        if ranges.is_empty() {
+            return Err("slice selection must contain at least one range");
+        }
+        if ranges.len() > MAX_SLICE_RANGES {
+            return Err("slice selection exceeds maximum range count");
+        }
+        let mut prev_end = 0u64;
+        for r in &ranges {
+            if r.start == 0 || r.start > r.end {
+                return Err("slice range must satisfy 1 <= start <= end");
+            }
+            if prev_end > 0 && r.start <= prev_end {
+                return Err("slice ranges must be strictly increasing and non-overlapping");
+            }
+            prev_end = r.end;
+        }
+        Ok(Self { ranges })
+    }
+
+    #[must_use]
+    pub fn ranges(&self) -> &[SliceRange] {
+        &self.ranges
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    #[must_use]
+    pub fn contains(&self, slice: u64) -> bool {
+        if slice == 0 {
+            return false;
+        }
+        let idx = self.ranges.partition_point(|r| r.end < slice);
+        self.ranges
+            .get(idx)
+            .is_some_and(|r| slice >= r.start && slice <= r.end)
+    }
+
+    #[must_use]
+    pub fn min_slice(&self) -> Option<u64> {
+        self.ranges.first().map(|r| r.start)
+    }
+
+    #[must_use]
+    pub fn max_slice(&self) -> Option<u64> {
+        self.ranges.last().map(|r| r.end)
+    }
+
+    /// Return the smallest selected slice `>= slice`, or `None` if all selected slices are `< slice`.
+    #[must_use]
+    pub fn next_at_or_after(&self, slice: u64) -> Option<u64> {
+        let query = slice.max(1);
+        let idx = self.ranges.partition_point(|r| r.end < query);
+        self.ranges.get(idx).map(|r| r.start.max(query))
+    }
+
+    /// Remove `slice` from the pending set, returning `true` if it was present.
+    pub fn remove_slice(&mut self, slice: u64) -> bool {
+        let idx = self.ranges.partition_point(|r| r.end < slice);
+        let Some(&r) = self.ranges.get(idx) else {
+            return false;
+        };
+        if slice < r.start || slice > r.end {
+            return false;
+        }
+        if r.start == r.end {
+            self.ranges.remove(idx);
+        } else if slice == r.start {
+            self.ranges[idx].start = slice + 1;
+        } else if slice == r.end {
+            self.ranges[idx].end = slice - 1;
+        } else {
+            self.ranges[idx].end = slice - 1;
+            self.ranges.insert(
+                idx + 1,
+                SliceRange {
+                    start: slice + 1,
+                    end: r.end,
+                },
+            );
+        }
+        true
+    }
+}
+
+impl fmt::Display for SliceSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, r) in self.ranges.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(",")?;
+            }
+            if r.start == r.end {
+                write!(f, "{}", r.start)?;
+            } else {
+                write!(f, "{}-{}", r.start, r.end)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_positive_slice(token: &str) -> Result<u64, String> {
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid slice number '{token}'"));
+    }
+    let val: u64 = token
+        .parse()
+        .map_err(|_| format!("slice number out of range: '{token}'"))?;
+    if val == 0 {
+        return Err("slice numbers are 1-based and must be >= 1".to_owned());
+    }
+    Ok(val)
+}
+
+/// Optional slice / archive selection sent by Extractor to Reader before `next_frame` (`0x08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectSlicesRequest {
+    /// Optional target `archive_uid` to pin/seek to on multi-archive media.
+    pub archive_uid: Option<ArchiveUid>,
+    /// Selected 1-based content slices, or `None` to request the entire archive.
+    pub slices: Option<SliceSelection>,
+}
+
+const SELECT_FLAG_HAS_UID: u8 = 0x01;
+const SELECT_FLAG_ALL_SLICES: u8 = 0x02;
+
+/// Wire message type tags (`0x01..=0x08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MessageType {
@@ -22,6 +231,7 @@ pub enum MessageType {
     AckFrame = 0x05,
     AuthChallenge = 0x06,
     AuthResponse = 0x07,
+    SelectSlices = 0x08,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -36,6 +246,7 @@ impl TryFrom<u8> for MessageType {
             0x05 => Ok(Self::AckFrame),
             0x06 => Ok(Self::AuthChallenge),
             0x07 => Ok(Self::AuthResponse),
+            0x08 => Ok(Self::SelectSlices),
             other => Err(ProtocolError::UnknownMessageType(other)),
         }
     }
@@ -122,6 +333,33 @@ impl Message {
             payload: response.to_vec(),
         }
     }
+
+    #[must_use]
+    pub fn select_slices(req: &SelectSlicesRequest) -> Self {
+        let range_count = req.slices.as_ref().map_or(0usize, |s| s.ranges().len());
+        let mut payload = Vec::with_capacity(37 + range_count * 16);
+        let mut flags = 0u8;
+        if req.archive_uid.is_some() {
+            flags |= SELECT_FLAG_HAS_UID;
+        }
+        if req.slices.is_none() {
+            flags |= SELECT_FLAG_ALL_SLICES;
+        }
+        payload.push(flags);
+        payload.extend_from_slice(&req.archive_uid.unwrap_or([0u8; 32]));
+        let count_u32 = u32::try_from(range_count).expect("<= MAX_SLICE_RANGES fits u32");
+        payload.extend_from_slice(&count_u32.to_le_bytes());
+        if let Some(ref sel) = req.slices {
+            for r in sel.ranges() {
+                payload.extend_from_slice(&r.start.to_le_bytes());
+                payload.extend_from_slice(&r.end.to_le_bytes());
+            }
+        }
+        Self {
+            msg_type: MessageType::SelectSlices,
+            payload,
+        }
+    }
 }
 
 /// Decode a `next_frame` payload (`uint32` LE, `>= 1`).
@@ -178,6 +416,84 @@ pub fn decode_auth_response(payload: &[u8]) -> Result<AuthResponseBytes, Protoco
             name: "auth_response",
             reason: "must be 104 bytes",
         })
+}
+
+/// Decode a `select_slices` (`0x08`) payload sent from Extractor to Reader.
+pub fn decode_select_slices(payload: &[u8]) -> Result<SelectSlicesRequest, ProtocolError> {
+    if payload.len() < 37 {
+        return Err(ProtocolError::InvalidPayload {
+            name: "select_slices",
+            reason: "must be at least 37 bytes",
+        });
+    }
+    let flags = payload[0];
+    if (flags & !(SELECT_FLAG_HAS_UID | SELECT_FLAG_ALL_SLICES)) != 0 {
+        return Err(ProtocolError::InvalidPayload {
+            name: "select_slices",
+            reason: "unknown flag bits set",
+        });
+    }
+    let has_uid = (flags & SELECT_FLAG_HAS_UID) != 0;
+    let all_slices = (flags & SELECT_FLAG_ALL_SLICES) != 0;
+    let uid_bytes: ArchiveUid = payload[1..33].try_into().expect("32 bytes");
+    let uid_is_zero = uid_bytes == [0u8; 32];
+    if has_uid && uid_is_zero {
+        return Err(ProtocolError::InvalidPayload {
+            name: "select_slices",
+            reason: "archive_uid must be non-zero when HAS_UID flag is set",
+        });
+    }
+    if !has_uid && !uid_is_zero {
+        return Err(ProtocolError::InvalidPayload {
+            name: "select_slices",
+            reason: "archive_uid must be zero when HAS_UID flag is clear",
+        });
+    }
+    let range_count = usize::try_from(u32::from_le_bytes(
+        payload[33..37].try_into().expect("4 bytes"),
+    ))
+    .expect("u32 fits in usize");
+    if range_count > MAX_SLICE_RANGES {
+        return Err(ProtocolError::InvalidPayload {
+            name: "select_slices",
+            reason: "range_count exceeds maximum 65536",
+        });
+    }
+    let expected_len = 37usize.saturating_add(range_count.saturating_mul(16));
+    if payload.len() != expected_len {
+        return Err(ProtocolError::InvalidPayload {
+            name: "select_slices",
+            reason: "payload length does not match range_count",
+        });
+    }
+    let slices = if all_slices {
+        if range_count != 0 {
+            return Err(ProtocolError::InvalidPayload {
+                name: "select_slices",
+                reason: "range_count must be 0 when ALL_SLICES flag is set",
+            });
+        }
+        None
+    } else {
+        let mut ranges = Vec::with_capacity(range_count);
+        for i in 0..range_count {
+            let off = 37 + i * 16;
+            let start = u64::from_le_bytes(payload[off..off + 8].try_into().expect("8 bytes"));
+            let end = u64::from_le_bytes(payload[off + 8..off + 16].try_into().expect("8 bytes"));
+            ranges.push(SliceRange { start, end });
+        }
+        let sel = SliceSelection::from_canonical_ranges(ranges).map_err(|reason| {
+            ProtocolError::InvalidPayload {
+                name: "select_slices",
+                reason,
+            }
+        })?;
+        Some(sel)
+    };
+    Ok(SelectSlicesRequest {
+        archive_uid: has_uid.then_some(uid_bytes),
+        slices,
+    })
 }
 
 /// Write a framed wire message to `writer`.
@@ -300,5 +616,52 @@ mod tests {
             read_message(&mut short_banner),
             Err(ProtocolError::UnknownMessageType(b'O'))
         ));
+    }
+
+    #[test]
+    fn slice_selection_parsing_operations_and_select_slices_wire_roundtrip() {
+        let mut sel = SliceSelection::parse_spec("10-12,2,4-6,5-7,1").unwrap();
+        assert_eq!(sel.to_string(), "1-2,4-7,10-12");
+        assert!(sel.contains(1) && sel.contains(6) && !sel.contains(3) && !sel.contains(0));
+        assert_eq!(sel.min_slice(), Some(1));
+        assert_eq!(sel.max_slice(), Some(12));
+        assert_eq!(sel.next_at_or_after(3), Some(4));
+        assert_eq!(sel.next_at_or_after(5), Some(5));
+        assert_eq!(sel.next_at_or_after(13), None);
+
+        assert!(sel.remove_slice(5));
+        assert_eq!(sel.to_string(), "1-2,4,6-7,10-12");
+        assert!(!sel.remove_slice(5));
+
+        for bad in ["", "0", "0-2", "5-3", "1,,2", ",1", "1-", "-2", "1-2-3", "abc"] {
+            assert!(SliceSelection::parse_spec(bad).is_err(), "should reject '{bad}'");
+        }
+
+        let req = SelectSlicesRequest {
+            archive_uid: Some([0xABu8; 32]),
+            slices: Some(sel),
+        };
+        let mut wire = Vec::new();
+        write_message(&mut wire, &Message::select_slices(&req)).unwrap();
+        let all_req = SelectSlicesRequest {
+            archive_uid: Some([0xCDu8; 32]),
+            slices: None,
+        };
+        write_message(&mut wire, &Message::select_slices(&all_req)).unwrap();
+
+        let mut cur = Cursor::new(wire);
+        let m1 = read_message(&mut cur).unwrap().unwrap();
+        assert_eq!(m1.msg_type, MessageType::SelectSlices);
+        assert_eq!(decode_select_slices(&m1.payload).unwrap(), req);
+        let m2 = read_message(&mut cur).unwrap().unwrap();
+        assert_eq!(decode_select_slices(&m2.payload).unwrap(), all_req);
+
+        // Reject malformed select_slices payloads (unknown flag, zero uid with HAS_UID, unsorted ranges).
+        let mut bad_flag = m1.payload.clone();
+        bad_flag[0] |= 0x80;
+        assert!(decode_select_slices(&bad_flag).is_err());
+        let mut zero_uid = m2.payload.clone();
+        zero_uid[1..33].fill(0);
+        assert!(decode_select_slices(&zero_uid).is_err());
     }
 }

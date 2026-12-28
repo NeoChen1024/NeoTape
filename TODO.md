@@ -7,12 +7,6 @@ implemented. Normative format and protocol rules remain in
 
 ## Workflow & Tooling Extensions
 
-- [ ] **Off-Media Archive Summary Report**
-  Define and implement the report. See
-  [docs/spec/11-future-extensions.md](docs/spec/11-future-extensions.md#off-media-archive-summary-report-todo).
-- [ ] **Partial Restore tooling (`neotape-extractor` / `neotape-read`)**
-  Add slice selection and tape-file seeking. See
-  [docs/spec/11-future-extensions.md](docs/spec/11-future-extensions.md#partial-restore-tooling).
 - [ ] **File-level incremental backup (Plan v2)**
   Design and implement `/base_archive_uid/`, `/delete/`, `/meta/`, external
   plan diffing, and staged incremental restore application on top of the native

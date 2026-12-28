@@ -38,7 +38,7 @@ Release binaries live under `target/release/`. Use `cargo build --release
 
 - `crates/neotape-core/`: safe Rust (`unsafe_code = "deny"`), zero OS/socket/
   tape dependencies. Owns `format`, `signature`, `validate`, `protocol`,
-  `plan`, `resume`, and `common`.
+  `plan`, `resume`, `summary`, and `common`.
 - `crates/neotape-media/`: Linux `st` `ioctl`/`SG_IO` wrappers, read-only SCSI
   drive status queries (`scsi`), `MediaDevice`, `LinuxTapeDevice`,
   `SpoolReader`/`SpoolWriter`, `NullDevice`, and TCP/UDS sockets. Isolate

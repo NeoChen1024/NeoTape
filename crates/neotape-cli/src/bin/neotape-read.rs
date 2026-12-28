@@ -14,7 +14,8 @@ use neotape_cli::{
 };
 use neotape_core::format::{ChannelType, has_frame_magic, verify_record_integrity};
 use neotape_core::protocol::{
-    MAX_REPLAY_WINDOW, Message, MessageType, decode_ack_frame, decode_next_frame,
+    MAX_REPLAY_WINDOW, Message, MessageType, SelectSlicesRequest, decode_ack_frame,
+    decode_next_frame, decode_select_slices,
 };
 use neotape_media::socket::{SocketStream, parse_endpoint};
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
@@ -110,6 +111,8 @@ struct ReadSession {
     credits: u64,
     pending_acks: VecDeque<u64>,
     state: MediaReadState,
+    select: Option<SelectSlicesRequest>,
+    forwarded_any: bool,
     debug: bool,
 }
 
@@ -125,6 +128,31 @@ impl ReadSession {
         msg: &Message,
     ) -> Result<(), CliError> {
         match msg.msg_type {
+            MessageType::SelectSlices => {
+                if self.forwarded_any || self.select.is_some() {
+                    return Err(Self::reject(
+                        stream,
+                        "select_slices is only valid once before streaming starts",
+                    ));
+                }
+                let Ok(req) = decode_select_slices(&msg.payload) else {
+                    return Err(Self::reject(stream, "invalid select_slices payload"));
+                };
+                if self.debug {
+                    write_diagnostic(&format!(
+                        "neotape-read: received select_slices uid={} slices={}",
+                        req.archive_uid.map_or_else(
+                            || "any".to_owned(),
+                            |u| neotape_core::common::hex_encode(&u)
+                        ),
+                        req.slices
+                            .as_ref()
+                            .map_or_else(|| "all".to_owned(), ToString::to_string)
+                    ));
+                }
+                self.select = Some(req);
+                Ok(())
+            }
             MessageType::NextFrame => {
                 let Ok(credit) = decode_next_frame(&msg.payload) else {
                     return Err(Self::reject(stream, "invalid next_frame credit payload"));
@@ -216,55 +244,243 @@ struct ForwardedRecord {
     ack_seq: u64,
     volume_seq: u64,
     slice_seq: u64,
-    verified_archive_end: bool,
+    stop_media_after_send: bool,
+}
+
+#[derive(Default)]
+struct ReadMediaState {
+    saw_neotape_frame: bool,
+    filemarks: u64,
+    skipped_prefix_records: u64,
+    skipped_tapefiles: u64,
+    /// When the previously forwarded record ended a selected slice (`END = 1`), we are still
+    /// positioned inside that tape file before its filemark, ready to `MTFSF` to the next target.
+    pending_seek_after_slice: Option<u64>,
+    /// Tracks an active multi-file fast skip `(target_uid, max_intermediate_files)` so an
+    /// overshoot into EOD or a following appended archive probes backward for `archive_end`.
+    last_multi_skip: Option<([u8; 32], u64)>,
+}
+
+enum SelectedRecordAction {
+    Forward(ForwardedRecord),
+    SkipFiles(u64),
+    StopVolume,
+}
+
+fn decide_selected_record(
+    req: &mut SelectSlicesRequest,
+    hdr: &neotape_core::format::FrameHeader,
+    data: Vec<u8>,
+    media_state: &mut ReadMediaState,
+    debug: bool,
+) -> SelectedRecordAction {
+    if let Some(want_uid) = req.archive_uid {
+        if hdr.archive_uid != want_uid {
+            return SelectedRecordAction::SkipFiles(1);
+        }
+    } else if req.slices.is_some() {
+        // Lock seeking on this volume to the first encountered archive so fast skips cannot
+        // wander across an appended archive boundary.
+        req.archive_uid = Some(hdr.archive_uid);
+    }
+
+    let Some(ref sel) = req.slices else {
+        return SelectedRecordAction::Forward(ForwardedRecord {
+            data,
+            ack_seq: hdr.global_frame_seq_num,
+            volume_seq: hdr.volume_seq_num,
+            slice_seq: hdr.slice_seq_num,
+            stop_media_after_send: hdr.channel_type == ChannelType::ArchiveEnd,
+        });
+    };
+
+    match hdr.channel_type {
+        ChannelType::Catalog => {
+            let Some(target) = sel.min_slice() else {
+                return SelectedRecordAction::StopVolume;
+            };
+            if debug {
+                write_diagnostic(&format!(
+                    "neotape-read: fast-skipping {target} tape file(s) past catalog to slice {target}"
+                ));
+            }
+            SelectedRecordAction::SkipFiles(target)
+        }
+        ChannelType::ArchiveEnd => SelectedRecordAction::Forward(ForwardedRecord {
+            data,
+            ack_seq: hdr.global_frame_seq_num,
+            volume_seq: hdr.volume_seq_num,
+            slice_seq: hdr.slice_seq_num,
+            stop_media_after_send: true,
+        }),
+        ChannelType::Content => {
+            let cur = hdr.slice_seq_num;
+            if sel.contains(cur) {
+                let last_selected_end = hdr.is_end() && sel.next_at_or_after(cur + 1).is_none();
+                if hdr.is_end() {
+                    media_state.pending_seek_after_slice = Some(cur);
+                }
+                return SelectedRecordAction::Forward(ForwardedRecord {
+                    data,
+                    ack_seq: hdr.global_frame_seq_num,
+                    volume_seq: hdr.volume_seq_num,
+                    slice_seq: cur,
+                    stop_media_after_send: last_selected_end,
+                });
+            }
+            if let Some(next_target) = sel.next_at_or_after(cur + 1) {
+                let delta = next_target - cur;
+                if debug {
+                    write_diagnostic(&format!(
+                        "neotape-read: fast-skipping {delta} tape file(s) from slice {cur} to slice {next_target}"
+                    ));
+                }
+                return SelectedRecordAction::SkipFiles(delta);
+            }
+            // `cur` is past every remaining selected slice (for example, wrong later volume
+            // loaded first): forward this record so extractor reports or recovers cleanly.
+            SelectedRecordAction::Forward(ForwardedRecord {
+                data,
+                ack_seq: hdr.global_frame_seq_num,
+                volume_seq: hdr.volume_seq_num,
+                slice_seq: cur,
+                stop_media_after_send: false,
+            })
+        }
+    }
+}
+
+fn probe_overshot_archive_end(
+    reader: &mut RecordReader,
+    target_uid: &[u8; 32],
+    max_steps: u64,
+) -> Result<Option<ForwardedRecord>, CliError> {
+    let Some(data) = reader
+        .probe_skipped_archive_end(target_uid, max_steps)
+        .map_err(|e| CliError::runtime(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let Ok((hdr, _)) = verify_record_integrity(&data) else {
+        return Ok(None);
+    };
+    Ok(Some(ForwardedRecord {
+        data,
+        ack_seq: hdr.global_frame_seq_num,
+        volume_seq: hdr.volume_seq_num,
+        slice_seq: hdr.slice_seq_num,
+        stop_media_after_send: true,
+    }))
 }
 
 fn read_next_media_record(
     reader: &mut RecordReader,
-    saw_neotape_frame: &mut bool,
-    filemarks: &mut u64,
-    skipped_prefix_records: &mut u64,
+    media_state: &mut ReadMediaState,
+    select: Option<&mut SelectSlicesRequest>,
     counters: &TransferCounters,
+    debug: bool,
 ) -> Result<Option<ForwardedRecord>, CliError> {
+    let mut select = select;
+    if let Some(ended_slice) = media_state.pending_seek_after_slice.take()
+        && let Some(ref req) = select
+        && let Some(ref sel) = req.slices
+    {
+        let Some(next_target) = sel.next_at_or_after(ended_slice + 1) else {
+            return Ok(None);
+        };
+        if next_target > ended_slice + 1 {
+            let delta = next_target - ended_slice;
+            if debug {
+                write_diagnostic(&format!(
+                    "neotape-read: fast-skipping {delta} tape file(s) from slice {ended_slice} to slice {next_target}"
+                ));
+            }
+            reader
+                .skip_files(delta)
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            media_state.skipped_tapefiles += delta;
+            if let Some(uid) = req.archive_uid {
+                media_state.last_multi_skip = Some((uid, delta - 1));
+            }
+        }
+    }
+
     loop {
         match reader
             .next_record()
             .map_err(|e| CliError::runtime(e.to_string()))?
         {
-            RecordEvent::End => return Ok(None),
+            RecordEvent::End => {
+                if let Some((uid, max_steps)) = media_state.last_multi_skip.take() {
+                    return probe_overshot_archive_end(reader, &uid, max_steps);
+                }
+                return Ok(None);
+            }
             RecordEvent::Filemark { .. } => {
-                *filemarks += 1;
+                media_state.filemarks += 1;
             }
             RecordEvent::Record { data, .. } => {
                 counters.input_bytes.fetch_add(
                     u64::try_from(data.len()).expect("usize fits in u64"),
                     Ordering::Relaxed,
                 );
-                if !*saw_neotape_frame && !has_frame_magic(&data) {
-                    *skipped_prefix_records += 1;
+                if !media_state.saw_neotape_frame && !has_frame_magic(&data) {
+                    media_state.skipped_prefix_records += 1;
+                    if select.is_some() {
+                        reader
+                            .skip_file()
+                            .map_err(|e| CliError::runtime(e.to_string()))?;
+                        media_state.skipped_tapefiles += 1;
+                    }
                     continue;
                 }
-                *saw_neotape_frame = true;
+                media_state.saw_neotape_frame = true;
+
                 // Forward even structurally damaged records to `neotape-extractor` so
-                // normal mode fails with exact diagnostics and `--salvage` skips them
-                // instead of aborting on a damaged first frame or deadlocking on a bad
-                // `archive_end`. Only stop reading media on a hash-verified `archive_end`.
-                let (ack_seq, volume_seq, slice_seq, verified_archive_end) =
-                    match verify_record_integrity(&data) {
-                        Ok((hdr, _)) => (
-                            hdr.global_frame_seq_num,
-                            hdr.volume_seq_num,
-                            hdr.slice_seq_num,
-                            hdr.channel_type == ChannelType::ArchiveEnd,
-                        ),
-                        Err(_) => (raw_global_seq(&data), 0, 0, false),
-                    };
+                // normal mode fails with exact diagnostics and `--salvage` skips them.
+                let Ok((hdr, _)) = verify_record_integrity(&data) else {
+                    media_state.last_multi_skip = None;
+                    return Ok(Some(ForwardedRecord {
+                        ack_seq: raw_global_seq(&data),
+                        data,
+                        volume_seq: 0,
+                        slice_seq: 0,
+                        stop_media_after_send: false,
+                    }));
+                };
+
+                if let Some((uid, max_steps)) = media_state.last_multi_skip.take()
+                    && hdr.archive_uid != uid
+                {
+                    return probe_overshot_archive_end(reader, &uid, max_steps);
+                }
+
+                if let Some(ref mut req) = select {
+                    match decide_selected_record(req, &hdr, data, media_state, debug) {
+                        SelectedRecordAction::Forward(fwd) => return Ok(Some(fwd)),
+                        SelectedRecordAction::SkipFiles(n) => {
+                            reader
+                                .skip_files(n)
+                                .map_err(|e| CliError::runtime(e.to_string()))?;
+                            media_state.skipped_tapefiles += n;
+                            if n > 1
+                                && let Some(uid) = req.archive_uid
+                                && hdr.archive_uid == uid
+                            {
+                                media_state.last_multi_skip = Some((uid, n - 1));
+                            }
+                            continue;
+                        }
+                        SelectedRecordAction::StopVolume => return Ok(None),
+                    }
+                }
+
                 return Ok(Some(ForwardedRecord {
                     data,
-                    ack_seq,
-                    volume_seq,
-                    slice_seq,
-                    verified_archive_end,
+                    ack_seq: hdr.global_frame_seq_num,
+                    volume_seq: hdr.volume_seq_num,
+                    slice_seq: hdr.slice_seq_num,
+                    stop_media_after_send: hdr.channel_type == ChannelType::ArchiveEnd,
                 }));
             }
         }
@@ -278,9 +494,7 @@ fn forward_volume_loop(
     counters: &TransferCounters,
 ) -> Result<(u64, u64), CliError> {
     let mut record_count = 0u64;
-    let mut filemark_count = 0u64;
-    let mut skipped_prefix_records = 0u64;
-    let mut saw_neotape_frame = false;
+    let mut media_state = ReadMediaState::default();
     let max_window = usize::try_from(MAX_REPLAY_WINDOW).expect("1024 fits in usize");
 
     loop {
@@ -321,10 +535,10 @@ fn forward_volume_loop(
 
         let next = read_next_media_record(
             reader,
-            &mut saw_neotape_frame,
-            &mut filemark_count,
-            &mut skipped_prefix_records,
+            &mut media_state,
+            session.select.as_mut(),
             counters,
+            session.debug,
         )?;
         let Some(fwd) = next else {
             session.state = MediaReadState::DrainingAfterEof;
@@ -338,16 +552,18 @@ fn forward_volume_loop(
             continue;
         };
 
-        if skipped_prefix_records != 0 && record_count == 0 {
+        if media_state.skipped_prefix_records != 0 && record_count == 0 {
             write_diagnostic(&format!(
-                "neotape-read: skipped {skipped_prefix_records} non-NeoTape BOT records"
+                "neotape-read: skipped {} non-NeoTape BOT records",
+                media_state.skipped_prefix_records
             ));
         }
 
         session.credits -= 1;
+        session.forwarded_any = true;
         session.pending_acks.push_back(fwd.ack_seq);
-        // Stop-on-archive_end rule: never read past a verified archive_end into a later archive.
-        if fwd.verified_archive_end
+        // Stop-on-archive_end / last-selected-slice rule: never read past target end.
+        if fwd.stop_media_after_send
             && session.state
                 == (MediaReadState::Reading {
                     ignore_archive_end_stop: false,
@@ -371,7 +587,19 @@ fn forward_volume_loop(
         record_count += 1;
     }
 
-    Ok((record_count, filemark_count))
+    if media_state.skipped_tapefiles > 0 {
+        write_diagnostic(&format!(
+            "neotape-read: fast-skipped {} tape file(s) via slice/archive selection",
+            media_state.skipped_tapefiles
+        ));
+    }
+    if session.select.is_some() && record_count == 0 {
+        write_diagnostic(
+            "neotape-read: warning: no matching frames found on this volume for selected archive/slices",
+        );
+    }
+
+    Ok((record_count, media_state.filemarks))
 }
 
 fn run(cli: Cli) -> Result<u8, CliError> {
@@ -403,6 +631,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         state: MediaReadState::Reading {
             ignore_archive_end_stop: false,
         },
+        select: None,
+        forwarded_any: false,
         debug: cli.debug,
     };
 
@@ -602,6 +832,8 @@ mod tests {
             state: MediaReadState::Reading {
                 ignore_archive_end_stop: false,
             },
+            select: None,
+            forwarded_any: false,
             debug: false,
         };
         let (recs, fms) =
@@ -617,5 +849,252 @@ mod tests {
     fn read_volume_eject_exit_codes_0_and_4() {
         assert_eq!(run_mock_read(false), (0, true));
         assert_eq!(run_mock_read(true), (4, true));
+    }
+
+    #[derive(Debug)]
+    struct MockSeekTape {
+        files: Vec<Vec<Vec<u8>>>,
+        file_idx: usize,
+        rec_idx: usize,
+        at_eod: bool,
+        fwd_skips: Arc<std::sync::Mutex<Vec<i32>>>,
+    }
+
+    impl MockSeekTape {
+        fn new(files: Vec<Vec<Vec<u8>>>, fwd_skips: Arc<std::sync::Mutex<Vec<i32>>>) -> Self {
+            Self {
+                files,
+                file_idx: 0,
+                rec_idx: 0,
+                at_eod: false,
+                fwd_skips,
+            }
+        }
+    }
+
+    impl MediaDevice for MockSeekTape {
+        fn device_label(&self) -> &'static str {
+            "mock-seek-tape"
+        }
+        fn read_record(&mut self) -> Result<RecordEvent, MediaError> {
+            if self.at_eod || self.file_idx >= self.files.len() {
+                self.at_eod = true;
+                return Ok(RecordEvent::End);
+            }
+            let cur = &self.files[self.file_idx];
+            if self.rec_idx < cur.len() {
+                let data = cur[self.rec_idx].clone();
+                self.rec_idx += 1;
+                return Ok(RecordEvent::Record {
+                    data,
+                    file_num: u64::try_from(self.file_idx).expect("usize"),
+                    source_name: "mock".to_owned(),
+                });
+            }
+            let fnum = u64::try_from(self.file_idx).expect("usize");
+            self.file_idx += 1;
+            self.rec_idx = 0;
+            Ok(RecordEvent::Filemark {
+                file_num: fnum,
+                source_name: "mock".to_owned(),
+            })
+        }
+        fn write_record(&mut self, _data: &[u8]) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn write_filemark(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn rewind(&mut self) -> Result<(), MediaError> {
+            self.file_idx = 0;
+            self.rec_idx = 0;
+            self.at_eod = false;
+            Ok(())
+        }
+        fn space_to_eod(&mut self) -> Result<(), MediaError> {
+            self.file_idx = self.files.len();
+            self.rec_idx = 0;
+            self.at_eod = true;
+            Ok(())
+        }
+        fn space_fwd_filemarks(&mut self, count: i32) -> Result<(), MediaError> {
+            self.fwd_skips.lock().unwrap().push(count);
+            let step = usize::try_from(count.max(0)).unwrap_or(0);
+            if self.file_idx + step >= self.files.len() {
+                self.file_idx = self.files.len();
+                self.rec_idx = 0;
+                self.at_eod = true;
+                return Err(MediaError::io(
+                    "mock-seek-tape",
+                    "ioctl(MTFSF)",
+                    io::Error::from_raw_os_error(libc::EIO),
+                ));
+            }
+            self.file_idx += step;
+            self.rec_idx = 0;
+            Ok(())
+        }
+        fn space_back_filemarks(&mut self, count: i32) -> Result<(), MediaError> {
+            let step = usize::try_from(count.max(0)).unwrap_or(0);
+            if step == 0 {
+                return Ok(());
+            }
+            if self.file_idx < step {
+                return Err(MediaError::io(
+                    "mock-seek-tape",
+                    "ioctl(MTBSF)",
+                    io::Error::from_raw_os_error(libc::EIO),
+                ));
+            }
+            self.file_idx -= step;
+            self.rec_idx = self.files[self.file_idx].len();
+            self.at_eod = false;
+            Ok(())
+        }
+        fn space_fwd_records(&mut self, _count: i32) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn space_back_records(&mut self, count: i32) -> Result<(), MediaError> {
+            let step = usize::try_from(count.max(0)).unwrap_or(0);
+            if self.rec_idx < step {
+                return Err(MediaError::io(
+                    "mock-seek-tape",
+                    "ioctl(MTBSR)",
+                    io::Error::from_raw_os_error(libc::EIO),
+                ));
+            }
+            self.rec_idx -= step;
+            Ok(())
+        }
+        fn set_variable_block_mode(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn status(&self) -> Result<TapeStatus, MediaError> {
+            let mut gstat = GMT_ONLINE;
+            if self.at_eod {
+                gstat |= neotape_media::ioctl::GMT_EOD;
+            }
+            Ok(TapeStatus {
+                gstat,
+                ..TapeStatus::default()
+            })
+        }
+    }
+
+    fn build_mock_archive_files(uid: [u8; 32], slices: u64) -> Vec<Vec<Vec<u8>>> {
+        let mut files = Vec::new();
+        let mut gseq = 1u64;
+        let mk = |ch: ChannelType, slice: u64, g: u64, cseq: u64, flags: u64, body: &[u8]| {
+            let mut h = default_header_template(
+                PayloadKind::Pax,
+                4,
+                "seek".to_owned(),
+                uid,
+                [0u8; 32],
+                1_718_400_000,
+            );
+            h.channel_type = ch;
+            h.slice_seq_num = slice;
+            h.global_frame_seq_num = g;
+            h.channel_frame_seq_num = cseq;
+            h.volume_seq_num = 1;
+            h.flags = flags;
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h, body, None).unwrap().0
+        };
+        files.push(vec![mk(
+            ChannelType::Catalog,
+            0,
+            gseq,
+            1,
+            FLAG_END,
+            b"/neotape-plan/1\0\n",
+        )]);
+        gseq += 1;
+        for s in 1..=slices {
+            files.push(vec![mk(
+                ChannelType::Content,
+                s,
+                gseq,
+                1,
+                FLAG_END,
+                &[0x61; 512],
+            )]);
+            gseq += 1;
+        }
+        let mut h_end = default_header_template(
+            PayloadKind::Pax,
+            4,
+            "seek".to_owned(),
+            uid,
+            [0u8; 32],
+            1_718_400_000,
+        );
+        h_end.channel_type = ChannelType::ArchiveEnd;
+        h_end.slice_seq_num = 0;
+        h_end.channel_frame_seq_num = 0;
+        h_end.global_frame_seq_num = gseq;
+        h_end.volume_seq_num = 1;
+        h_end.flags = FLAG_END | FLAG_SIDEBAND;
+        h_end.sideband_data = ArchiveEndSideband {
+            total_slices: slices,
+            total_content_bytes: slices * 512,
+            archive_digest: [0x11; 32],
+        }
+        .encode();
+        files.push(vec![
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h_end, &[], None)
+                .unwrap()
+                .0,
+        ]);
+        files
+    }
+
+    #[test]
+    fn select_slices_issues_single_mtfsf_jumps_and_probes_overshot_archive_end() {
+        use neotape_core::protocol::SliceSelection;
+
+        // 1. --slices 2,5 on a 5-slice archive issues EXACTLY two MTFSF calls: MTFSF(2) then MTFSF(3).
+        let files = build_mock_archive_files([0xAA; 32], 5);
+        let skips = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reader = RecordReader::from_device(Box::new(MockSeekTape::new(
+            files.clone(),
+            Arc::clone(&skips),
+        )));
+        let mut media_state = ReadMediaState::default();
+        let mut req = SelectSlicesRequest {
+            archive_uid: None,
+            slices: Some(SliceSelection::parse_spec("2,5").unwrap()),
+        };
+        let counters = TransferCounters::default();
+
+        let r1 = read_next_media_record(&mut reader, &mut media_state, Some(&mut req), &counters, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.slice_seq, 2);
+        assert!(!r1.stop_media_after_send);
+        let r2 = read_next_media_record(&mut reader, &mut media_state, Some(&mut req), &counters, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.slice_seq, 5);
+        assert!(r2.stop_media_after_send);
+        assert_eq!(*skips.lock().unwrap(), vec![2, 3]);
+
+        // 2. --slices 99 overshoots past archive_end to EOD; backward probe recovers archive_end.
+        let skips2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reader2 = RecordReader::from_device(Box::new(MockSeekTape::new(
+            files,
+            Arc::clone(&skips2),
+        )));
+        let mut ms2 = ReadMediaState::default();
+        let mut req2 = SelectSlicesRequest {
+            archive_uid: None,
+            slices: Some(SliceSelection::parse_spec("99").unwrap()),
+        };
+        let end_rec = read_next_media_record(&mut reader2, &mut ms2, Some(&mut req2), &counters, false)
+            .unwrap()
+            .expect("backward probe must recover overshot archive_end");
+        assert_eq!(end_rec.slice_seq, 0);
+        assert!(end_rec.stop_media_after_send);
+        assert_eq!(*skips2.lock().unwrap(), vec![99]);
     }
 }

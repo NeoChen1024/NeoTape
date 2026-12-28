@@ -4,18 +4,20 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use neotape_cli::{
     CliError, CliProgressMode, CliShell, EXIT_OK, UidSalt, current_utc_seconds,
     handle_completions_if_requested, load_optional_signer, parse_block_size_kib_arg,
     parse_created_utc_cli, parse_uid_hex_arg, parse_uid_salt_arg, resolve_archive_uid, run_cli,
+    validate_summary_output_path, write_summary_report,
 };
 use neotape_core::common::hex_encode;
-use neotape_core::format::{ARCHIVE_UID_SIZE, ArchiveUid, PayloadKind};
+use neotape_core::format::{ARCHIVE_UID_SIZE, ArchiveUid, ChannelType, Hash, PayloadKind};
 use neotape_core::protocol::MAX_REPLAY_WINDOW;
+use neotape_core::summary::{ArchiveSummaryIdentity, ObservedFrame, SummaryTracker};
 use neotape_media::socket::parse_endpoint;
 use neotape_session::frame_builder::{FrameBuilder, FrameBuilderConfig};
 use neotape_session::progress::{
@@ -24,7 +26,7 @@ use neotape_session::progress::{
     write_diagnostic, write_progress_rendered,
 };
 use neotape_session::volume_server::{
-    VolumeQueueSender, VolumeServerOptions, run_volume_server,
+    AckCallback, VolumeQueueSender, VolumeServerOptions, run_volume_server,
 };
 
 fn parse_replay_window(s: &str) -> Result<u64, String> {
@@ -141,6 +143,10 @@ struct Cli {
     #[arg(long, value_name = "FILE", help_heading = "Signing & Verification")]
     sign_passphrase_file: Option<PathBuf>,
 
+    /// Write an off-media `neotape-summary/1` JSON report atomically on completion.
+    #[arg(long, value_name = "FILE", help_heading = "Output & Diagnostics")]
+    summary_output: Option<PathBuf>,
+
     /// Periodic 1-second progress display mode.
     #[arg(
         long,
@@ -227,8 +233,97 @@ fn produce_raw_stream(
     Ok(())
 }
 
+struct RawSummaryAcc {
+    tracker: SummaryTracker,
+    end_totals: Option<(u64, u64, Hash)>,
+}
+
+fn build_raw_summary_hook(
+    summary_path: Option<&PathBuf>,
+    identity: ArchiveSummaryIdentity,
+) -> (Option<Arc<Mutex<RawSummaryAcc>>>, Option<AckCallback>) {
+    if summary_path.is_none() {
+        return (None, None);
+    }
+    let acc = Arc::new(Mutex::new(RawSummaryAcc {
+        tracker: SummaryTracker::new("raw-store", identity),
+        end_totals: None,
+    }));
+    let acc_cb = Arc::clone(&acc);
+    let cb: AckCallback = Box::new(move |meta, volume_seq| {
+        let mut guard = acc_cb.lock().expect("summary lock");
+        guard.tracker.observe_frame(ObservedFrame {
+            volume_seq,
+            media_file_num: None,
+            global_seq: meta.global_frame_seq_num,
+            slice_seq: meta.slice_seq_num,
+            channel_type: meta.channel_type,
+            payload_bytes: u64::from(meta.payload_size),
+            record_bytes: u64::from(meta.record_size),
+            is_replay: false,
+        });
+        if meta.channel_type == ChannelType::ArchiveEnd {
+            guard.end_totals = Some((
+                meta.total_slices,
+                meta.content_bytes_after,
+                meta.archive_digest_after,
+            ));
+        }
+        Ok(())
+    });
+    (Some(acc), Some(cb))
+}
+
+fn finalize_raw_summary(
+    path: Option<&std::path::Path>,
+    acc: Option<Arc<Mutex<RawSummaryAcc>>>,
+) -> Result<(), CliError> {
+    let (Some(path), Some(acc)) = (path, acc) else {
+        return Ok(());
+    };
+    let acc = Arc::try_unwrap(acc)
+        .map_err(|_| CliError::runtime("internal error: summary tracker still held"))?
+        .into_inner()
+        .expect("summary lock");
+    let (total_slices, total_content_bytes, archive_digest) = acc
+        .end_totals
+        .ok_or_else(|| CliError::runtime("archive_end ACK missing for summary report"))?;
+    let report = acc
+        .tracker
+        .finish(total_slices, total_content_bytes, archive_digest)
+        .map_err(CliError::runtime)?;
+    write_summary_report(path, &report)?;
+    write_diagnostic(&format!(
+        "neotape-raw-store: wrote summary report {}",
+        path.display()
+    ));
+    Ok(())
+}
+
+fn open_raw_input(
+    path: &std::path::Path,
+    render_mode: ProgressRenderMode,
+) -> Result<(Box<dyn Read + Send>, Option<u64>), CliError> {
+    if path.as_os_str() == "-" {
+        return Ok((Box::new(io::stdin()), None));
+    }
+    let f = File::open(path)
+        .map_err(|e| CliError::runtime(format!("open {}: {e}", path.display())))?;
+    let total = if render_mode == ProgressRenderMode::Disabled {
+        None
+    } else {
+        f.metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len())
+            .filter(|&len| len > 0)
+    };
+    Ok((Box::new(f), total))
+}
+
 fn run(cli: Cli) -> Result<u8, CliError> {
     let _ = cli.completions;
+    validate_summary_output_path(cli.summary_output.as_deref())?;
     let listen_addr = parse_endpoint(&cli.listen).map_err(|e| CliError::usage(e.to_string()))?;
     let signer = load_optional_signer(
         cli.sign_key.as_deref(),
@@ -247,25 +342,23 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     )?;
 
     let render_mode = resolve_progress_mode(cli.progress.into(), false);
-    let (input, total_bytes): (Box<dyn Read + Send>, Option<u64>) = if cli.input.as_os_str() == "-"
-    {
-        (Box::new(io::stdin()), None)
-    } else {
-        let f = File::open(&cli.input)
-            .map_err(|e| CliError::runtime(format!("open {}: {e}", cli.input.display())))?;
-        let total = if render_mode == ProgressRenderMode::Disabled {
-            None
-        } else {
-            f.metadata()
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|m| m.len())
-                .filter(|&len| len > 0)
-        };
-        (Box::new(f), total)
-    };
+    let (input, total_bytes) = open_raw_input(&cli.input, render_mode)?;
 
+    let sign_key_id = signer.as_ref().map(|s| s.key_id);
     let is_signed = signer.is_some();
+    let summary_identity = ArchiveSummaryIdentity {
+        archive_uid,
+        base_archive_uid: base_uid,
+        archive_name: cli.archive_name.clone(),
+        created_utc,
+        payload_kind: PayloadKind::Raw,
+        volume_block_size_kib: cli.block_size,
+        sign_key_id,
+        plan_blake3: None,
+    };
+    let (summary_acc, on_ack) =
+        build_raw_summary_hook(cli.summary_output.as_ref(), summary_identity);
+
     let fb_cfg = FrameBuilderConfig {
         payload_kind: PayloadKind::Raw,
         volume_block_size_kib: cli.block_size,
@@ -296,7 +389,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         first_global_seq: 1,
         initial_volume_seq_num: 1,
         frame_signer: signer,
-        on_ack: None,
+        on_ack,
         progress_counters: Some(Arc::clone(&counters)),
         debug: cli.debug,
     };
@@ -310,6 +403,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     if let Some(ref mut p) = progress {
         p.stop();
     }
+    finalize_raw_summary(cli.summary_output.as_deref(), summary_acc)?;
 
     write_diagnostic(&format!(
         "neotape-raw-store: archive complete: volumes={} committed_frames={} frame_transmissions={} connections={} uncommitted_disconnects={}",

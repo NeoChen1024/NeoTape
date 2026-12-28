@@ -43,40 +43,6 @@ A future Plan v2 specification and companion restore tooling can build on
   validation, `O_NOFOLLOW` directory traversal, and base-state verification
   before applying deletions or metadata updates.
 
-## Off-Media Archive Summary Report (TODO)
-
-Define an off-media summary report written by `neotape-archiver` and
-`neotape-raw-store` alongside an archive run for operator records, cartridge
-labeling, and fast partial-restore lookup without an on-media trailing index:
-
-- Archive identity and commitment: `archive_uid`, `base_archive_uid`,
-  `archive_name`, `created_utc`, `payload_kind`, `volume_block_size_kib`,
-  `total_slices`, `total_content_bytes`, and `archive_digest`.
-- Per-volume and per-slice placement table mapping each `slice_seq_num` to its
-  committed `(start_volume_seq, end_volume_seq, volume_tape_file_offset,
-  start_global_frame_seq, end_global_frame_seq)` range.
-
-Without this report, readers still locate any target slice directly on media by
-reading the 512-byte Frame Header across tape filemarks (`MTFSF`).
-
-## Partial Restore Tooling
-
-Plan-driven `payload_pax` slices are self-contained on media
-([03-frames-and-slices.md](03-frames-and-slices.md),
-[09-plan-metadata.md](09-plan-metadata.md)): hardlinks stay inside one slice,
-and each slice aligns to 512-byte pax entry boundaries.
-
-Remaining tooling extensions:
-
-- Slice selection in `neotape-extractor` and `neotape-read`, appending a
-  1024-byte zero end-of-archive marker when extracting an isolated non-final
-  `payload_pax` slice.
-- Direct tape-file seeking using the off-media summary report or `MTFSF` header
-  probes.
-
-Slices remain the unit of partial restore; per-file frame offset indexes are
-not planned.
-
 ## Additional Channel Types
 
 Values `0` and `3`–`254` in `channel_type` remain reserved for future channel

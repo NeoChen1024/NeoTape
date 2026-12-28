@@ -16,6 +16,7 @@ use neotape_cli::{
     effective_flushed_apparent_bytes, handle_completions_if_requested, load_optional_signer,
     parse_block_size_kib_arg, parse_created_utc_cli, parse_size_arg, parse_sparse_min_hole,
     parse_uid_hex_arg, parse_uid_salt_arg, resolve_archive_uid, resolve_sparse_options, run_cli,
+    validate_summary_output_path, write_summary_report,
 };
 use neotape_core::common::{
     CREATED_UTC_UNSPECIFIED, escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode,
@@ -30,6 +31,7 @@ use neotape_core::resume::{
     encode_resume_point, read_resume_file,
 };
 use neotape_core::signature::SignifySecretKey;
+use neotape_core::summary::{ArchiveSummaryIdentity, ObservedFrame, SummaryTracker};
 use neotape_media::socket::parse_endpoint;
 use neotape_pax::pipeline::{PaxProgressState, PaxSink, PaxWriterOptions, write_pax};
 use neotape_session::frame_builder::{FrameBuilder, FrameBuilderConfig};
@@ -254,6 +256,10 @@ struct Cli {
     #[arg(long, value_name = "FILE", help_heading = "Signing & Verification")]
     sign_passphrase_file: Option<PathBuf>,
 
+    /// Write an off-media `neotape-summary/1` JSON report atomically on completion.
+    #[arg(long, value_name = "FILE", help_heading = "Output & Diagnostics")]
+    summary_output: Option<PathBuf>,
+
     /// Verbose diagnostics on stderr (`-v` catalog & per-slice summary, `-vv` per-entry details).
     #[arg(short = 'v', long, action = ArgAction::Count, help_heading = "Output & Diagnostics")]
     verbose: u8,
@@ -291,10 +297,12 @@ struct ResolvedArchiverPlan {
     initial_content_bytes: u64,
     initial_archive_digest: Hash,
     write_leading_catalog: bool,
+    prior_resume_points: Vec<ResumePoint>,
     ack_callback: Option<AckCallback>,
 }
 
 fn validate_cli_flags(cli: &Cli) -> Result<neotape_pax::sparse::SparseOptions, CliError> {
+    validate_summary_output_path(cli.summary_output.as_deref())?;
     let sparse_opts = resolve_sparse_options(cli.sparse, cli.zero_as_sparse, cli.sparse_min_hole)?;
     let has_plan = cli.plan.is_some();
     let has_sources = !cli.sources.is_empty();
@@ -420,6 +428,7 @@ fn resolve_execution_state(
             initial_content_bytes: 0,
             initial_archive_digest: [0u8; 32],
             write_leading_catalog: default_catalog,
+            prior_resume_points: Vec::new(),
             ack_callback: None,
         });
     };
@@ -476,6 +485,7 @@ fn resolve_execution_state(
             initial_content_bytes: 0,
             initial_archive_digest: [0u8; 32],
             write_leading_catalog: default_catalog,
+            prior_resume_points: Vec::new(),
             ack_callback: Some(make_resume_ack_callback(file)),
         });
     }
@@ -624,6 +634,7 @@ fn resume_from_existing_file(
             initial_content_bytes: point.content_bytes,
             initial_archive_digest: point.archive_digest,
             write_leading_catalog: false,
+            prior_resume_points: state.points,
             ack_callback: Some(make_resume_ack_callback(file)),
         })
     } else {
@@ -641,6 +652,7 @@ fn resume_from_existing_file(
             initial_content_bytes: 0,
             initial_archive_digest: [0u8; 32],
             write_leading_catalog: default_catalog,
+            prior_resume_points: Vec::new(),
             ack_callback: Some(make_resume_ack_callback(file)),
         })
     }
@@ -896,6 +908,105 @@ fn build_configs(
     (fb_cfg, pax_opts)
 }
 
+struct ArchiverSummaryAcc {
+    tracker: SummaryTracker,
+    end_totals: Option<(u64, u64, Hash)>,
+}
+
+fn attach_summary_ack_hook(
+    summary_path: Option<&Path>,
+    resolved: &ResolvedArchiverPlan,
+    sign_key_id: Option<[u8; 8]>,
+    plan_blake3: Option<Hash>,
+    mut existing_cb: Option<AckCallback>,
+) -> (Option<Arc<Mutex<ArchiverSummaryAcc>>>, Option<AckCallback>) {
+    if summary_path.is_none() {
+        return (None, existing_cb);
+    }
+    let mut tracker = SummaryTracker::new(
+        "archiver",
+        ArchiveSummaryIdentity {
+            archive_uid: resolved.archive_uid,
+            base_archive_uid: [0u8; ARCHIVE_UID_SIZE],
+            archive_name: resolved.archive_name.clone(),
+            created_utc: resolved.created_utc,
+            payload_kind: PayloadKind::Pax,
+            volume_block_size_kib: resolved.block_size_kib,
+            sign_key_id,
+            plan_blake3,
+        },
+    );
+    if resolved.first_global_seq > 1 {
+        tracker.seed_from_resume(
+            &resolved.prior_resume_points,
+            resolved.first_slice,
+            resolved.first_global_seq,
+            resolved.initial_content_bytes,
+        );
+    }
+    let acc = Arc::new(Mutex::new(ArchiverSummaryAcc {
+        tracker,
+        end_totals: None,
+    }));
+    let acc_cb = Arc::clone(&acc);
+    let combined: AckCallback = Box::new(move |meta, volume_seq| {
+        if let Some(ref mut cb) = existing_cb {
+            cb(meta, volume_seq)?;
+        }
+        let mut guard = acc_cb.lock().expect("summary lock");
+        guard.tracker.observe_frame(ObservedFrame {
+            volume_seq,
+            media_file_num: None,
+            global_seq: meta.global_frame_seq_num,
+            slice_seq: meta.slice_seq_num,
+            channel_type: meta.channel_type,
+            payload_bytes: u64::from(meta.payload_size),
+            record_bytes: u64::from(meta.record_size),
+            is_replay: false,
+        });
+        if meta.channel_type == ChannelType::ArchiveEnd {
+            guard.end_totals = Some((
+                meta.total_slices,
+                meta.content_bytes_after,
+                meta.archive_digest_after,
+            ));
+        }
+        Ok(())
+    });
+    (Some(acc), Some(combined))
+}
+
+fn finalize_archiver_summary(
+    path: Option<&Path>,
+    acc: Option<Arc<Mutex<ArchiverSummaryAcc>>>,
+) -> Result<(), CliError> {
+    let (Some(path), Some(acc)) = (path, acc) else {
+        return Ok(());
+    };
+    let acc = Arc::try_unwrap(acc)
+        .map_err(|_| CliError::runtime("internal error: summary tracker still held"))?
+        .into_inner()
+        .expect("summary lock");
+    let (total_slices, total_content_bytes, archive_digest) = acc
+        .end_totals
+        .ok_or_else(|| CliError::runtime("archive_end ACK missing for summary report"))?;
+    let report = acc
+        .tracker
+        .finish(total_slices, total_content_bytes, archive_digest)
+        .map_err(CliError::runtime)?;
+    write_summary_report(path, &report)?;
+    write_diagnostic(&format!(
+        "neotape-archiver: wrote summary report {}",
+        path.display()
+    ));
+    if report.partial_history {
+        write_diagnostic(
+            "neotape-archiver: note: summary report has partial pre-resume volume history; run neotape-scan --summary-output across all volumes for exact physical offsets",
+        );
+    }
+    Ok(())
+}
+
 fn run(cli: &Cli) -> Result<u8, CliError> {
     let _ = cli.completions;
     let sparse_opts = validate_cli_flags(cli)?;
@@ -919,8 +1030,16 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         .as_ref()
         .map(|s| (s.total_apparent_bytes, s.total_slices));
 
-    let resolved = resolve_execution_state(cli, plan_info.as_ref(), signer.as_ref())?;
+    let mut resolved = resolve_execution_state(cli, plan_info.as_ref(), signer.as_ref())?;
     let (fb_cfg, pax_opts) = build_configs(cli, &resolved, sparse_opts, signer.is_some());
+    let existing_ack_cb = resolved.ack_callback.take();
+    let (summary_acc, on_ack) = attach_summary_ack_hook(
+        cli.summary_output.as_deref(),
+        &resolved,
+        signer.as_ref().map(|s| s.key_id),
+        plan_info.as_ref().map(|(_, h)| *h),
+        existing_ack_cb,
+    );
 
     let cwd = env::current_dir().map_err(|e| CliError::runtime(format!("current_dir: {e}")))?;
     write_diagnostic(&format!(
@@ -941,7 +1060,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
         first_global_seq: resolved.first_global_seq,
         initial_volume_seq_num: resolved.initial_volume,
         frame_signer: signer,
-        on_ack: resolved.ack_callback,
+        on_ack,
         progress_counters: Some(Arc::clone(&server_counters)),
         debug: cli.debug,
     };
@@ -975,6 +1094,7 @@ fn run(cli: &Cli) -> Result<u8, CliError> {
     if let Some(ref mut p) = progress {
         p.stop();
     }
+    finalize_archiver_summary(cli.summary_output.as_deref(), summary_acc)?;
 
     let pax = pax_summary_out.lock().expect("summary lock");
     write_diagnostic(&format!(

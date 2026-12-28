@@ -19,10 +19,12 @@ use neotape_core::format::{
     ARCHIVE_UID_SIZE, ArchiveUid, ChannelType, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, PayloadKind,
     derive_archive_uid, derive_random_archive_uid, encode_archive_name, validate_archive_uid,
 };
+use neotape_core::protocol::SliceSelection;
 use neotape_core::signature::{
     SignifySecretKey, TrustedKeyRing, load_signify_public_key, load_signify_secret_key,
     read_passphrase_file,
 };
+use neotape_core::summary::ArchiveSummary;
 use neotape_core::validate::SignaturePolicy;
 use neotape_media::spool::scan_spool_files;
 use neotape_media::tape::{MediaError, MediaSource};
@@ -307,6 +309,35 @@ pub fn resolve_sparse_options(
         mode,
         min_hole_size: min_hole.unwrap_or(DEFAULT_MIN_SPARSE_HOLE),
     })
+}
+
+/// Parse `--slices <SPEC>` into a canonical 1-based [`SliceSelection`].
+pub fn parse_slices_arg(s: &str) -> Result<SliceSelection, String> {
+    SliceSelection::parse_spec(s)
+}
+
+/// Validate `--summary-output <FILE>` (rejects `-` so structured summary JSON always writes atomically).
+pub fn validate_summary_output_path(path: Option<&Path>) -> Result<(), CliError> {
+    if path.is_some_and(|p| p.as_os_str() == "-") {
+        return Err(CliError::usage(
+            "--summary-output requires a file path, not '-'",
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically write an off-media `neotape-summary/1` JSON report to `path`.
+pub fn write_summary_report(path: &Path, summary: &ArchiveSummary) -> Result<(), CliError> {
+    let json = summary.to_json();
+    let mut writer = AtomicOutputWriter::open(Some(path))
+        .map_err(|e| CliError::runtime(format!("open summary {}: {e}", path.display())))?;
+    writer
+        .write_all(json.as_bytes())
+        .map_err(|e| CliError::runtime(format!("write summary {}: {e}", path.display())))?;
+    writer
+        .finish()
+        .map_err(|e| CliError::runtime(format!("publish summary {}: {e}", path.display())))?;
+    Ok(())
 }
 
 /// Shared `--progress <auto|always|never>` CLI flag enum.

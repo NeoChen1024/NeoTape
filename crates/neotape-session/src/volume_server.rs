@@ -55,16 +55,38 @@ pub enum ProducerItem {
 /// Optional callback invoked when a frame is acknowledged by a writer (`(frame_meta, volume_seq)`).
 pub type AckCallback = Box<dyn FnMut(&RetainedFrameMeta, u64) -> Result<(), String> + Send>;
 
-/// Compact metadata preserved in the retention window for ACK / resume hooks.
+/// Compact metadata preserved in the retention window for ACK / resume / summary hooks.
 #[derive(Debug, Clone, Copy)]
 pub struct RetainedFrameMeta {
     pub global_frame_seq_num: u64,
     pub slice_seq_num: u64,
     pub channel_type: ChannelType,
     pub channel_frame_seq_num: u64,
+    pub payload_size: u32,
+    pub record_size: u32,
     pub content_bytes_before: u64,
     pub content_bytes_after: u64,
     pub archive_digest_before: Hash,
+    pub archive_digest_after: Hash,
+    pub total_slices: u64,
+}
+
+impl RetainedFrameMeta {
+    fn from_built(frame: &BuiltFrame) -> Self {
+        Self {
+            global_frame_seq_num: frame.global_frame_seq_num,
+            slice_seq_num: frame.slice_seq_num,
+            channel_type: frame.channel_type,
+            channel_frame_seq_num: frame.channel_frame_seq_num,
+            payload_size: frame.payload_size,
+            record_size: u32::try_from(frame.record.len()).expect("record <= 8 MiB fits in u32"),
+            content_bytes_before: frame.content_bytes_before,
+            content_bytes_after: frame.content_bytes_after,
+            archive_digest_before: frame.archive_digest_before,
+            archive_digest_after: frame.archive_digest_after,
+            total_slices: frame.total_slices,
+        }
+    }
 }
 
 /// Configuration for [`run_volume_server`].
@@ -259,15 +281,7 @@ impl RetentionBuffer {
             self.frames.pop_front();
         }
         self.frames.push_back(RetainedFrame {
-            meta: RetainedFrameMeta {
-                global_frame_seq_num: frame.global_frame_seq_num,
-                slice_seq_num: frame.slice_seq_num,
-                channel_type: frame.channel_type,
-                channel_frame_seq_num: frame.channel_frame_seq_num,
-                content_bytes_before: frame.content_bytes_before,
-                content_bytes_after: frame.content_bytes_after,
-                archive_digest_before: frame.archive_digest_before,
-            },
+            meta: RetainedFrameMeta::from_built(&frame),
             record: frame.record,
             logical_frame_hash: frame.logical_frame_hash,
             trailing_tape_eof: false,
@@ -528,6 +542,7 @@ impl ClientSession<'_> {
             MessageType::TapeEof
             | MessageType::AuthResponse
             | MessageType::FrameRecord
+            | MessageType::SelectSlices
             | MessageType::Error => {
                 self.send_error_and_drain("unexpected request type", false);
                 RequestOutcome::Disconnect
@@ -718,15 +733,7 @@ impl ClientSession<'_> {
                 }
                 let record = frame.record.clone();
                 let logical_hash = frame.logical_frame_hash;
-                let meta = RetainedFrameMeta {
-                    global_frame_seq_num: frame.global_frame_seq_num,
-                    slice_seq_num: frame.slice_seq_num,
-                    channel_type: frame.channel_type,
-                    channel_frame_seq_num: frame.channel_frame_seq_num,
-                    content_bytes_before: frame.content_bytes_before,
-                    content_bytes_after: frame.content_bytes_after,
-                    archive_digest_before: frame.archive_digest_before,
-                };
+                let meta = RetainedFrameMeta::from_built(&frame);
                 self.retention.add(frame);
                 if let Err(e) = self.send_rebound_frame(record, logical_hash, meta) {
                     let done = self.drain_received_acks();

@@ -149,6 +149,30 @@ pub trait MediaDevice: Send + Debug {
     fn hardware_status(&self) -> Option<DriveHardwareStatus> {
         None
     }
+    /// After a multi-file forward skip inside `target_uid` overshoots to EOD or a foreign
+    /// archive, probe backward up to `max_steps` tape files to recover a skipped `archive_end`
+    /// record belonging to `target_uid`.
+    fn probe_skipped_archive_end(
+        &mut self,
+        target_uid: &[u8; 32],
+        max_steps: u64,
+    ) -> Result<Option<Vec<u8>>, MediaError> {
+        for _ in 0..max_steps {
+            if self.space_back_filemarks(1).is_err() || self.space_back_records(1).is_err() {
+                return Ok(None);
+            }
+            let Ok(RecordEvent::Record { data, .. }) = self.read_record() else {
+                return Ok(None);
+            };
+            let Ok((hdr, _)) = verify_record_integrity(&data) else {
+                return Ok(None);
+            };
+            if &hdr.archive_uid == target_uid {
+                return Ok((hdr.channel_type == ChannelType::ArchiveEnd).then_some(data));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Low-level tape syscall interface abstracted internally so `LinuxTapeDevice`
@@ -210,11 +234,16 @@ impl<B: TapeBackend> TapeCore<B> {
             self.file_num = self
                 .file_num
                 .saturating_add(u64::try_from(count).unwrap_or(0));
+            // Re-probe block size after seeking across filemarks in case an archive boundary
+            // with a different record size was crossed.
+            self.read_size = MAX_BLOCK_SIZE;
         } else if op == MTBSF && count > 0 {
             let back = u64::try_from(count).unwrap_or(0);
             self.file_num = self.file_num.saturating_sub(back);
+            self.read_size = MAX_BLOCK_SIZE;
         } else if op == MTREW {
             self.file_num = 0;
+            self.read_size = MAX_BLOCK_SIZE;
         }
         Ok(())
     }
@@ -557,19 +586,26 @@ impl RecordReader {
         Ok(event)
     }
 
-    /// Skip to the start of the next tape file (forward space one filemark).
-    pub fn skip_file(&mut self) -> Result<(), MediaError> {
-        if self.ended {
-            return Ok(());
-        }
-        if let Err(err) = self.device.space_fwd_filemarks(1) {
-            if self.device.status()?.eod() {
-                self.ended = true;
-                return Ok(());
+    /// Skip forward across `count` filemarks (`MTFSF` on tape, O(1) index jump on spool).
+    /// Latches at `RecordEvent::End` cleanly if EOD is reached.
+    pub fn skip_files(&mut self, mut count: u64) -> Result<(), MediaError> {
+        while count > 0 && !self.ended {
+            let step = i32::try_from(count.min(i32::MAX as u64)).expect("clamped to i32::MAX");
+            if let Err(err) = self.device.space_fwd_filemarks(step) {
+                if self.device.status()?.eod() {
+                    self.ended = true;
+                    return Ok(());
+                }
+                return Err(err);
             }
-            return Err(err);
+            count -= u64::try_from(step).expect("positive");
         }
         Ok(())
+    }
+
+    /// Skip to the start of the next tape file (forward space one filemark).
+    pub fn skip_file(&mut self) -> Result<(), MediaError> {
+        self.skip_files(1)
     }
 
     /// Query the underlying device status.
@@ -580,6 +616,21 @@ impl RecordReader {
     /// Rewind and eject/offline the underlying tape cartridge (`MTOFFL`).
     pub fn eject(&mut self) -> Result<(), MediaError> {
         self.device.eject()
+    }
+
+    /// Probe backward after a multi-file forward skip overshot into EOD or a foreign archive,
+    /// returning `target_uid`'s `archive_end` record if one was skipped over and latching
+    /// the reader at `End`.
+    pub fn probe_skipped_archive_end(
+        &mut self,
+        target_uid: &[u8; 32],
+        max_steps: u64,
+    ) -> Result<Option<Vec<u8>>, MediaError> {
+        let found = self
+            .device
+            .probe_skipped_archive_end(target_uid, max_steps)?;
+        self.ended = true;
+        Ok(found)
     }
 }
 

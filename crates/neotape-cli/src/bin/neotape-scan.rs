@@ -12,14 +12,17 @@ use neotape_cli::{
     AtomicOutputWriter, CliError, CliProgressMode, CliShell, EXIT_ERROR, EXIT_OK,
     channel_type_name, collect_ordered_media_sources, format_media_error_with_hint,
     handle_completions_if_requested, payload_kind_name, run_cli, spool_total_bytes,
-    start_frame_read_progress,
+    start_frame_read_progress, validate_summary_output_path, write_summary_report,
 };
 use neotape_core::common::{escape_bytes_for_diagnostic, format_utc_iso8601, hex_encode};
-use neotape_core::format::{ArchiveUid, ChannelType, FrameHeader, decode_header, has_frame_magic};
+use neotape_core::format::{
+    ArchiveEndSideband, ArchiveUid, ChannelType, FrameHeader, decode_header, has_frame_magic,
+};
 use neotape_core::resume::{
     ResumeHeader, ResumePoint, encode_resume_archive_end, encode_resume_header, encode_resume_point,
 };
 use neotape_core::signature::signature_key_id;
+use neotape_core::summary::{ArchiveSummaryIdentity, ObservedFrame, SummaryTracker};
 use neotape_core::validate::{FrameDecision, FrameValidator, SignaturePolicy, ValidationMode};
 use neotape_media::spool::{read_spool_file_prefix, scan_spool_files};
 use neotape_media::tape::{MediaSource, RecordEvent, RecordReader};
@@ -32,11 +35,11 @@ use neotape_session::progress::{
 #[command(
     name = "neotape-scan",
     version,
-    about = "Scan first frames per tape file for archive identities or rebuild a resume file",
-    after_help = "Examples:\n  neotape-scan --tape /dev/nst0 -v\n  neotape-scan --spool ./vol1 --spool ./vol2 --resume-output rebuilt.resume"
+    about = "Scan first frames per tape file for archive identities or rebuild resume/summary files",
+    after_help = "Examples:\n  neotape-scan --tape /dev/nst0 -v\n  neotape-scan --spool ./vol1 --spool ./vol2 --resume-output rebuilt.resume --summary-output archive.summary.json"
 )]
 struct Cli {
-    /// Linux tape device path (repeatable in volume order with --resume-output).
+    /// Linux tape device path (repeatable in volume order with --resume-output or --summary-output).
     #[arg(
         long = "tape",
         id = "tape",
@@ -45,7 +48,7 @@ struct Cli {
     )]
     tape: Vec<PathBuf>,
 
-    /// Spool directory path (repeatable in volume order with --resume-output).
+    /// Spool directory path (repeatable in volume order with --resume-output or --summary-output).
     #[arg(
         long = "spool",
         id = "spool",
@@ -58,7 +61,11 @@ struct Cli {
     #[arg(long, value_name = "FILE", help_heading = "Recovery Options")]
     resume_output: Option<PathBuf>,
 
-    /// Verbose output (`-v` per-tapefile details, `-vv` per-frame details in `--resume-output`).
+    /// Rebuild an off-media `neotape-summary/1` JSON report by scanning all frames across volumes.
+    #[arg(long, value_name = "FILE", help_heading = "Recovery Options")]
+    summary_output: Option<PathBuf>,
+
+    /// Verbose output (`-v` per-tapefile details, `-vv` per-frame details during full scan).
     #[arg(short = 'v', long, action = ArgAction::Count, help_heading = "Output & Diagnostics")]
     verbose: u8,
 
@@ -254,20 +261,24 @@ fn scan_tape_fast(
     Ok(issues)
 }
 
-struct ResumeScanState {
+struct FullScanState {
     first_header: Option<FrameHeader>,
     points: Vec<ResumePoint>,
     archive_end: Option<u64>,
+    archive_end_sideband: Option<ArchiveEndSideband>,
+    summary_tracker: Option<SummaryTracker>,
     issues: Vec<String>,
     seeded: bool,
 }
 
-impl ResumeScanState {
+impl FullScanState {
     fn new() -> Self {
         Self {
             first_header: None,
             points: Vec::new(),
             archive_end: None,
+            archive_end_sideband: None,
+            summary_tracker: None,
             issues: Vec::new(),
             seeded: false,
         }
@@ -275,11 +286,43 @@ impl ResumeScanState {
 
     fn process_validated_frame(
         &mut self,
+        file_num: u64,
+        record_bytes: u64,
         header: &FrameHeader,
         is_replay: bool,
         content_before: u64,
         digest_before: [u8; 32],
     ) {
+        if !is_replay && self.first_header.is_none() {
+            self.first_header = Some(header.clone());
+            self.summary_tracker = Some(SummaryTracker::new(
+                "scan",
+                ArchiveSummaryIdentity {
+                    archive_uid: header.archive_uid,
+                    base_archive_uid: header.base_archive_uid,
+                    archive_name: header.archive_name.clone(),
+                    created_utc: header.created_utc,
+                    payload_kind: header.payload_kind,
+                    volume_block_size_kib: header.volume_block_size_kib,
+                    sign_key_id: header
+                        .is_signed()
+                        .then(|| signature_key_id(&header.signature)),
+                    plan_blake3: None,
+                },
+            ));
+        }
+        if let Some(ref mut tracker) = self.summary_tracker {
+            tracker.observe_frame(ObservedFrame {
+                volume_seq: header.volume_seq_num,
+                media_file_num: Some(file_num),
+                global_seq: header.global_frame_seq_num,
+                slice_seq: header.slice_seq_num,
+                channel_type: header.channel_type,
+                payload_bytes: u64::from(header.frame_payload_size),
+                record_bytes,
+                is_replay,
+            });
+        }
         if is_replay {
             if let Some(last) = self.points.last_mut()
                 && last.global_seq == header.global_frame_seq_num
@@ -288,12 +331,12 @@ impl ResumeScanState {
             }
             return;
         }
-        if self.first_header.is_none() {
-            self.first_header = Some(header.clone());
-        }
         match header.channel_type {
             ChannelType::ArchiveEnd => {
                 self.archive_end = Some(header.global_frame_seq_num);
+                if let Ok(sb) = ArchiveEndSideband::decode(&header.sideband_data) {
+                    self.archive_end_sideband = Some(sb);
+                }
             }
             ChannelType::Content if header.channel_frame_seq_num == 1 => {
                 self.points.push(ResumePoint {
@@ -321,10 +364,10 @@ fn trace_scanned_frame(file_num: u64, header: &FrameHeader, is_replay: bool) {
     ));
 }
 
-fn scan_volume_for_resume(
+fn scan_volume_full(
     source: &MediaSource,
     validator: &mut FrameValidator,
-    state: &mut ResumeScanState,
+    state: &mut FullScanState,
     acc: &mut ScanAccumulator,
     verbose: u8,
     counters: &TransferCounters,
@@ -372,7 +415,7 @@ fn scan_volume_for_resume(
                     })?;
                     if hdr.global_frame_seq_num != 1 {
                         return Err(CliError::runtime(format!(
-                            "--resume-output needs the archive from global frame 1, but {} starts at global frame {}; pass the volumes in order",
+                            "full scan needs the archive from global frame 1, but {} starts at global frame {}; pass the volumes in order",
                             source.display_label(),
                             hdr.global_frame_seq_num
                         )));
@@ -411,6 +454,8 @@ fn scan_volume_for_resume(
                             trace_scanned_frame(file_num, &header, is_replay);
                         }
                         state.process_validated_frame(
+                            file_num,
+                            u64::try_from(data.len()).expect("usize fits in u64"),
                             &header,
                             is_replay,
                             content_before,
@@ -431,25 +476,25 @@ fn scan_volume_for_resume(
     Ok(())
 }
 
-fn scan_for_resume(
+fn scan_full_archive(
     sources: &[MediaSource],
     acc: &mut ScanAccumulator,
     verbose: u8,
     counters: &TransferCounters,
-) -> Result<ResumeScanState, CliError> {
+) -> Result<FullScanState, CliError> {
     let mut validator = FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly)
         .map_err(|e| CliError::runtime(e.to_string()))?;
-    let mut state = ResumeScanState::new();
+    let mut state = FullScanState::new();
     for source in sources {
         validator.begin_backend_volume();
-        scan_volume_for_resume(source, &mut validator, &mut state, acc, verbose, counters)?;
+        scan_volume_full(source, &mut validator, &mut state, acc, verbose, counters)?;
     }
     Ok(state)
 }
 
 fn write_resume_output(
     path: &Path,
-    state: &ResumeScanState,
+    state: &FullScanState,
     archive_count: usize,
 ) -> Result<(), CliError> {
     let Some(ref first) = state.first_header else {
@@ -493,6 +538,35 @@ fn write_resume_output(
     Ok(())
 }
 
+fn write_scan_summary_output(
+    path: &Path,
+    state: FullScanState,
+    archive_count: usize,
+) -> Result<(), CliError> {
+    if archive_count != 1 {
+        return Err(CliError::runtime(format!(
+            "--summary-output needs exactly one archive on the sources; found {archive_count}"
+        )));
+    }
+    let Some(sb) = state.archive_end_sideband else {
+        return Err(CliError::runtime(
+            "--summary-output requires a complete archive through archive_end",
+        ));
+    };
+    let tracker = state
+        .summary_tracker
+        .ok_or_else(|| CliError::runtime("no NeoTape frames found for --summary-output"))?;
+    let report = tracker
+        .finish(sb.total_slices, sb.total_content_bytes, sb.archive_digest)
+        .map_err(CliError::runtime)?;
+    write_summary_report(path, &report)?;
+    write_diagnostic(&format!(
+        "neotape-scan: wrote summary report {}",
+        path.display()
+    ));
+    Ok(())
+}
+
 fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
     let _ = cli.completions;
     if sources.is_empty() {
@@ -500,9 +574,10 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
             "at least one --tape or --spool source is required",
         ));
     }
-    if sources.len() > 1 && cli.resume_output.is_none() {
+    let needs_full_scan = cli.resume_output.is_some() || cli.summary_output.is_some();
+    if sources.len() > 1 && !needs_full_scan {
         return Err(CliError::usage(
-            "multiple --tape/--spool volumes require --resume-output",
+            "multiple --tape/--spool volumes require --resume-output or --summary-output",
         ));
     }
     if cli
@@ -514,11 +589,12 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
             "--resume-output requires a file path, not '-'",
         ));
     }
+    validate_summary_output_path(cli.summary_output.as_deref())?;
 
     let counters = Arc::new(TransferCounters::default());
     let render_mode = resolve_progress_mode(cli.progress.into(), true);
     let mut acc = ScanAccumulator::new(cli.verbose);
-    let issues = if let Some(ref resume_path) = cli.resume_output {
+    let issues = if needs_full_scan {
         let total_bytes = if render_mode == ProgressRenderMode::Disabled {
             None
         } else {
@@ -526,14 +602,20 @@ fn run(cli: &Cli, sources: &[MediaSource]) -> Result<u8, CliError> {
         };
         let mut progress =
             start_frame_read_progress(Arc::clone(&counters), render_mode, total_bytes, false);
-        let state = scan_for_resume(sources, &mut acc, cli.verbose, &counters)?;
+        let state = scan_full_archive(sources, &mut acc, cli.verbose, &counters)?;
         if let Some(ref mut p) = progress {
             p.stop();
         }
-        if state.issues.is_empty() {
-            write_resume_output(resume_path, &state, acc.seen_uids.len())?;
+        let issues = state.issues.clone();
+        if issues.is_empty() {
+            if let Some(ref resume_path) = cli.resume_output {
+                write_resume_output(resume_path, &state, acc.seen_uids.len())?;
+            }
+            if let Some(ref summary_path) = cli.summary_output {
+                write_scan_summary_output(summary_path, state, acc.seen_uids.len())?;
+            }
         }
-        state.issues
+        issues
     } else {
         let mut progress = start_fast_scan_progress(Arc::clone(&counters), render_mode);
         let source = &sources[0];

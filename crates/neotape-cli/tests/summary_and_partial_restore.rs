@@ -1,0 +1,681 @@
+//! End-to-end tests for Off-Media Archive Summary Reports (`neotape-summary/1`) and
+//! Partial Restore (`--slices`, `--archive-uid`, `select_slices` `0x08`, `MTFSF` fast-skip).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.0.as_mut().and_then(|c| c.try_wait().ok().flatten())
+    }
+
+    fn wait_with_timeout(mut self, timeout: Duration) -> Output {
+        let mut child = self.0.take().expect("child present");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return child.wait_with_output().unwrap();
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "child timed out after {timeout:?}; stderr:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn wait_for_socket(path: &Path, server: &mut ChildGuard) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        if let Some(status) = server.try_wait() {
+            panic!("server exited prematurely with {status}");
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {}", path.display());
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn keys_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("repo root")
+        .join("tests/vectors/keys")
+}
+
+/// Write a multi-volume signed PAX archive with `n_files` distinct 6 KiB files (1 per slice at
+/// `--slice-size 6K`), returning `(plan_path, archive_summary_path, spool_dirs)`.
+fn build_multi_slice_signed_archive(
+    root: &Path,
+    tag: &str,
+    n_files: usize,
+    block_size: &str,
+    max_vol_bytes: Option<&str>,
+    bot_bundle: Option<&Path>,
+) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let src = root.join(format!("src_{tag}"));
+    fs::create_dir_all(&src).unwrap();
+    for i in 1..=n_files {
+        let mut data = vec![u8::try_from(0x30 + (i % 50)).unwrap(); 6 * 1024];
+        let marker = format!("file-{tag}-{i:02}\n");
+        data[..marker.len()].copy_from_slice(marker.as_bytes());
+        fs::write(src.join(format!("f{i:02}.bin")), &data).unwrap();
+    }
+
+    let plan_path = root.join(format!("{tag}.plan"));
+    let plan_out = Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+        .args(["-C"])
+        .arg(&src)
+        .args(["-n", tag, "--slice-size", "6K", "-o"])
+        .arg(&plan_path)
+        .arg(".")
+        .output()
+        .unwrap();
+    assert_eq!(plan_out.status.code(), Some(0), "plan stderr: {}", String::from_utf8_lossy(&plan_out.stderr));
+
+    let sock = root.join(format!("arch_{tag}.sock"));
+    let summary_path = root.join(format!("{tag}.summary.json"));
+    let mut arch = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["-l", &format!("unix://{}", sock.display()), "-p"])
+            .arg(&plan_path)
+            .args(["-b", block_size, "-k"])
+            .arg(keys_dir().join("test_nopass.sec"))
+            .args(["--summary-output"])
+            .arg(&summary_path)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock, &mut arch);
+
+    let mut spools = Vec::new();
+    for vol in 1..=12usize {
+        let sp = root.join(format!("spool_{tag}_v{vol}"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_neotape-write"));
+        cmd.args(["-c", &format!("unix://{}", sock.display()), "--spool"])
+            .arg(&sp)
+            .args(["-k"])
+            .arg(keys_dir().join("test_nopass.pub"));
+        if let Some(limit) = max_vol_bytes {
+            cmd.args(["--max-volume-bytes", limit]);
+        }
+        if vol == 1
+            && let Some(bundle) = bot_bundle
+        {
+            cmd.args(["--recovery-bundle"]).arg(bundle);
+        }
+        let w = cmd.output().unwrap();
+        spools.push(sp);
+        match w.status.code() {
+            Some(0) => break,
+            Some(3) => {}
+            other => panic!(
+                "write vol {vol} failed ({other:?}): {}",
+                String::from_utf8_lossy(&w.stderr)
+            ),
+        }
+    }
+    let arch_out = arch.wait_with_timeout(Duration::from_secs(15));
+    assert_eq!(arch_out.status.code(), Some(0), "arch stderr: {}", String::from_utf8_lossy(&arch_out.stderr));
+    (plan_path, summary_path, spools)
+}
+
+#[test]
+fn summary_reports_from_archiver_raw_store_and_scan_match_across_volumes() {
+    let tmp = TempDir::new().unwrap();
+    let (plan_path, arch_sum, spools) =
+        build_multi_slice_signed_archive(tmp.path(), "sum", 5, "4K", Some("24K"), None);
+    assert!(spools.len() >= 2, "expected multi-volume archive, got {} spool(s)", spools.len());
+
+    let scan_sum = tmp.path().join("scan.summary.json");
+    let mut scan_cmd = Command::new(env!("CARGO_BIN_EXE_neotape-scan"));
+    for sp in &spools {
+        scan_cmd.args(["--spool"]).arg(sp);
+    }
+    let scan_out = scan_cmd
+        .args(["--summary-output"])
+        .arg(&scan_sum)
+        .output()
+        .unwrap();
+    assert_eq!(scan_out.status.code(), Some(0), "scan stderr: {}", String::from_utf8_lossy(&scan_out.stderr));
+
+    // Independently parse both JSON files with Python and compare every archive & slice commitment.
+    let py = Command::new("python3")
+        .args([
+            "-c",
+            r"
+import json, sys
+a = json.load(open(sys.argv[1]))
+s = json.load(open(sys.argv[2]))
+assert a['format'] == 'neotape-summary/1' and s['format'] == 'neotape-summary/1'
+assert a['source'] == 'archiver' and s['source'] == 'scan'
+assert a['partial_history'] is False and s['partial_history'] is False
+for k in ['archive_uid','base_archive_uid','archive_name','created_utc','created_utc_epoch',
+          'payload_kind','volume_block_bytes','sign_key_id','has_catalog',
+          'total_slices','total_content_bytes','total_frames','archive_digest']:
+    assert a['archive'][k] == s['archive'][k], (k, a['archive'][k], s['archive'][k])
+assert a['archive']['plan_blake3'] is not None and s['archive']['plan_blake3'] is None
+assert len(a['slices']) == a['archive']['total_slices'] >= 4
+for sa, ss in zip(a['slices'], s['slices']):
+    for k in ['slice_seq','start_volume_seq','end_volume_seq','start_archive_file_offset',
+              'start_global_seq','end_global_seq','frames','payload_bytes']:
+        assert sa[k] == ss[k], (sa['slice_seq'], k, sa[k], ss[k])
+    assert sa['start_media_file_num'] is None and ss['start_media_file_num'] is not None
+assert a['archive_end']['global_seq'] == s['archive_end']['global_seq']
+",
+        ])
+        .arg(&arch_sum)
+        .arg(&scan_sum)
+        .status()
+        .unwrap();
+    assert!(py.success());
+
+    // Also verify neotape-raw-store --summary-output matches neotape-scan --summary-output.
+    let raw_in = tmp.path().join("raw.bin");
+    fs::write(&raw_in, vec![0x7Cu8; 10_000]).unwrap();
+    let raw_sock = tmp.path().join("raw.sock");
+    let raw_sum = tmp.path().join("raw.summary.json");
+    let mut raw_srv = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+            .args(["-l", &format!("unix://{}", raw_sock.display()), "-i"])
+            .arg(&raw_in)
+            .args(["-b", "4K", "-n", "raw-sum", "--summary-output"])
+            .arg(&raw_sum)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&raw_sock, &mut raw_srv);
+    let raw_spool = tmp.path().join("raw_spool");
+    let rw = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["-c", &format!("unix://{}", raw_sock.display()), "--spool"])
+        .arg(&raw_spool)
+        .output()
+        .unwrap();
+    assert_eq!(rw.status.code(), Some(0));
+    assert_eq!(raw_srv.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+
+    let raw_scan_sum = tmp.path().join("raw_scan.summary.json");
+    let rs = Command::new(env!("CARGO_BIN_EXE_neotape-scan"))
+        .args(["--spool"])
+        .arg(&raw_spool)
+        .args(["--summary-output"])
+        .arg(&raw_scan_sum)
+        .output()
+        .unwrap();
+    assert_eq!(rs.status.code(), Some(0));
+    let py_raw = Command::new("python3")
+        .args([
+            "-c",
+            "import json,sys; a=json.load(open(sys.argv[1])); s=json.load(open(sys.argv[2])); assert a['source']=='raw-store' and a['archive']['payload_kind']=='payload_raw' and a['archive']['total_content_bytes']==10000 and a['archive']['archive_digest']==s['archive']['archive_digest'] and a['catalog'] is None and len(a['slices'])==1",
+        ])
+        .arg(&raw_sum)
+        .arg(&raw_scan_sum)
+        .status()
+        .unwrap();
+    assert!(py_raw.success());
+    let _ = plan_path;
+}
+
+fn run_partial_extractor_readers(
+    sock: &Path,
+    ext_args: &[&str],
+    spools: &[PathBuf],
+    expect_reader_codes: &[i32],
+) -> (Output, Vec<Output>) {
+    let mut ext = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &format!("unix://{}", sock.display())])
+            .args(ext_args)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(sock, &mut ext);
+    let mut read_outs = Vec::new();
+    for (sp, &want_code) in spools.iter().zip(expect_reader_codes.iter()) {
+        let r = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+            .args(["-c", &format!("unix://{}", sock.display()), "--spool"])
+            .arg(sp)
+            .output()
+            .unwrap();
+        assert_eq!(
+            r.status.code(),
+            Some(want_code),
+            "read {} stderr:\n{}",
+            sp.display(),
+            String::from_utf8_lossy(&r.stderr)
+        );
+        read_outs.push(r);
+    }
+    let ext_out = ext.wait_with_timeout(Duration::from_secs(15));
+    (ext_out, read_outs)
+}
+
+fn list_slice_bin_files(plan_path: &Path, target: u64) -> Vec<String> {
+    let plan_list = Command::new(env!("CARGO_BIN_EXE_neotape-catalog"))
+        .args(["--plan"])
+        .arg(plan_path)
+        .args(["--format", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(plan_list.status.code(), Some(0));
+    String::from_utf8_lossy(&plan_list.stdout)
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let sl: u64 = cols.first()?.parse().ok()?;
+            let name = (*cols.last()?).to_owned();
+            let is_bin = Path::new(&name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("bin"));
+            (sl == target && is_bin).then_some(name)
+        })
+        .collect()
+}
+
+fn verify_tar_unpack(pax_out: &Path, src_dir: &Path, expected: &[String], excluded: &[String]) {
+    let work = TempDir::new().unwrap();
+    for tool in ["tar", "bsdtar"] {
+        let out_dir = work.path().join(tool);
+        fs::create_dir(&out_dir).unwrap();
+        let st = Command::new(tool)
+            .args(["-xf"])
+            .arg(pax_out)
+            .args(["-C"])
+            .arg(&out_dir)
+            .status()
+            .unwrap();
+        assert!(st.success(), "{tool} failed to unpack isolated partial slice PAX");
+        for f in expected {
+            assert_eq!(fs::read(out_dir.join(f)).unwrap(), fs::read(src_dir.join(f)).unwrap());
+        }
+        for f in excluded {
+            assert!(!out_dir.join(f).exists());
+        }
+    }
+}
+
+#[test]
+fn partial_restore_multi_volume_fast_skip_native_tar_wrong_volume_and_missing_slice() {
+    let tmp = TempDir::new().unwrap();
+    let bot_file = tmp.path().join("bot.tar");
+    fs::write(&bot_file, vec![0x42u8; 4096]).unwrap();
+    let (plan_path, sum_path, spools) =
+        build_multi_slice_signed_archive(tmp.path(), "part", 6, "4K", Some("24K"), Some(&bot_file));
+    assert!(spools.len() >= 3, "expected >=3 volumes, got {}", spools.len());
+
+    let s2_files = list_slice_bin_files(&plan_path, 2);
+    let s3_files = list_slice_bin_files(&plan_path, 3);
+    let s5_files = list_slice_bin_files(&plan_path, 5);
+    assert!(!s2_files.is_empty() && !s3_files.is_empty() && !s5_files.is_empty());
+
+    // Look up exact end volume for slice 3 and slice 5 from neotape-summary/1 report.
+    let vol_lookup = Command::new("python3")
+        .args([
+            "-c",
+            "import json,sys; d=json.load(open(sys.argv[1])); m={s['slice_seq']:s['end_volume_seq'] for s in d['slices']}; print(m[3], m[5])",
+        ])
+        .arg(&sum_path)
+        .output()
+        .unwrap();
+    assert!(vol_lookup.status.success());
+    let vols: Vec<usize> = String::from_utf8_lossy(&vol_lookup.stdout)
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let (s3_end_vol, s5_end_vol) = (vols[0], vols[1]);
+    assert!(s3_end_vol < spools.len(), "slice 3 must finish before the final volume");
+
+    // 1. --slices 2,5 --extract-dir with wrong last volume loaded FIRST, then needed volumes in order.
+    let dst_2_5 = tmp.path().join("dst_2_5");
+    let pub_key = keys_dir().join("test_nopass.pub");
+    let mut seq = vec![spools.last().unwrap().clone()];
+    seq.extend(spools[..s5_end_vol].iter().cloned());
+    let mut expected_codes = vec![1i32];
+    expected_codes.extend(std::iter::repeat_n(0i32, s5_end_vol));
+    let (ext1, reads1) = run_partial_extractor_readers(
+        &tmp.path().join("ext1.sock"),
+        &[
+            "--extract-dir",
+            dst_2_5.to_str().unwrap(),
+            "--slices",
+            "2,5",
+            "-k",
+            pub_key.to_str().unwrap(),
+            "--require-signed",
+        ],
+        &seq,
+        &expected_codes,
+    );
+    assert_eq!(ext1.status.code(), Some(0), "ext1 stderr:\n{}", String::from_utf8_lossy(&ext1.stderr));
+    assert!(String::from_utf8_lossy(&reads1[0].stderr).contains("expected slice 2"));
+    assert!(reads1[1..].iter().any(|r| String::from_utf8_lossy(&r.stderr).contains("fast-skipped")));
+    for f in s2_files.iter().chain(s5_files.iter()) {
+        assert_eq!(
+            fs::read(dst_2_5.join(f)).unwrap(),
+            fs::read(tmp.path().join("src_part").join(f)).unwrap()
+        );
+    }
+    for f in &s3_files {
+        assert!(!dst_2_5.join(f).exists(), "unselected slice 3 file {f} must not be extracted");
+    }
+
+    // 2. Isolated non-final slice 3 via `-o partial.pax` finishes early without trailing volumes,
+    //    and unpacks cleanly in both GNU tar and bsdtar.
+    let pax_out = tmp.path().join("slice3.pax");
+    let (ext2, _) = run_partial_extractor_readers(
+        &tmp.path().join("ext2.sock"),
+        &[
+            "-o",
+            pax_out.to_str().unwrap(),
+            "--slices",
+            "3",
+            "-k",
+            pub_key.to_str().unwrap(),
+            "--require-signed",
+        ],
+        &spools[..s3_end_vol],
+        &vec![0i32; s3_end_vol],
+    );
+    assert_eq!(ext2.status.code(), Some(0), "ext2 stderr:\n{}", String::from_utf8_lossy(&ext2.stderr));
+    verify_tar_unpack(&pax_out, &tmp.path().join("src_part"), &s3_files, &s2_files);
+
+    // 3. Requesting far-out-of-range slice 99 on a 6-slice archive recovers overshot archive_end and fails.
+    let sock3 = tmp.path().join("ext3.sock");
+    let mut ext3 = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
+            .args(["-l", &format!("unix://{}", sock3.display()), "-o"])
+            .arg(tmp.path().join("missing.pax"))
+            .args(["--slices", "99"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&sock3, &mut ext3);
+    for sp in &spools {
+        let _ = Command::new(env!("CARGO_BIN_EXE_neotape-read"))
+            .args(["-c", &format!("unix://{}", sock3.display()), "--spool"])
+            .arg(sp)
+            .output()
+            .unwrap();
+    }
+    let ext3_out = ext3.wait_with_timeout(Duration::from_secs(10));
+    assert_eq!(ext3_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&ext3_out.stderr).contains("before requested slice(s) 99 were found"));
+}
+
+#[test]
+fn partial_restore_appended_archive_uid_across_different_block_sizes() {
+    let tmp = TempDir::new().unwrap();
+    let shared_spool = tmp.path().join("appended_spool");
+
+    // Append Archive A (4K blocks, 3 slices) and Archive B (8K blocks, 3 slices) into ONE spool.
+    let write_appended = |tag: &str, block: &str, append: bool| -> (String, PathBuf) {
+        let src = tmp.path().join(format!("src_{tag}"));
+        fs::create_dir(&src).unwrap();
+        for i in 1..=3usize {
+            fs::write(src.join(format!("{tag}_{i}.bin")), vec![u8::try_from(0x40 + i).unwrap(); 6 * 1024]).unwrap();
+        }
+        let plan = tmp.path().join(format!("{tag}.plan"));
+        assert_eq!(
+            Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+                .args(["-C"]).arg(&src).args(["-n", tag, "--slice-size", "6K", "-o"]).arg(&plan).arg(".")
+                .status().unwrap().code(),
+            Some(0)
+        );
+        let sock = tmp.path().join(format!("{tag}.sock"));
+        let sum = tmp.path().join(format!("{tag}.summary.json"));
+        let mut srv = ChildGuard::new(
+            Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+                .args(["-l", &format!("unix://{}", sock.display()), "-p"]).arg(&plan)
+                .args(["-b", block, "--summary-output"]).arg(&sum)
+                .stderr(Stdio::piped())
+                .spawn().unwrap(),
+        );
+        wait_for_socket(&sock, &mut srv);
+        let mut wcmd = Command::new(env!("CARGO_BIN_EXE_neotape-write"));
+        wcmd.args(["-c", &format!("unix://{}", sock.display()), "--spool"]).arg(&shared_spool);
+        if append {
+            wcmd.arg("--append");
+        }
+        assert_eq!(wcmd.status().unwrap().code(), Some(0));
+        assert_eq!(srv.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+        let uid_out = Command::new("python3")
+            .args(["-c", "import json,sys; print(json.load(open(sys.argv[1]))['archive']['archive_uid'])"])
+            .arg(&sum).output().unwrap();
+        (String::from_utf8_lossy(&uid_out.stdout).trim().to_owned(), src)
+    };
+
+    let (uid_a, _src_a) = write_appended("archA", "4K", false);
+    let (uid_b, src_b) = write_appended("archB", "8K", true);
+
+    // 1. Restore ONLY Archive B slice 2 across the 4K -> 8K archive boundary.
+    let dst_b2 = tmp.path().join("dst_b2");
+    let (ext_b2, _) = run_partial_extractor_readers(
+        &tmp.path().join("ext_b2.sock"),
+        &["--extract-dir", dst_b2.to_str().unwrap(), "--archive-uid", &uid_b, "--slices", "2"],
+        std::slice::from_ref(&shared_spool),
+        &[0],
+    );
+    assert_eq!(ext_b2.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&ext_b2.stderr));
+    let b2_entries: Vec<_> = fs::read_dir(&dst_b2).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(b2_entries.len(), 1, "expected exactly 1 file from Archive B slice 2, got {b2_entries:?}");
+    let only_name = &b2_entries[0];
+    assert!(only_name.to_string_lossy().starts_with("archB_"));
+    assert_eq!(fs::read(dst_b2.join(only_name)).unwrap(), fs::read(src_b.join(only_name)).unwrap());
+
+    // 2. Full restore of Archive B using --archive-uid alone (all_slices flag).
+    let dst_b_all = tmp.path().join("dst_b_all");
+    let (ext_all, _) = run_partial_extractor_readers(
+        &tmp.path().join("ext_ball.sock"),
+        &["--extract-dir", dst_b_all.to_str().unwrap(), "--archive-uid", &uid_b],
+        std::slice::from_ref(&shared_spool),
+        &[0],
+    );
+    assert_eq!(ext_all.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&ext_all.stderr));
+    for i in 1..=3 {
+        let name = format!("archB_{i}.bin");
+        assert_eq!(fs::read(dst_b_all.join(&name)).unwrap(), fs::read(src_b.join(&name)).unwrap());
+    }
+    assert!(!dst_b_all.join("archA_1.bin").exists());
+
+    // 3. Requesting nonexistent slice 10 of Archive A overshoots into Archive B; backward probe
+    //    recovers Archive A's archive_end and fails immediately with exit 1.
+    let sock_a10 = tmp.path().join("ext_a10.sock");
+    let (ext_a10, _) = run_partial_extractor_readers(
+        &sock_a10,
+        &[
+            "-o",
+            tmp.path().join("a10.pax").to_str().unwrap(),
+            "--archive-uid",
+            &uid_a,
+            "--slices",
+            "10",
+        ],
+        std::slice::from_ref(&shared_spool),
+        &[1],
+    );
+    assert_eq!(ext_a10.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&ext_a10.stderr).contains("before requested slice(s) 10 were found")
+    );
+}
+
+#[test]
+fn partial_restore_salvage_slices_and_cli_usage_checks() {
+    let tmp = TempDir::new().unwrap();
+    let (_p, _s, salv_spools) =
+        build_multi_slice_signed_archive(tmp.path(), "salv", 3, "4K", None, None);
+    let sp = &salv_spools[0];
+    // NT000000 = catalog, NT000001 = slice 1, NT000002 = slice 2 (2 frames of 4K), NT000003 = slice 3.
+    let s2_path = sp.join("NT000002.NTS");
+    let mut s2_bytes = fs::read(&s2_path).unwrap();
+    assert!(s2_bytes.len() >= 8192);
+    s2_bytes[512] ^= 0xFF; // corrupt frame 1 of slice 2; frame 2 (END=1) stays intact
+    fs::write(&s2_path, &s2_bytes).unwrap();
+    let dst_salv = tmp.path().join("dst_salv");
+    let (ext_salv, _) = run_partial_extractor_readers(
+        &tmp.path().join("ext_salv.sock"),
+        &["--extract-dir", dst_salv.to_str().unwrap(), "--salvage", "--slices", "2,3"],
+        std::slice::from_ref(sp),
+        &[0],
+    );
+    assert_eq!(ext_salv.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&ext_salv.stderr));
+    assert!(
+        fs::read_dir(&dst_salv).unwrap().count() >= 1,
+        "expected intact slice 3 file recovered in --salvage --slices"
+    );
+
+    // Usage checks (exit 2).
+    for (bin, args) in [
+        (
+            env!("CARGO_BIN_EXE_neotape-extractor"),
+            vec!["-l", "unix:///tmp/unused.sock", "--slices", "1", "--catalog-output", "/tmp/c.plan"],
+        ),
+        (
+            env!("CARGO_BIN_EXE_neotape-extractor"),
+            vec!["-l", "unix:///tmp/unused.sock", "--slices", "0"],
+        ),
+        (
+            env!("CARGO_BIN_EXE_neotape-raw-store"),
+            vec!["-l", "unix:///tmp/unused.sock", "--summary-output", "-"],
+        ),
+    ] {
+        assert_eq!(Command::new(bin).args(&args).status().unwrap().code(), Some(2));
+    }
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-scan"))
+            .args(["--spool"]).arg(sp).args(["--summary-output", "-"])
+            .status().unwrap().code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn resumed_archiver_summary_report_marks_partial_history_and_matches_scan_digest() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src_res");
+    fs::create_dir(&src).unwrap();
+    for i in 1..=5usize {
+        fs::write(src.join(format!("r{i}.bin")), vec![u8::try_from(0x50 + i).unwrap(); 6 * 1024])
+            .unwrap();
+    }
+    let plan = tmp.path().join("res.plan");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-plan"))
+            .args(["-C"]).arg(&src).args(["-n", "resumed-sum", "--slice-size", "6K", "-o"])
+            .arg(&plan).arg(".")
+            .status().unwrap().code(),
+        Some(0)
+    );
+
+    let resume_file = tmp.path().join("res.resume");
+    let sock1 = tmp.path().join("res1.sock");
+    let mut arch1 = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["-l", &format!("unix://{}", sock1.display()), "-p"]).arg(&plan)
+            .args(["-b", "4K", "--resume-file"]).arg(&resume_file)
+            .stderr(Stdio::piped())
+            .spawn().unwrap(),
+    );
+    wait_for_socket(&sock1, &mut arch1);
+
+    // Write only Volume 1 (capacity limit forces exit 3), then interrupt archiver 1.
+    let v1 = tmp.path().join("res_v1");
+    let w1 = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["-c", &format!("unix://{}", sock1.display()), "--spool"]).arg(&v1)
+        .args(["--max-volume-bytes", "24K"])
+        .output().unwrap();
+    assert_eq!(w1.status.code(), Some(3), "w1 stderr:\n{}", String::from_utf8_lossy(&w1.stderr));
+    drop(arch1);
+
+    // Remove the interrupted partial trailing slice file on v1 so resume starts cleanly.
+    let mut v1_files: Vec<PathBuf> = fs::read_dir(&v1)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    v1_files.sort();
+    fs::remove_file(v1_files.pop().unwrap()).unwrap();
+
+    // Resume on a new archiver with --summary-output, continuing into v1 from slice 2.
+    let sock2 = tmp.path().join("res2.sock");
+    let resumed_sum = tmp.path().join("resumed.summary.json");
+    let mut arch2 = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-archiver"))
+            .args(["-l", &format!("unix://{}", sock2.display()), "-p"]).arg(&plan)
+            .args(["-b", "4K", "--resume-file"]).arg(&resume_file)
+            .args(["--summary-output"]).arg(&resumed_sum)
+            .stderr(Stdio::piped())
+            .spawn().unwrap(),
+    );
+    wait_for_socket(&sock2, &mut arch2);
+    let w2 = Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+        .args(["-c", &format!("unix://{}", sock2.display()), "--spool"]).arg(&v1)
+        .arg("--resume")
+        .output().unwrap();
+    assert_eq!(w2.status.code(), Some(0), "w2 stderr:\n{}", String::from_utf8_lossy(&w2.stderr));
+    let arch2_out = arch2.wait_with_timeout(Duration::from_secs(15));
+    assert_eq!(arch2_out.status.code(), Some(0), "arch2 stderr:\n{}", String::from_utf8_lossy(&arch2_out.stderr));
+    assert!(
+        String::from_utf8_lossy(&arch2_out.stderr).contains("partial pre-resume volume history")
+    );
+
+    let scan_sum = tmp.path().join("res_scan.summary.json");
+    let sc = Command::new(env!("CARGO_BIN_EXE_neotape-scan"))
+        .args(["--spool"]).arg(&v1)
+        .args(["--summary-output"]).arg(&scan_sum)
+        .output().unwrap();
+    assert_eq!(sc.status.code(), Some(0), "scan stderr:\n{}", String::from_utf8_lossy(&sc.stderr));
+
+    let py = Command::new("python3")
+        .args([
+            "-c",
+            r"
+import json, sys
+r = json.load(open(sys.argv[1]))
+s = json.load(open(sys.argv[2]))
+assert r['partial_history'] is True and s['partial_history'] is False
+assert r['archive']['archive_uid'] == s['archive']['archive_uid']
+assert r['archive']['archive_digest'] == s['archive']['archive_digest']
+assert r['archive']['total_slices'] == s['archive']['total_slices']
+assert r['archive']['total_content_bytes'] == s['archive']['total_content_bytes']
+assert len(r['slices']) == len(s['slices'])
+for sr, ss in zip(r['slices'], s['slices']):
+    assert sr['slice_seq'] == ss['slice_seq']
+    assert sr['start_global_seq'] == ss['start_global_seq']
+",
+        ])
+        .arg(&resumed_sum)
+        .arg(&scan_sum)
+        .status()
+        .unwrap();
+    assert!(py.success());
+}

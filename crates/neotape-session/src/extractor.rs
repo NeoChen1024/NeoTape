@@ -7,10 +7,13 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use neotape_core::format::{ArchiveEndSideband, ChannelType, FIXED_HEADER_SIZE, PayloadKind};
-use neotape_core::protocol::{Message, MessageType};
+use neotape_core::format::{
+    ArchiveEndSideband, ArchiveUid, ChannelType, FIXED_HEADER_SIZE, PayloadKind,
+};
+use neotape_core::protocol::{Message, MessageType, SelectSlicesRequest, SliceSelection};
 use neotape_core::validate::{
-    FrameDecision, FrameValidator, SignaturePolicy, SignatureStatus, ValidationMode,
+    FrameDecision, FrameValidator, SignaturePolicy, SignatureStatus, ValidationError,
+    ValidationMode,
 };
 use neotape_media::socket::{
     EndpointAddress, SocketError, SocketListener, SocketStream, poll_two_readable,
@@ -138,6 +141,8 @@ pub struct ExtractorOptions {
     pub listen_display: String,
     pub sig_policy: SignaturePolicy,
     pub require_payload_kind: Option<PayloadKind>,
+    pub archive_uid: Option<ArchiveUid>,
+    pub slice_selection: Option<SliceSelection>,
     pub salvage: bool,
     pub progress_mode: ProgressMode,
     pub stdout_streams_text: bool,
@@ -148,6 +153,8 @@ impl fmt::Debug for ExtractorOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExtractorOptions")
             .field("listen_display", &self.listen_display)
+            .field("has_archive_uid", &self.archive_uid.is_some())
+            .field("slice_selection", &self.slice_selection)
             .field("salvage", &self.salvage)
             .field("debug", &self.debug)
             .finish_non_exhaustive()
@@ -171,6 +178,8 @@ struct ContentCursor {
 struct ExtractorState {
     validator: FrameValidator,
     mode: ValidationMode,
+    user_pinned_uid: Option<ArchiveUid>,
+    observed_payload_kind: Option<PayloadKind>,
     sig_warning: SigWarningPolicy,
     require_payload_kind: Option<PayloadKind>,
     debug: bool,
@@ -184,8 +193,14 @@ struct ExtractorState {
 }
 
 enum RecordOutcome {
-    Accepted { global_seq: u64, emitted_new: bool },
-    ValidationRejected(String),
+    Accepted {
+        global_seq: u64,
+        emitted_new: bool,
+    },
+    ValidationRejected {
+        message: String,
+        wrong_volume_candidate: bool,
+    },
     LocalIoError(String),
 }
 
@@ -201,6 +216,37 @@ fn raw_global_seq(record: &[u8]) -> u64 {
 }
 
 impl ExtractorState {
+    fn is_partial(&self) -> bool {
+        self.validator.remaining_slices().is_some()
+    }
+
+    fn is_complete(&self) -> bool {
+        if self.is_partial() {
+            self.validator.partial_complete()
+                || (self.mode == ValidationMode::Salvage && self.saw_archive_end)
+        } else {
+            self.saw_archive_end
+        }
+    }
+
+    fn current_select_request(&self) -> Option<SelectSlicesRequest> {
+        if let Some(rem) = self.validator.remaining_slices() {
+            if rem.is_empty() {
+                return None;
+            }
+            Some(SelectSlicesRequest {
+                archive_uid: self.validator.archive_uid().or(self.user_pinned_uid),
+                slices: Some(rem.clone()),
+            })
+        } else {
+            let uid = self.user_pinned_uid?;
+            Some(SelectSlicesRequest {
+                archive_uid: Some(uid),
+                slices: None,
+            })
+        }
+    }
+
     fn maybe_warn_signature(&mut self, status: SignatureStatus) {
         if self.warned_sig_notice {
             return;
@@ -240,7 +286,13 @@ impl ExtractorState {
                         ch_seq - 1
                     ));
                     output.on_salvage_gap(None);
-                } else if slice > 1 {
+                } else if (!self.is_partial() && slice > 1)
+                    || self
+                        .validator
+                        .remaining_slices()
+                        .and_then(SliceSelection::min_slice)
+                        .is_some_and(|m| m < slice)
+                {
                     write_diagnostic(&format!(
                         "neotape-extractor: warning: salvage started at slice {slice} (earlier slices missing)"
                     ));
@@ -270,7 +322,7 @@ impl ExtractorState {
             }
             Some(prev) if slice > prev.slice => {
                 if prev.ended && ch_seq == 1 {
-                    if slice > prev.slice + 1 {
+                    if !self.is_partial() && slice > prev.slice + 1 {
                         write_diagnostic(&format!(
                             "neotape-extractor: warning: salvage skipped missing slice(s) {}..={}",
                             prev.slice + 1,
@@ -393,10 +445,36 @@ impl ExtractorState {
     ) -> RecordOutcome {
         let decision = match self.validator.validate_record(data) {
             Ok(d) => d,
-            Err(e) => return RecordOutcome::ValidationRejected(e.to_string()),
+            Err(e) => {
+                let is_archive_end = data
+                    .get(176)
+                    .is_some_and(|&b| b == ChannelType::ArchiveEnd as u8);
+                let wrong_volume_candidate = !is_archive_end
+                    && matches!(
+                        e,
+                        ValidationError::Sequence(_) | ValidationError::IdentityMismatch(_)
+                    );
+                return RecordOutcome::ValidationRejected {
+                    message: e.to_string(),
+                    wrong_volume_candidate,
+                };
+            }
         };
 
         match decision {
+            FrameDecision::PartialSkipped { header, warnings } => {
+                for w in warnings {
+                    write_diagnostic(&format!("neotape-extractor: warning: {w}"));
+                }
+                self.counters.input_bytes.fetch_add(
+                    u64::try_from(data.len()).expect("usize fits in u64"),
+                    Ordering::Relaxed,
+                );
+                RecordOutcome::Accepted {
+                    global_seq: header.global_frame_seq_num,
+                    emitted_new: false,
+                }
+            }
             FrameDecision::SalvageSkipped { warning } => {
                 write_diagnostic(&format!("neotape-extractor: {warning}"));
                 self.counters.input_bytes.fetch_add(
@@ -437,50 +515,69 @@ impl ExtractorState {
                 signature_status,
                 warnings,
                 ..
-            } => {
-                for w in warnings {
-                    write_diagnostic(&format!("neotape-extractor: warning: {w}"));
-                }
-                self.maybe_warn_signature(signature_status);
-                self.counters.input_bytes.fetch_add(
-                    u64::try_from(data.len()).expect("usize fits in u64"),
-                    Ordering::Relaxed,
-                );
-                if is_replay {
-                    write_diagnostic(&format!(
-                        "neotape-extractor: suppressed replay global_seq={}",
-                        header.global_frame_seq_num
-                    ));
-                    return RecordOutcome::Accepted {
-                        global_seq: header.global_frame_seq_num,
-                        emitted_new: false,
-                    };
-                }
+            } => self.handle_accepted_frame(
+                data,
+                &header,
+                is_replay,
+                signature_status,
+                warnings,
+                output,
+                catalog_output,
+            ),
+        }
+    }
 
-                self.processed_frames += 1;
-                self.counters.items.fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .volume
-                    .store(header.volume_seq_num, Ordering::Relaxed);
-                self.counters
-                    .slice
-                    .store(header.slice_seq_num, Ordering::Relaxed);
-                self.counters
-                    .frame
-                    .store(header.global_frame_seq_num, Ordering::Relaxed);
-                let payload_len = usize::try_from(header.frame_payload_size)
-                    .expect("frame_payload_size fits in usize");
-                let payload = &data[FIXED_HEADER_SIZE..FIXED_HEADER_SIZE + payload_len];
-                if let Err(err) =
-                    self.emit_accepted_payload(&header, payload, output, catalog_output)
-                {
-                    return RecordOutcome::LocalIoError(err);
-                }
-                RecordOutcome::Accepted {
-                    global_seq: header.global_frame_seq_num,
-                    emitted_new: true,
-                }
-            }
+    #[expect(clippy::too_many_arguments)]
+    fn handle_accepted_frame(
+        &mut self,
+        data: &[u8],
+        header: &neotape_core::format::FrameHeader,
+        is_replay: bool,
+        signature_status: SignatureStatus,
+        warnings: Vec<String>,
+        output: &mut dyn ExtractorContentSink,
+        catalog_output: &mut Option<Box<dyn Write>>,
+    ) -> RecordOutcome {
+        for w in warnings {
+            write_diagnostic(&format!("neotape-extractor: warning: {w}"));
+        }
+        self.maybe_warn_signature(signature_status);
+        self.counters.input_bytes.fetch_add(
+            u64::try_from(data.len()).expect("usize fits in u64"),
+            Ordering::Relaxed,
+        );
+        if is_replay {
+            write_diagnostic(&format!(
+                "neotape-extractor: suppressed replay global_seq={}",
+                header.global_frame_seq_num
+            ));
+            return RecordOutcome::Accepted {
+                global_seq: header.global_frame_seq_num,
+                emitted_new: false,
+            };
+        }
+
+        self.processed_frames += 1;
+        self.observed_payload_kind = Some(header.payload_kind);
+        self.counters.items.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .volume
+            .store(header.volume_seq_num, Ordering::Relaxed);
+        self.counters
+            .slice
+            .store(header.slice_seq_num, Ordering::Relaxed);
+        self.counters
+            .frame
+            .store(header.global_frame_seq_num, Ordering::Relaxed);
+        let payload_len = usize::try_from(header.frame_payload_size)
+            .expect("frame_payload_size fits in usize");
+        let payload = &data[FIXED_HEADER_SIZE..FIXED_HEADER_SIZE + payload_len];
+        if let Err(err) = self.emit_accepted_payload(header, payload, output, catalog_output) {
+            return RecordOutcome::LocalIoError(err);
+        }
+        RecordOutcome::Accepted {
+            global_seq: header.global_frame_seq_num,
+            emitted_new: true,
         }
     }
 }
@@ -577,12 +674,18 @@ fn handle_reader_frame(
             state.fatal_error = Some(err);
             return FrameStep::Disconnect;
         }
-        RecordOutcome::ValidationRejected(err) => {
+        RecordOutcome::ValidationRejected {
+            message: err,
+            wrong_volume_candidate,
+        } => {
             let _ = client.send_error(format!("frame validation failed: {err}"));
             state.validator.abort_pending_replay();
             // Recoverable wrong-volume rejection: if prior volumes were already accepted
-            // and this connection mutated no validator state yet, keep listening.
-            if state.processed_frames > 0 && *emitted_on_conn == 0 {
+            // (or in partial restore when a wrong volume is loaded first) and this connection
+            // mutated no validator state yet, keep listening.
+            if *emitted_on_conn == 0
+                && (state.processed_frames > 0 || (state.is_partial() && wrong_volume_candidate))
+            {
                 write_diagnostic(&format!(
                     "neotape-extractor: warning: rejected reader connection ({err}); waiting for correct volume"
                 ));
@@ -597,13 +700,13 @@ fn handle_reader_frame(
     if let Err(e) = client.write_message(&Message::ack_frame(gseq)) {
         state.validator.abort_pending_replay();
         write_diagnostic(&format!("neotape-extractor: send ack failed: {e}"));
-        return if state.saw_archive_end {
+        return if state.is_complete() {
             FrameStep::Complete
         } else {
             FrameStep::Disconnect
         };
     }
-    if state.saw_archive_end {
+    if state.is_complete() {
         return FrameStep::Complete;
     }
     if let Err(e) = client.write_message(&Message::next_frame(1)) {
@@ -625,6 +728,22 @@ fn serve_reader_client(
     state.validator.begin_backend_volume();
     let mut outstanding_credits = u64::from(INITIAL_CREDITS);
     let mut emitted_on_conn = 0u64;
+    if let Some(req) = state.current_select_request() {
+        if state.debug {
+            write_diagnostic(&format!(
+                "neotape-extractor: sending select_slices uid={} slices={}",
+                req.archive_uid
+                    .map_or_else(|| "any".to_owned(), |u| neotape_core::common::hex_encode(&u)),
+                req.slices
+                    .as_ref()
+                    .map_or_else(|| "all".to_owned(), ToString::to_string)
+            ));
+        }
+        if let Err(e) = client.write_message(&Message::select_slices(&req)) {
+            write_diagnostic(&format!("neotape-extractor: send select_slices failed: {e}"));
+            return false;
+        }
+    }
     if state.debug {
         write_diagnostic(&format!(
             "neotape-extractor: granting initial credits={INITIAL_CREDITS}"
@@ -702,6 +821,7 @@ fn serve_reader_client(
 pub struct ExtractorSummary {
     pub processed_frames: u64,
     pub reached_archive_end: bool,
+    pub partial_complete: bool,
 }
 
 fn start_extractor_progress(
@@ -739,8 +859,49 @@ fn start_extractor_progress(
     })
 }
 
-/// Listen for sequential `neotape-read` connections until clean `archive_end` (or
-/// `SIGINT`/`SIGTERM` in salvage mode), returning an [`ExtractorSummary`].
+fn finalize_extractor_outputs(
+    state: &ExtractorState,
+    salvage: bool,
+    output: &mut dyn ExtractorContentSink,
+    catalog_output: &mut Option<Box<dyn Write>>,
+) -> Result<ExtractorSummary, ExtractorError> {
+    let partial_complete = state.is_partial() && state.validator.partial_complete();
+    // Append a 1024-byte zero PAX end-of-archive marker on partial payload_pax restore so
+    // isolated non-final slices unpack cleanly in both native extractor and external tar tools.
+    if state.is_partial()
+        && state.observed_payload_kind == Some(PayloadKind::Pax)
+        && state.emitted_content_bytes > 0
+    {
+        output.write_all(&[0u8; 1024])?;
+    }
+    if let Some(cat) = catalog_output.as_deref_mut() {
+        cat.flush()?;
+    }
+    output.flush()?;
+    if salvage
+        && state.is_partial()
+        && !partial_complete
+        && let Some(rem) = state.validator.remaining_slices()
+        && !rem.is_empty()
+    {
+        write_diagnostic(&format!(
+            "neotape-extractor: warning: salvage did not complete requested slice(s): {rem}"
+        ));
+    }
+    if salvage && !state.saw_archive_end && !partial_complete && state.processed_frames == 0 {
+        return Err(ExtractorError::Validation(
+            "salvage mode recovered no valid NeoTape frames".to_owned(),
+        ));
+    }
+    Ok(ExtractorSummary {
+        processed_frames: state.processed_frames,
+        reached_archive_end: state.saw_archive_end,
+        partial_complete,
+    })
+}
+
+/// Listen for sequential `neotape-read` connections until clean `archive_end` (or selected
+/// slices finish, or `SIGINT`/`SIGTERM` in salvage mode), returning an [`ExtractorSummary`].
 pub fn run_tcp_extractor(
     opts: ExtractorOptions,
     output: &mut dyn ExtractorContentSink,
@@ -764,13 +925,22 @@ pub fn run_tcp_extractor(
     } else {
         ValidationMode::Restore
     };
-    let validator = FrameValidator::new(mode, opts.sig_policy)
-        .map_err(|e| ExtractorError::Validation(e.to_string()))?;
+    let mut validator = if let Some(selection) = opts.slice_selection {
+        FrameValidator::new_partial(mode, opts.sig_policy, selection)
+    } else {
+        FrameValidator::new(mode, opts.sig_policy)
+    }
+    .map_err(|e| ExtractorError::Validation(e.to_string()))?;
+    if let Some(uid) = opts.archive_uid {
+        validator.pin_archive_uid(uid);
+    }
 
     let counters = Arc::new(TransferCounters::default());
     let mut state = ExtractorState {
         validator,
         mode,
+        user_pinned_uid: opts.archive_uid,
+        observed_payload_kind: None,
         sig_warning,
         require_payload_kind: opts.require_payload_kind,
         debug: opts.debug,
@@ -796,7 +966,7 @@ pub fn run_tcp_extractor(
         None
     };
 
-    while !state.saw_archive_end {
+    while !state.is_complete() {
         let Some(mut client) =
             accept_reader_or_salvage_stop(&listener, salvage_guard.as_ref(), state.processed_frames)?
         else {
@@ -821,28 +991,25 @@ pub fn run_tcp_extractor(
         }
         if salvage_guard.is_some() && SALVAGE_STOP_REQUESTED.load(Ordering::SeqCst) {
             write_diagnostic(&format!(
-                "neotape-extractor: warning: SALVAGE MODE stopped before archive_end (output is NOT fully verified): processed_frames={}",
+                "neotape-extractor: warning: SALVAGE MODE stopped before completion (output is NOT fully verified): processed_frames={}",
                 state.processed_frames
             ));
             break;
         }
-        write_diagnostic(&format!(
-            "neotape-extractor: reader disconnected: processed_frames={}; waiting for next reader",
-            state.processed_frames
-        ));
+        if let Some(rem) = state.validator.remaining_slices()
+            && !rem.is_empty()
+        {
+            write_diagnostic(&format!(
+                "neotape-extractor: reader disconnected: processed_frames={}; remaining slice(s) {rem}; waiting for next reader",
+                state.processed_frames
+            ));
+        } else {
+            write_diagnostic(&format!(
+                "neotape-extractor: reader disconnected: processed_frames={}; waiting for next reader",
+                state.processed_frames
+            ));
+        }
     }
 
-    if let Some(ref mut cat) = catalog_output {
-        cat.flush()?;
-    }
-    output.flush()?;
-    if opts.salvage && !state.saw_archive_end && state.processed_frames == 0 {
-        return Err(ExtractorError::Validation(
-            "salvage mode recovered no valid NeoTape frames".to_owned(),
-        ));
-    }
-    Ok(ExtractorSummary {
-        processed_frames: state.processed_frames,
-        reached_archive_end: state.saw_archive_end,
-    })
+    finalize_extractor_outputs(&state, opts.salvage, output, &mut catalog_output)
 }

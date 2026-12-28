@@ -7,11 +7,11 @@ use thiserror::Error;
 
 use crate::common::hex_encode;
 use crate::format::{
-    ArchiveEndSideband, ArchivePrefix, ChannelType, FIXED_HEADER_SIZE, FormatError, FrameHeader,
-    Hash, chain_archive_digest_step, compute_logical_frame_hash, decode_header, derive_frame_hash,
-    extract_archive_prefix,
+    ArchiveEndSideband, ArchivePrefix, ArchiveUid, ChannelType, FIXED_HEADER_SIZE, FormatError,
+    FrameHeader, Hash, chain_archive_digest_step, compute_logical_frame_hash, decode_header,
+    derive_frame_hash, extract_archive_prefix,
 };
-use crate::protocol::MAX_REPLAY_WINDOW;
+use crate::protocol::{MAX_REPLAY_WINDOW, SliceSelection};
 use crate::signature::{TrustedKeyRing, signature_key_id, verify_frame_hash_signature};
 
 /// Validation operating mode (`04-validation.md`).
@@ -79,6 +79,11 @@ pub enum FrameDecision {
     },
     /// Salvage mode skipped a corrupted or unparseable record.
     SalvageSkipped { warning: String },
+    /// Partial-restore mode validated and skipped a frame outside the selected slice set.
+    PartialSkipped {
+        header: FrameHeader,
+        warnings: Vec<String>,
+    },
 }
 
 /// Fatal validation failure returned outside salvage/advisory exceptions.
@@ -137,6 +142,13 @@ enum StreamOrigin {
     MidArchive,
 }
 
+#[derive(Debug, Clone)]
+struct PartialState {
+    remaining: SliceSelection,
+    active_slice: Option<(u64, u64)>,
+    last_global_seq: u64,
+}
+
 /// Stateful NeoTape stream validator enforcing `docs/spec/04-validation.md`.
 #[derive(Debug)]
 pub struct FrameValidator {
@@ -157,6 +169,7 @@ pub struct FrameValidator {
     replay_window: VecDeque<(u64, ReplayRecord)>,
     active_replay: Option<ActiveReplay>,
     current_backend_volume_seq: Option<u64>,
+    partial: Option<PartialState>,
     salvage_archive_uid: Option<[u8; 32]>,
     salvage_max_global_seq: u64,
 }
@@ -190,9 +203,32 @@ impl FrameValidator {
             ),
             active_replay: None,
             current_backend_volume_seq: None,
+            partial: None,
             salvage_archive_uid: None,
             salvage_max_global_seq: 0,
         })
+    }
+
+    /// Create a partial-restore validator enforcing per-frame integrity, signatures, identity,
+    /// and strict intra-slice sequence continuity for the selected 1-based content slices.
+    pub fn new_partial(
+        mode: ValidationMode,
+        sig_policy: SignaturePolicy,
+        selection: SliceSelection,
+    ) -> Result<Self, ValidationError> {
+        if selection.is_empty() {
+            return Err(ValidationError::Configuration(
+                "partial restore requires at least one selected slice".to_owned(),
+            ));
+        }
+        let mut v = Self::new(mode, sig_policy)?;
+        v.origin = StreamOrigin::MidArchive;
+        v.partial = Some(PartialState {
+            remaining: selection,
+            active_slice: None,
+            last_global_seq: 0,
+        });
+        Ok(v)
     }
 
     /// Create a mid-archive validator (for continuation-volume writers that do not see
@@ -215,6 +251,30 @@ impl FrameValidator {
     #[must_use]
     pub fn has_identity(&self) -> bool {
         self.identity.is_some()
+    }
+
+    /// Return the locked or pinned `archive_uid`, if known.
+    #[must_use]
+    pub fn archive_uid(&self) -> Option<ArchiveUid> {
+        self.identity
+            .as_ref()
+            .map(|id| id.uid)
+            .or(self.salvage_archive_uid)
+            .or(self.pinned_uid)
+    }
+
+    /// Return the remaining unselected/incomplete slices in partial-restore mode.
+    #[must_use]
+    pub fn remaining_slices(&self) -> Option<&SliceSelection> {
+        self.partial.as_ref().map(|p| &p.remaining)
+    }
+
+    /// Returns `true` when partial-restore mode has received every selected slice through `END`.
+    #[must_use]
+    pub fn partial_complete(&self) -> bool {
+        self.partial
+            .as_ref()
+            .is_some_and(|p| p.remaining.is_empty() && p.active_slice.is_none())
     }
 
     #[must_use]
@@ -407,6 +467,11 @@ impl FrameValidator {
         // Step 2: Signature policy check (always after frame_hash passes).
         let signature_status = self.check_signature(&header)?;
 
+        if self.partial.is_some() {
+            let prefix = extract_archive_prefix(record)?;
+            return self.validate_partial_record(header, prefix, logical_hash, signature_status);
+        }
+
         // Step 3: Archive identity & multi-archive boundary check.
         let prefix = extract_archive_prefix(record)?;
         let mut warnings = Vec::new();
@@ -520,6 +585,9 @@ impl FrameValidator {
         // Suppress already-emitted frames (replays across volume boundaries) so salvage
         // never duplicates payload bytes (`04-validation.md#replayed-records`).
         self.check_backend_volume_seq(&header, &mut warnings);
+        if self.partial.is_some() {
+            return self.finalize_salvage_partial(header, logical_hash, signature_status, warnings);
+        }
         if header.global_frame_seq_num <= self.salvage_max_global_seq {
             return FrameDecision::Accepted {
                 header,
@@ -539,6 +607,59 @@ impl FrameValidator {
             is_replay: false,
             signature_status,
             warnings,
+        }
+    }
+
+    fn finalize_salvage_partial(
+        &mut self,
+        header: FrameHeader,
+        logical_hash: Hash,
+        signature_status: SignatureStatus,
+        warnings: Vec<String>,
+    ) -> FrameDecision {
+        match header.channel_type {
+            ChannelType::Catalog => FrameDecision::PartialSkipped { header, warnings },
+            ChannelType::ArchiveEnd => {
+                self.phase = ArchivePhase::Closed;
+                FrameDecision::Accepted {
+                    header,
+                    logical_hash,
+                    is_replay: false,
+                    signature_status,
+                    warnings,
+                }
+            }
+            ChannelType::Content => {
+                let selected = self
+                    .partial
+                    .as_ref()
+                    .is_some_and(|p| p.remaining.contains(header.slice_seq_num));
+                if !selected {
+                    return FrameDecision::PartialSkipped { header, warnings };
+                }
+                if header.global_frame_seq_num <= self.salvage_max_global_seq {
+                    return FrameDecision::Accepted {
+                        header,
+                        logical_hash,
+                        is_replay: true,
+                        signature_status,
+                        warnings,
+                    };
+                }
+                self.salvage_max_global_seq = header.global_frame_seq_num;
+                if header.is_end()
+                    && let Some(ref mut p) = self.partial
+                {
+                    p.remaining.remove_slice(header.slice_seq_num);
+                }
+                FrameDecision::Accepted {
+                    header,
+                    logical_hash,
+                    is_replay: false,
+                    signature_status,
+                    warnings,
+                }
+            }
         }
     }
 
@@ -976,6 +1097,213 @@ impl FrameValidator {
         Ok(())
     }
 
+    fn check_partial_identity(
+        &self,
+        header: &FrameHeader,
+        prefix: &ArchivePrefix,
+    ) -> Result<(), ValidationError> {
+        if let Some(ref ident) = self.identity {
+            if *prefix != ident.prefix {
+                return Err(ValidationError::IdentityMismatch(
+                    "archive-constant header prefix (0..160) changed within archive".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(pinned) = self.pinned_uid
+            && pinned != header.archive_uid
+        {
+            return Err(ValidationError::IdentityMismatch(format!(
+                "expected pinned archive_uid {}, got {}",
+                hex_encode(&pinned),
+                hex_encode(&header.archive_uid)
+            )));
+        }
+        Ok(())
+    }
+
+    fn commit_partial_identity(
+        &mut self,
+        header: &FrameHeader,
+        prefix: ArchivePrefix,
+        warnings: &mut Vec<String>,
+    ) {
+        if self.identity.is_some() {
+            return;
+        }
+        if header.has_base_archive() {
+            warnings.push(format!(
+                "archive depends on parent base_archive_uid={}; v1 readers process only this archive's ch_content without applying parent deltas",
+                hex_encode(&header.base_archive_uid)
+            ));
+        }
+        self.identity = Some(ArchiveIdentity {
+            prefix,
+            uid: header.archive_uid,
+        });
+    }
+
+    fn validate_partial_record(
+        &mut self,
+        header: FrameHeader,
+        prefix: ArchivePrefix,
+        logical_hash: Hash,
+        signature_status: SignatureStatus,
+    ) -> Result<FrameDecision, ValidationError> {
+        self.check_partial_identity(&header, &prefix)?;
+        let mut warnings = Vec::new();
+
+        // Check cross-volume replay against previously accepted selected-slice frames.
+        if self.identity.is_some()
+            && let Some(mut decision) =
+                self.check_replay(&header, logical_hash, signature_status, &mut warnings)?
+        {
+            if let FrameDecision::Accepted {
+                header: ref accepted_hdr,
+                warnings: ref mut accepted_warnings,
+                ..
+            } = decision
+            {
+                self.check_backend_volume_seq(accepted_hdr, accepted_warnings);
+            }
+            return Ok(decision);
+        }
+
+        let (active_slice, next_needed, last_gseq) = {
+            let p = self.partial.as_ref().expect("partial state present");
+            (p.active_slice, p.remaining.min_slice(), p.last_global_seq)
+        };
+
+        match header.channel_type {
+            ChannelType::Catalog => {
+                if active_slice.is_some() {
+                    return Err(ValidationError::ChannelOrdering(
+                        "ch_catalog received while a content slice is in progress".to_owned(),
+                    ));
+                }
+                self.commit_partial_identity(&header, prefix, &mut warnings);
+                self.check_backend_volume_seq(&header, &mut warnings);
+                Ok(FrameDecision::PartialSkipped { header, warnings })
+            }
+            ChannelType::ArchiveEnd => {
+                if let Some((slice, _)) = active_slice {
+                    return Err(ValidationError::ChannelOrdering(format!(
+                        "slice {slice} ch_content did not reach END before archive_end"
+                    )));
+                }
+                let sb = ArchiveEndSideband::decode(&header.sideband_data)?;
+                let remaining = &self.partial.as_ref().expect("partial").remaining;
+                if !remaining.is_empty() {
+                    return Err(ValidationError::Sequence(format!(
+                        "archive ended (total_slices={}) before requested slice(s) {remaining} were found",
+                        sb.total_slices
+                    )));
+                }
+                self.commit_partial_identity(&header, prefix, &mut warnings);
+                self.phase = ArchivePhase::Closed;
+                self.check_backend_volume_seq(&header, &mut warnings);
+                Ok(FrameDecision::Accepted {
+                    header,
+                    logical_hash,
+                    is_replay: false,
+                    signature_status,
+                    warnings,
+                })
+            }
+            ChannelType::Content => self.validate_partial_content(
+                header,
+                prefix,
+                logical_hash,
+                signature_status,
+                active_slice,
+                next_needed,
+                last_gseq,
+                warnings,
+            ),
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn validate_partial_content(
+        &mut self,
+        header: FrameHeader,
+        prefix: ArchivePrefix,
+        logical_hash: Hash,
+        signature_status: SignatureStatus,
+        active_slice: Option<(u64, u64)>,
+        next_needed: Option<u64>,
+        last_gseq: u64,
+        mut warnings: Vec<String>,
+    ) -> Result<FrameDecision, ValidationError> {
+        let slice = header.slice_seq_num;
+        let ch_seq = header.channel_frame_seq_num;
+        let gseq = header.global_frame_seq_num;
+        if let Some((cur_slice, next_ch)) = active_slice {
+            if slice != cur_slice {
+                return Err(ValidationError::ChannelOrdering(format!(
+                    "slice {cur_slice} ch_content did not reach END before slice {slice}"
+                )));
+            }
+            if ch_seq != next_ch {
+                return Err(ValidationError::Sequence(format!(
+                    "channel_frame_seq_num mismatch in slice {cur_slice}: expected {next_ch}, got {ch_seq}"
+                )));
+            }
+            if gseq != last_gseq + 1 {
+                return Err(ValidationError::Sequence(format!(
+                    "global_frame_seq_num gap in slice {cur_slice}: expected {}, got {gseq}",
+                    last_gseq + 1
+                )));
+            }
+        } else {
+            let Some(need) = next_needed else {
+                return Err(ValidationError::Sequence(format!(
+                    "unexpected content frame (slice {slice}) after selected slices completed"
+                )));
+            };
+            if slice < need {
+                self.commit_partial_identity(&header, prefix, &mut warnings);
+                self.check_backend_volume_seq(&header, &mut warnings);
+                return Ok(FrameDecision::PartialSkipped { header, warnings });
+            }
+            if slice > need {
+                return Err(ValidationError::Sequence(format!(
+                    "expected slice {need}, got slice {slice}"
+                )));
+            }
+            if ch_seq != 1 {
+                return Err(ValidationError::Sequence(format!(
+                    "selected slice {need} must start at channel_frame_seq_num=1, got {ch_seq}"
+                )));
+            }
+            if gseq <= last_gseq {
+                return Err(ValidationError::Sequence(format!(
+                    "global_frame_seq_num did not advance for slice {need}: got {gseq}, previous {last_gseq}"
+                )));
+            }
+        }
+
+        self.commit_partial_identity(&header, prefix, &mut warnings);
+        let p = self.partial.as_mut().expect("partial state present");
+        if header.is_end() {
+            p.active_slice = None;
+            p.remaining.remove_slice(slice);
+        } else {
+            p.active_slice = Some((slice, ch_seq + 1));
+        }
+        p.last_global_seq = gseq;
+        self.record_replay_hash(gseq, ReplayRecord::Hash(logical_hash));
+        self.next_global_seq = gseq + 1;
+        self.check_backend_volume_seq(&header, &mut warnings);
+        Ok(FrameDecision::Accepted {
+            header,
+            logical_hash,
+            is_replay: false,
+            signature_status,
+            warnings,
+        })
+    }
+
     fn advance_logical_frame(
         &mut self,
         header: &FrameHeader,
@@ -1106,5 +1434,91 @@ mod tests {
         };
         assert_eq!(sw2.len(), 1);
         assert!(sw2[0].contains("from 1 to 2"));
+    }
+
+    #[test]
+    fn partial_restore_validator_enforces_slice_order_replay_and_missing_at_end() {
+        let uid = [0x33u8; 32];
+        let mk_rec = |ch: ChannelType, slice: u64, gseq: u64, cseq: u64, vol: u64, flags: u64, body: &[u8]| {
+            let mut h = default_header_template(
+                PayloadKind::Pax, 4, "partial-test".to_owned(), uid, [0u8; 32], 1_718_400_000,
+            );
+            h.channel_type = ch;
+            h.slice_seq_num = slice;
+            h.global_frame_seq_num = gseq;
+            h.channel_frame_seq_num = cseq;
+            h.volume_seq_num = vol;
+            h.flags = flags;
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h, body, None).unwrap()
+        };
+        let full = vec![0x61u8; 3584];
+        let (f_cat, _, _) = mk_rec(ChannelType::Catalog, 0, 1, 1, 1, FLAG_END, b"/neotape-plan/1\0\n");
+        let (f_s1, _, _) = mk_rec(ChannelType::Content, 1, 2, 1, 1, FLAG_END, b"slice1");
+        let (s2_head, lh_s2_head, _) = mk_rec(ChannelType::Content, 2, 3, 1, 1, 0, &full);
+        let mut s2_head_v2 = s2_head.clone();
+        rebind_record_volume::<fn(&[u8; 32]) -> [u8; 72]>(&mut s2_head_v2, 2, &lh_s2_head, None)
+            .unwrap();
+        let (s2_tail, _, _) = mk_rec(ChannelType::Content, 2, 4, 2, 2, FLAG_END, b"slice2-tail");
+        let (f_s3, _, _) = mk_rec(ChannelType::Content, 3, 5, 1, 2, FLAG_END, b"slice3");
+        let mut h_end = default_header_template(
+            PayloadKind::Pax, 4, "partial-test".to_owned(), uid, [0u8; 32], 1_718_400_000,
+        );
+        h_end.channel_type = ChannelType::ArchiveEnd;
+        h_end.slice_seq_num = 0;
+        h_end.channel_frame_seq_num = 0;
+        h_end.global_frame_seq_num = 6;
+        h_end.volume_seq_num = 2;
+        h_end.flags = FLAG_END | FLAG_SIDEBAND;
+        h_end.sideband_data = ArchiveEndSideband {
+            total_slices: 3, total_content_bytes: 3611, archive_digest: [0x55; 32],
+        }.encode();
+        let (f_end, _, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h_end, &[], None).unwrap();
+
+        // 1. Wrong later slice first (slice 3 when expecting 2) fails WITHOUT locking identity.
+        let sel = SliceSelection::parse_spec("2").unwrap();
+        let mut v =
+            FrameValidator::new_partial(ValidationMode::Restore, SignaturePolicy::IntegrityOnly, sel)
+                .unwrap();
+        assert!(matches!(v.validate_record(&f_s3), Err(ValidationError::Sequence(_))));
+        assert!(!v.has_identity());
+        assert!(matches!(v.validate_record(&s2_tail), Err(ValidationError::Sequence(_))));
+        assert!(!v.has_identity());
+
+        // 2. Skip catalog and slice 1, accept slice 2 across volume replay, complete on END.
+        assert!(matches!(
+            v.validate_record(&f_cat).unwrap(),
+            FrameDecision::PartialSkipped { .. }
+        ));
+        assert!(matches!(
+            v.validate_record(&f_s1).unwrap(),
+            FrameDecision::PartialSkipped { .. }
+        ));
+        assert!(matches!(
+            v.validate_record(&s2_head).unwrap(),
+            FrameDecision::Accepted { is_replay: false, .. }
+        ));
+        v.begin_backend_volume();
+        assert!(matches!(
+            v.validate_record(&s2_head_v2).unwrap(),
+            FrameDecision::Accepted { is_replay: true, .. }
+        ));
+        assert!(matches!(
+            v.validate_record(&s2_tail).unwrap(),
+            FrameDecision::Accepted { is_replay: false, .. }
+        ));
+        assert!(v.partial_complete());
+
+        // 3. archive_end before requested slice 4 fails with clear Sequence error.
+        let sel_missing = SliceSelection::parse_spec("4").unwrap();
+        let mut vm = FrameValidator::new_partial(
+            ValidationMode::Restore,
+            SignaturePolicy::IntegrityOnly,
+            sel_missing,
+        )
+        .unwrap();
+        assert!(matches!(
+            vm.validate_record(&f_end),
+            Err(ValidationError::Sequence(msg)) if msg.contains("requested slice(s) 4")
+        ));
     }
 }

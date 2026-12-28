@@ -15,9 +15,13 @@ pub struct BuiltFrame {
     pub slice_seq_num: u64,
     pub channel_type: ChannelType,
     pub channel_frame_seq_num: u64,
+    pub payload_size: u32,
     pub content_bytes_before: u64,
     pub content_bytes_after: u64,
     pub archive_digest_before: Hash,
+    pub archive_digest_after: Hash,
+    /// Declared total slices on `ArchiveEnd` (0 on other channel types).
+    pub total_slices: u64,
 }
 
 /// Configuration for creating a [`FrameBuilder`].
@@ -230,9 +234,12 @@ impl FrameBuilder {
             slice_seq_num: 0,
             channel_type: ChannelType::ArchiveEnd,
             channel_frame_seq_num: 0,
+            payload_size: 0,
             content_bytes_before,
             content_bytes_after: content_bytes_before,
             archive_digest_before,
+            archive_digest_after: archive_digest_before,
+            total_slices: self.last_content_slice,
         })
     }
 
@@ -291,9 +298,12 @@ impl FrameBuilder {
             slice_seq_num,
             channel_type,
             channel_frame_seq_num: ch_seq,
+            payload_size: u32::try_from(payload_len).expect("payload fits in u32"),
             content_bytes_before,
             content_bytes_after: self.total_content_bytes,
             archive_digest_before,
+            archive_digest_after: self.archive_digest,
+            total_slices: 0,
         })
     }
 }

@@ -8,9 +8,11 @@ use std::process::ExitCode;
 use clap::{ArgAction, Parser};
 use neotape_cli::{
     CliError, CliProgressMode, CliShell, EXIT_ERROR, EXIT_OK, ExtractCliArgs,
-    handle_completions_if_requested, load_signature_policy, open_output_writer, run_cli,
+    handle_completions_if_requested, load_signature_policy, open_output_writer, parse_slices_arg,
+    parse_uid_hex_arg, run_cli,
 };
-use neotape_core::format::PayloadKind;
+use neotape_core::format::{ArchiveUid, PayloadKind};
+use neotape_core::protocol::SliceSelection;
 use neotape_media::socket::parse_endpoint;
 use neotape_pax::extract::{ExtractMode, PaxExtractor};
 use neotape_session::extractor::{ExtractorContentSink, ExtractorOptions, run_tcp_extractor};
@@ -74,6 +76,24 @@ struct Cli {
     /// Optional file to write verified leading `ch_catalog` bytes.
     #[arg(long, value_name = "FILE", help_heading = "Output Options")]
     catalog_output: Option<PathBuf>,
+
+    /// Restore only the selected 1-based content slices (for example `3` or `1,4,7-9`).
+    #[arg(
+        long,
+        value_name = "SPEC",
+        value_parser = parse_slices_arg,
+        help_heading = "Selection Options"
+    )]
+    slices: Option<SliceSelection>,
+
+    /// Pin extraction to a specific 32-byte `archive_uid` (64 lowercase hex characters).
+    #[arg(
+        long,
+        value_name = "HEX64",
+        value_parser = parse_uid_hex_arg,
+        help_heading = "Selection Options"
+    )]
+    archive_uid: Option<ArchiveUid>,
 
     #[command(flatten)]
     extract_opts: ExtractCliArgs,
@@ -157,6 +177,8 @@ fn run_extract_dir(
         listen_display: cli.listen,
         sig_policy,
         require_payload_kind: Some(PayloadKind::Pax),
+        archive_uid: cli.archive_uid,
+        slice_selection: cli.slices.clone(),
         salvage: cli.salvage,
         progress_mode: cli.progress.into(),
         stdout_streams_text: false,
@@ -170,14 +192,20 @@ fn run_extract_dir(
             return Err(CliError::runtime(e.to_string()));
         }
     };
+    let clean_finish = summary.reached_archive_end || summary.partial_complete;
     let ext_sum = sink
         .0
-        .finish(!summary.reached_archive_end || cli.salvage)
+        .finish(!clean_finish || cli.salvage)
         .map_err(|e| CliError::runtime(e.to_string()))?;
-    let prefix = if summary.reached_archive_end {
-        "restore finished at archive_end"
+    let prefix = if summary.partial_complete {
+        format!(
+            "partial restore finished for slice(s) {} (per-frame integrity verified; whole-archive archive_digest not checked)",
+            cli.slices.as_ref().expect("partial_complete implies slices")
+        )
+    } else if summary.reached_archive_end {
+        "restore finished at archive_end".to_owned()
     } else {
-        "salvage stopped before archive_end"
+        "salvage stopped before completion".to_owned()
     };
     write_diagnostic(&format!(
         "neotape-extractor: {prefix}: processed_frames={} entries={} bytes={} warnings={} skipped={} errors={}",
@@ -204,6 +232,11 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             "extraction policy options require --extract-dir",
         ));
     }
+    if cli.slices.is_some() && cli.catalog_output.is_some() {
+        return Err(CliError::usage(
+            "--catalog-output cannot be combined with --slices (use neotape-catalog instead)",
+        ));
+    }
 
     if let Some(target_dir) = cli.extract_dir.clone() {
         return run_extract_dir(cli, &target_dir, listen_addr, sig_policy);
@@ -222,11 +255,14 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         .output
         .as_deref()
         .is_none_or(|p| p.as_os_str() == "-");
+    let slices_display = cli.slices.as_ref().map(ToString::to_string);
     let opts = ExtractorOptions {
         listen_address: listen_addr,
         listen_display: cli.listen,
         sig_policy,
         require_payload_kind: None,
+        archive_uid: cli.archive_uid,
+        slice_selection: cli.slices,
         salvage: cli.salvage,
         progress_mode: cli.progress.into(),
         stdout_streams_text,
@@ -236,14 +272,20 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     let summary = run_tcp_extractor(opts, &mut output, catalog_output)
         .map_err(|e| CliError::runtime(e.to_string()))?;
 
-    if summary.reached_archive_end {
+    if summary.partial_complete {
+        write_diagnostic(&format!(
+            "neotape-extractor: partial restore finished for slice(s) {} (per-frame integrity verified; whole-archive archive_digest not checked): processed_frames={}",
+            slices_display.as_deref().unwrap_or(""),
+            summary.processed_frames
+        ));
+    } else if summary.reached_archive_end {
         write_diagnostic(&format!(
             "neotape-extractor: restore finished at archive_end: processed_frames={}",
             summary.processed_frames
         ));
     } else {
         write_diagnostic(&format!(
-            "neotape-extractor: salvage stopped before archive_end: processed_frames={}",
+            "neotape-extractor: salvage stopped before completion: processed_frames={}",
             summary.processed_frames
         ));
     }

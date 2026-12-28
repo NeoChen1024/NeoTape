@@ -48,9 +48,9 @@ shell path completion works directly:
 - `--spool <DIR>`: Spool directory holding numbered `NT<file-num>.NTS` files.
 - `--null`: Discard frames after validation (`neotape-write` only).
 
-Multi-volume tools (`neotape-catalog` and `neotape-scan --resume-output`)
-accept repeatable `--tape` and `--spool` flags and read them in exact command-line
-order.
+Multi-volume tools (`neotape-catalog` and `neotape-scan` with `--resume-output`
+or `--summary-output`) accept repeatable `--tape` and `--spool` flags and read
+them in exact command-line order.
 
 Socket endpoints use URI syntax:
 
@@ -131,6 +131,8 @@ neotape-write --connect tcp://tapehost:9000 --null --max-volume-bytes 1T
   stream as a leading `ch_catalog` tape file ahead of slice 1 (default
   `leading`; requires `--plan`).
 - `--resume-file <FILE>`: create or continue a resume log (requires `--plan`).
+- `--summary-output <FILE>`: write a `neotape-summary/1` JSON report atomically
+  after `archive_end` commits (rejects `-`).
 - `--strict`: abort on any source open, read, size, or BLAKE3 mismatch
   (requires `--plan`).
 - `-C, --directory <DIR>`, `-x, --one-file-system`, `-j, --io-threads <N>`.
@@ -297,6 +299,8 @@ Options:
 - `--archive-uid <HEX64>` | `--uid-salt <STR>`.
 - `--base-archive-uid <HEX64>`: optional parent `archive_uid` (default all-zero
   standalone).
+- `--summary-output <FILE>`: write a `neotape-summary/1` JSON report atomically
+  after `archive_end` commits (rejects `-`).
 - `--replay-window <N>` (`1..=1024`, default `256`).
 - `-k, --sign-key <FILE.sec>`, `--sign-passphrase-file <FILE>`, `--debug`.
 
@@ -413,7 +417,11 @@ neotape-read --spool ./in --connect unix:///tmp/extractor.sock
   `<DIR>` via `openat` + `O_NOFOLLOW` containment (rejects `payload_raw`).
 - `--catalog-output <FILE>`: write leading `ch_catalog` payload bytes to a
   file (omitting damaged frames with a warning under the Advisory Catalog
-  Exception).
+  Exception; incompatible with `--slices`).
+- `--slices <SPEC>`: restore only the specified 1-based slice numbers or ranges
+  (for example `3`, `2,5-7`, or `1,4-6`; incompatible with `--catalog-output`).
+- `--archive-uid <HEX64>`: restore only the archive matching this 32-byte UID
+  (useful on multi-archive media).
 - `-k, --verify-key <FILE.pub>` (repeatable), `--require-signed`.
 - `--salvage`: skip invalid records and relax sequence checks (output is
   reported as not fully verified). If `archive_end` is missing or damaged, send
@@ -462,10 +470,20 @@ with status `1` after finalizing directories.
   regular files (`GNU.sparse` 1.0 entries always extract sparsely).
 - `--require-empty`: fail immediately if the target directory is not empty.
 
-If a wrong volume is loaded mid-restore (after at least one prior volume was
-accepted and before the new reader connection mutates validator state),
-`neotape-extractor` rejects only that reader connection with a warning and
-keeps listening for the correct volume.
+If a wrong volume connects before the connection mutates validator state,
+`neotape-extractor` rejects only that reader connection and keeps listening. This
+recovery applies after a prior volume, or on volume 1 in `--slices` mode.
+
+When `--slices` or `--archive-uid` is set, `neotape-extractor` sends a
+`select_slices` (`0x08`) request to `neotape-read` on each volume connection.
+`neotape-read` skips BOT files, foreign archives, `ch_catalog`, and unselected
+slices with forward tape-file jumps (`MTFSF` or spool index skips). Partial
+restore verifies per-frame hashes, signatures, constant identity fields, and
+intra-slice frame order, but skips whole-archive `archive_digest` validation.
+For `payload_pax` partial restores, `neotape-extractor` appends a 1024-byte
+zero end-of-archive marker so isolated slices unpack cleanly in native and
+external `tar` tools. `--salvage --slices <SPEC>` recovers damaged selected
+slices while skipping unselected slices.
 
 ### `neotape-read` Options
 
@@ -474,6 +492,9 @@ keeps listening for the correct volume.
 - `--eject`: rewind and eject the tape cartridge (`MTOFFL`) after reading the
   volume (`--tape` only; exits with status `4` if eject fails).
 - `--debug`.
+
+`neotape-read` follows `select_slices` requests sent by `neotape-extractor`
+automatically and needs no separate slice or archive-UID flags.
 
 ## Inspect (`neotape-inspect`)
 
@@ -508,20 +529,41 @@ Options:
 neotape-scan --spool ./out
 neotape-scan --tape /dev/nst0 -v
 neotape-scan --spool ./vol1 --spool ./vol2 --resume-output rebuilt.resume
+neotape-scan --spool ./vol1 --spool ./vol2 --summary-output archive.summary.json
 ```
 
 Reads only the first NeoTape frame of each tape file, deduplicates archives by
 `archive_uid`, and prints each discovered archive identity. With `-v`, also
-prints every tape file's first frame. With `--resume-output`, scans all records
-from global frame 1 across the ordered volumes to reconstruct a `.resume` file;
-`-vv` also prints every validated frame.
+prints every tape file's first frame. With `--resume-output` or
+`--summary-output`, scans all records from global frame 1 across ordered
+volumes; `-vv` also prints every validated frame.
 
 Options:
 - `--tape <DEV>` / `--spool <DIR>` (at least one required; multiple volumes
-  require `--resume-output`).
-- `--resume-output <FILE>`.
-- `-v, --verbose` (repeatable: `-v` per-tapefile, `-vv` per-frame in
-  `--resume-output`).
+  require `--resume-output` or `--summary-output`).
+- `--resume-output <FILE>` (rejects `-`).
+- `--summary-output <FILE>`: write a `neotape-summary/1` JSON report for a
+  single complete archive (rejects `-`).
+- `-v, --verbose` (repeatable: `-v` per-tapefile, `-vv` per-frame in full-scan
+  mode).
+
+## Off-Media Summary Report (`neotape-summary/1`)
+
+`neotape-archiver`, `neotape-raw-store`, and `neotape-scan` write an off-media
+JSON summary report when `--summary-output <FILE>` is passed. The tool publishes
+the report atomically after `archive_end` commits (or is validated on media).
+Top-level fields are `format` (`neotape-summary/1`), `source`,
+`partial_history`, `archive`, `volumes`, `catalog`, `slices`, and `archive_end`.
+
+Each entry in `slices` maps one 1-based `slice_seq` to its `start_volume_seq`,
+`end_volume_seq`, `start_archive_file_offset`, `start_media_file_num`,
+`start_global_seq`, `end_global_seq`, logical `frames`, and `payload_bytes`.
+`neotape-scan` populates exact physical `start_media_file_num` values from the
+scanned volumes, while producers leave `start_media_file_num` as `null`. If a resumed `neotape-archiver` writes a summary report, it sets
+`partial_history: true`. It reconstructs pre-resume slices from the resume file
+and leaves unknown pre-resume offsets as `null`. Run `neotape-scan
+--summary-output` across all volumes to obtain complete physical placement
+offsets.
 
 ## Raw Tape Dump (`neotape-dump`)
 
