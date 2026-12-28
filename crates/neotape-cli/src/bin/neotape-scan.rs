@@ -441,6 +441,7 @@ fn scan_for_resume(
         .map_err(|e| CliError::runtime(e.to_string()))?;
     let mut state = ResumeScanState::new();
     for source in sources {
+        validator.begin_backend_volume();
         scan_volume_for_resume(source, &mut validator, &mut state, acc, verbose, counters)?;
     }
     Ok(state)

@@ -171,6 +171,13 @@ neotape-write --connect tcp://tapehost:9000 --null --max-volume-bytes 1T
   authenticated `archive_uid`, and require valid signatures on every frame.
 - `--debug`.
 
+On `--tape`, `neotape-write` runs a read-only SCSI `SG_IO` query before
+writing to log the drive's current hardware compression and encryption state.
+The query does not modify drive settings and never fails the write if
+unavailable (Linux `st` devices require `CAP_SYS_RAWIO` for `SG_IO`). If
+hardware encryption is active and `--recovery-bundle` is set, `neotape-write`
+notes that the BOT bundle will also be encrypted on tape.
+
 On `--tape`, `--recovery-bundle` writes the tar using its own record size, pads
 the final record, writes a filemark, and then writes NeoTape records at the
 archive's block size. On `--spool`, the writer copies the tar to
@@ -482,8 +489,10 @@ conformance rules from [04-validation.md](../spec/04-validation.md). By
 default, `neotape-inspect` prints the archive summary with human-readable sizes
 and allows inline stderr progress on a terminal. Pass `--no-summary` to print
 the per-frame table. Skips non-NeoTape prefix records (such as a BOT recovery
-bundle) without reporting an error. Emits a prominent stderr warning on
-non-zero `base_archive_uid`.
+bundle) without reporting an error. Advisory warnings appear on stderr, in the
+summary, and in the JSON `warnings` array without failing compliance. Examples
+include intra-volume `volume_seq_num` changes, non-zero `base_archive_uid`, and
+unauthenticated unsigned frames.
 
 Options:
 - `--tape <DEV>` | `--spool <DIR>` (exactly one required).

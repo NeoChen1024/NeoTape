@@ -14,6 +14,7 @@ use neotape_cli::{
 use neotape_core::signature::{TrustedKeyRing, load_signify_public_key};
 use neotape_core::validate::SignaturePolicy;
 use neotape_media::null::NullDevice;
+use neotape_media::scsi::DriveHardwareStatus;
 use neotape_media::socket::{SocketStream, parse_endpoint};
 use neotape_media::spool::SpoolWriter;
 use neotape_media::tape::{LinuxTapeDevice, MediaDevice, MediaTarget};
@@ -322,6 +323,53 @@ fn open_target_device(
     }
 }
 
+fn format_tape_hardware_notices(
+    hw: DriveHardwareStatus,
+    has_recovery_bundle: bool,
+    debug: bool,
+) -> Vec<String> {
+    match hw {
+        DriveHardwareStatus::Queried {
+            compression,
+            encryption,
+        } => {
+            let mut out = vec![format!(
+                "neotape-write: tape drive status: compression={compression} encryption={encryption}"
+            )];
+            if hw.is_write_encryption_active() && has_recovery_bundle {
+                out.push(
+                    "neotape-write: notice: drive hardware encryption is active; the BOT recovery bundle will also be encrypted on tape (store encryption keys and unencrypted recovery tooling off tape)"
+                        .to_owned(),
+                );
+            }
+            out
+        }
+        DriveHardwareStatus::PermissionDenied => vec![
+            "neotape-write: tape drive hardware status unavailable (SG_IO requires CAP_SYS_RAWIO)"
+                .to_owned(),
+        ],
+        DriveHardwareStatus::Unsupported => {
+            if debug {
+                vec![
+                    "neotape-write: tape drive hardware status unavailable (SG_IO unsupported on device)"
+                        .to_owned(),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn log_tape_hardware_status(dev: &dyn MediaDevice, has_recovery_bundle: bool, debug: bool) {
+    let Some(hw) = dev.hardware_status() else {
+        return;
+    };
+    for msg in format_tape_hardware_notices(hw, has_recovery_bundle, debug) {
+        write_diagnostic(&msg);
+    }
+}
+
 fn prepare_target_sink(
     target: &MediaTarget,
     cli: &Cli,
@@ -364,6 +412,7 @@ fn prepare_target_sink(
 
     match target {
         MediaTarget::Tape(_) => {
+            log_tape_hardware_status(&*device, cli.recovery_bundle.is_some(), cli.debug);
             if let Some(ref bundle) = cli.recovery_bundle {
                 let kib = cli
                     .recovery_bundle_block_size
@@ -693,5 +742,60 @@ mod tests {
         assert_eq!(run_mock_write(None, true), (4, true));
         assert_eq!(run_mock_write(Some(1), false), (3, true));
         assert_eq!(run_mock_write(Some(1), true), (7, true));
+    }
+
+    #[test]
+    fn tape_hardware_status_notices_cover_queried_encryption_bundle_eperm_and_unsupported() {
+        use neotape_media::scsi::{
+            CompressionStatus, DecryptionMode, EncryptionMode, EncryptionStatus,
+        };
+
+        let comp_on_enc_off = DriveHardwareStatus::Queried {
+            compression: CompressionStatus::Enabled {
+                algorithm: Some(0x01),
+                capable: Some(true),
+            },
+            encryption: EncryptionStatus::Reported {
+                encryption_mode: EncryptionMode::Disabled,
+                decryption_mode: DecryptionMode::Disabled,
+                algorithm_index: 0,
+                key_instance_counter: 0,
+            },
+        };
+        let notices_plain = format_tape_hardware_notices(comp_on_enc_off, true, false);
+        assert_eq!(notices_plain.len(), 1);
+        assert!(notices_plain[0].contains("compression=enabled (alg=0x01) encryption=disabled"));
+
+        let enc_active = DriveHardwareStatus::Queried {
+            compression: CompressionStatus::Disabled {
+                capable: Some(true),
+            },
+            encryption: EncryptionStatus::Reported {
+                encryption_mode: EncryptionMode::Encrypt,
+                decryption_mode: DecryptionMode::Mixed,
+                algorithm_index: 0x01,
+                key_instance_counter: 4,
+            },
+        };
+        let notices_enc_no_bundle = format_tape_hardware_notices(enc_active, false, false);
+        assert_eq!(notices_enc_no_bundle.len(), 1);
+        assert!(notices_enc_no_bundle[0].contains("encryption=encrypt (alg_idx=0x01, key_instance=4, decrypt=mixed)"));
+
+        let notices_enc_bundle = format_tape_hardware_notices(enc_active, true, false);
+        assert_eq!(notices_enc_bundle.len(), 2);
+        assert!(notices_enc_bundle[1].contains("BOT recovery bundle will also be encrypted"));
+
+        let denied = format_tape_hardware_notices(DriveHardwareStatus::PermissionDenied, false, false);
+        assert_eq!(denied.len(), 1);
+        assert!(denied[0].contains("CAP_SYS_RAWIO"));
+
+        assert_eq!(
+            format_tape_hardware_notices(DriveHardwareStatus::Unsupported, false, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            format_tape_hardware_notices(DriveHardwareStatus::Unsupported, false, true).len(),
+            1
+        );
     }
 }

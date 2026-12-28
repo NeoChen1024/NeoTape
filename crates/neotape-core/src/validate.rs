@@ -156,6 +156,7 @@ pub struct FrameValidator {
 
     replay_window: VecDeque<(u64, ReplayRecord)>,
     active_replay: Option<ActiveReplay>,
+    current_backend_volume_seq: Option<u64>,
     salvage_archive_uid: Option<[u8; 32]>,
     salvage_max_global_seq: u64,
 }
@@ -188,6 +189,7 @@ impl FrameValidator {
                 usize::try_from(MAX_REPLAY_WINDOW).expect("1024 fits in usize"),
             ),
             active_replay: None,
+            current_backend_volume_seq: None,
             salvage_archive_uid: None,
             salvage_max_global_seq: 0,
         })
@@ -254,6 +256,30 @@ impl FrameValidator {
         self.active_replay = None;
     }
 
+    /// Mark the start of a new physical or spool backend volume.
+    ///
+    /// Within one backend volume, all frames of an archive SHOULD share one
+    /// `volume_seq_num` (`docs/spec/05-volume-layout.md`). Multi-volume readers call this
+    /// at each volume boundary so expected cross-volume `volume_seq_num` increments do not
+    /// trigger intra-volume warnings.
+    pub fn begin_backend_volume(&mut self) {
+        self.current_backend_volume_seq = None;
+    }
+
+    fn check_backend_volume_seq(&mut self, header: &FrameHeader, warnings: &mut Vec<String>) {
+        if let Some(prev) = self.current_backend_volume_seq {
+            if prev != header.volume_seq_num {
+                warnings.push(format!(
+                    "volume_seq_num changed within backend volume from {prev} to {} at global_seq={}",
+                    header.volume_seq_num, header.global_frame_seq_num
+                ));
+                self.current_backend_volume_seq = Some(header.volume_seq_num);
+            }
+        } else {
+            self.current_backend_volume_seq = Some(header.volume_seq_num);
+        }
+    }
+
     /// Confirm that any active `ch_catalog` stream or `ch_content` slice reached `END = 1`.
     pub fn check_current_stream_complete(&self) -> Result<(), ValidationError> {
         match self.phase {
@@ -279,6 +305,7 @@ impl FrameValidator {
         self.had_advisory_catalog_failure = false;
         self.replay_window.clear();
         self.active_replay = None;
+        self.current_backend_volume_seq = None;
         self.origin = StreamOrigin::FromStart;
     }
 
@@ -386,14 +413,23 @@ impl FrameValidator {
         self.check_or_init_identity(&header, prefix, &mut warnings)?;
 
         // Step 4: Replay detection and suppression.
-        if let Some(is_replay_decision) =
+        if let Some(mut decision) =
             self.check_replay(&header, logical_hash, signature_status, &mut warnings)?
         {
-            return Ok(is_replay_decision);
+            if let FrameDecision::Accepted {
+                header: ref accepted_hdr,
+                warnings: ref mut accepted_warnings,
+                ..
+            } = decision
+            {
+                self.check_backend_volume_seq(accepted_hdr, accepted_warnings);
+            }
+            return Ok(decision);
         }
 
         // Step 5: Logical sequence, stream ordering, and archive_end checks.
         self.advance_logical_frame(&header, logical_hash, &mut warnings)?;
+        self.check_backend_volume_seq(&header, &mut warnings);
 
         Ok(FrameDecision::Accepted {
             header,
@@ -483,6 +519,7 @@ impl FrameValidator {
 
         // Suppress already-emitted frames (replays across volume boundaries) so salvage
         // never duplicates payload bytes (`04-validation.md#replayed-records`).
+        self.check_backend_volume_seq(&header, &mut warnings);
         if header.global_frame_seq_num <= self.salvage_max_global_seq {
             return FrameDecision::Accepted {
                 header,
@@ -959,5 +996,115 @@ impl FrameValidator {
         self.record_replay_hash(header.global_frame_seq_num, ReplayRecord::Hash(logical_hash));
         self.next_global_seq += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{
+        FLAG_END, FLAG_SIDEBAND, PayloadKind, build_record, default_header_template,
+        rebind_record_volume,
+    };
+
+    fn make_archive_records(uid_byte: u8, vol1: u64, vol2: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let uid = [uid_byte; 32];
+        let mut h1 = default_header_template(
+            PayloadKind::Raw,
+            4,
+            "vol-warn".to_owned(),
+            uid,
+            [0u8; 32],
+            1_718_400_000,
+        );
+        h1.slice_seq_num = 1;
+        h1.global_frame_seq_num = 1;
+        h1.channel_frame_seq_num = 1;
+        h1.volume_seq_num = vol1;
+        let full_payload = vec![0x41u8; h1.max_payload_size()];
+        let (f1, lh1, _) =
+            build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h1, &full_payload, None).unwrap();
+
+        let mut h2 = h1.clone();
+        h2.global_frame_seq_num = 2;
+        h2.channel_frame_seq_num = 2;
+        h2.volume_seq_num = vol2;
+        h2.flags = FLAG_END;
+        let (f2, lh2, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h2, b"part-two", None).unwrap();
+
+        let mut f1_replay_v2 = f1.clone();
+        rebind_record_volume::<fn(&[u8; 32]) -> [u8; 72]>(&mut f1_replay_v2, vol2, &lh1, None)
+            .unwrap();
+
+        let c1 = chain_archive_digest_step(&[0u8; 32], &lh1);
+        let c2 = chain_archive_digest_step(&c1, &lh2);
+        let mut h3 = h2;
+        h3.channel_type = ChannelType::ArchiveEnd;
+        h3.slice_seq_num = 0;
+        h3.global_frame_seq_num = 3;
+        h3.channel_frame_seq_num = 0;
+        h3.flags = FLAG_END | FLAG_SIDEBAND;
+        h3.sideband_data = ArchiveEndSideband {
+            total_slices: 1,
+            total_content_bytes: u64::try_from(full_payload.len()).unwrap() + 8,
+            archive_digest: c2,
+        }
+        .encode();
+        let (f3, _, _) = build_record::<fn(&[u8; 32]) -> [u8; 72]>(&h3, &[], None).unwrap();
+        (f1, f1_replay_v2, f2, f3)
+    }
+
+    #[test]
+    fn intra_volume_seq_change_warns_once_and_resets_across_volumes_and_archives() {
+        let (f1, f1_rep_v2, f2_v2, f3_v2) = make_archive_records(0x11, 1, 2);
+
+        // 1. Inside one backend volume: 1 -> 2 warns once; staying at 2 does not repeat.
+        let mut v = FrameValidator::new(ValidationMode::Normal, SignaturePolicy::IntegrityOnly).unwrap();
+        let FrameDecision::Accepted { warnings: w1, .. } = v.validate_record(&f1).unwrap() else {
+            panic!("expected accepted");
+        };
+        assert_eq!(w1, Vec::<String>::new());
+        let FrameDecision::Accepted { warnings: w2, .. } = v.validate_record(&f2_v2).unwrap() else {
+            panic!("expected accepted");
+        };
+        assert_eq!(w2.len(), 1);
+        assert!(w2[0].contains("from 1 to 2 at global_seq=2"));
+        let FrameDecision::Accepted { warnings: w3, .. } = v.validate_record(&f3_v2).unwrap() else {
+            panic!("expected accepted");
+        };
+        assert!(w3.is_empty(), "staying on vol=2 must not repeat warning: {w3:?}");
+
+        // Second archive on the same volume with a different initial volume_seq_num must not warn.
+        let (a2_f1, _, _, _) = make_archive_records(0x22, 5, 5);
+        let FrameDecision::Accepted { warnings: wa2, .. } = v.validate_record(&a2_f1).unwrap() else {
+            panic!("expected accepted");
+        };
+        assert!(wa2.is_empty(), "new archive on same volume must reset tracked vol: {wa2:?}");
+
+        // 2. Across separate backend volumes (begin_backend_volume): replay + next frame on vol=2 do not warn.
+        let mut mv = FrameValidator::new(ValidationMode::Restore, SignaturePolicy::IntegrityOnly).unwrap();
+        mv.validate_record(&f1).unwrap();
+        mv.begin_backend_volume();
+        let FrameDecision::Accepted { is_replay, warnings: wr, .. } = mv.validate_record(&f1_rep_v2).unwrap() else {
+            panic!("expected accepted replay");
+        };
+        assert!(is_replay);
+        assert!(wr.is_empty(), "cross-volume replay must not warn: {wr:?}");
+        let FrameDecision::Accepted { warnings: wn, .. } = mv.validate_record(&f2_v2).unwrap() else {
+            panic!("expected accepted");
+        };
+        assert_eq!(wn, Vec::<String>::new());
+
+        // 3. Salvage mode warns on intra-volume jump and resets on begin_backend_volume().
+        let mut sv = FrameValidator::new(ValidationMode::Salvage, SignaturePolicy::IntegrityOnly).unwrap();
+        let FrameDecision::Accepted { warnings: sw1, .. } = sv.validate_record(&f1).unwrap() else {
+            panic!("expected accepted");
+        };
+        assert_eq!(sw1, Vec::<String>::new());
+        let FrameDecision::Accepted { warnings: sw2, .. } = sv.validate_record(&f2_v2).unwrap() else {
+            panic!("expected accepted");
+        };
+        assert_eq!(sw2.len(), 1);
+        assert!(sw2[0].contains("from 1 to 2"));
     }
 }

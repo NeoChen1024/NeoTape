@@ -134,6 +134,22 @@ impl CatalogReader {
         }
     }
 
+    fn advance_to_next_volume(&mut self) -> Result<(), CatalogError> {
+        if self.state == CatalogState::BeforeFirstFrame {
+            return Err(CatalogError::Stream("no NeoTape frame found".to_owned()));
+        }
+        if self.volume_index + 1 >= self.volume_count {
+            return Err(CatalogError::Stream(
+                "catalog ends before its END frame; pass subsequent volumes in order".to_owned(),
+            ));
+        }
+        self.volume_index += 1;
+        self.reader = (self.open_volume)(self.volume_index)?;
+        self.validator.begin_backend_volume();
+        self.saw_frame_on_volume = false;
+        Ok(())
+    }
+
     fn load_next_frame(&mut self) -> Result<(), CatalogError> {
         let mut saw_filemark_after_frame = false;
         loop {
@@ -144,18 +160,7 @@ impl CatalogReader {
                     }
                 }
                 RecordEvent::End => {
-                    if self.state == CatalogState::BeforeFirstFrame {
-                        return Err(CatalogError::Stream("no NeoTape frame found".to_owned()));
-                    }
-                    if self.volume_index + 1 >= self.volume_count {
-                        return Err(CatalogError::Stream(
-                            "catalog ends before its END frame; pass subsequent volumes in order"
-                                .to_owned(),
-                        ));
-                    }
-                    self.volume_index += 1;
-                    self.reader = (self.open_volume)(self.volume_index)?;
-                    self.saw_frame_on_volume = false;
+                    self.advance_to_next_volume()?;
                     saw_filemark_after_frame = false;
                 }
                 RecordEvent::Record { data, .. } => {

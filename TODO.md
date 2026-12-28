@@ -5,19 +5,6 @@ implemented. Normative format and protocol rules remain in
 [docs/spec/](docs/spec/); long-term format extension ideas live in
 [docs/spec/11-future-extensions.md](docs/spec/11-future-extensions.md).
 
-## Near-Term Implementation & Verification
-
-- [ ] **Intra-volume `volume_seq_num` change warning**
-  Implement the advisory check from
-  [docs/spec/05-volume-layout.md](docs/spec/05-volume-layout.md) in
-  `neotape-inspect` (and `FrameValidator` if appropriate) to warn when
-  `volume_seq_num` changes unexpectedly inside one physical or spool volume.
-- [ ] **Optional tape drive hardware compression/encryption status notice**
-  Before `neotape-write` writes to a `--tape` target, optionally query and log
-  the drive's current hardware compression and encryption state (read-only
-  sanity check, without modifying drive settings; see
-  [docs/spec/08-security.md](docs/spec/08-security.md)).
-
 ## Workflow & Tooling Extensions
 
 - [ ] **Off-Media Archive Summary Report**

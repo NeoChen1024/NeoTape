@@ -200,14 +200,10 @@ fn format_table_size(bytes: u64, raw_bytes: bool) -> String {
 }
 
 fn print_summary(
-    stats: &InspectStats,
-    last_header: Option<&FrameHeader>,
-    end_summary: Option<ArchiveEndSideband>,
-    starts_at_one: bool,
-    saw_archive_end: bool,
-    issues: &[String],
+    session: &InspectSession,
     raw_bytes: bool,
 ) {
+    let stats = &session.stats;
     println!("\nSummary:");
     println!("  Total frames:      {}", stats.total_frames);
     println!("  Content frames:    {}", stats.content_frames);
@@ -221,7 +217,7 @@ fn print_summary(
     println!("  Signatures valid:  {}", stats.signatures_verified);
     println!("  Signature errors:  {}", stats.signature_errors);
 
-    if let Some(hdr) = last_header {
+    if let Some(ref hdr) = session.last_header {
         println!("  Archive UID:       {}", hex_encode(&hdr.archive_uid));
         if hdr.has_base_archive() {
             println!(
@@ -247,7 +243,7 @@ fn print_summary(
         "  Total payload:     {}",
         format_summary_size(stats.total_payload_bytes, raw_bytes)
     );
-    if let Some(end) = end_summary {
+    if let Some(end) = session.end_summary {
         println!("  End total slices:  {}", end.total_slices);
         println!(
             "  End content size:  {}",
@@ -256,22 +252,33 @@ fn print_summary(
         println!("  Archive digest:    {}", hex_encode(&end.archive_digest));
     }
     println!("  Replayed frames:   {}", stats.replayed_frames);
-    let completeness = if starts_at_one && saw_archive_end && issues.is_empty() {
-        "verified"
-    } else {
-        "unverified (observed records only)"
-    };
+    let completeness =
+        if session.starts_at_one && session.saw_archive_end && session.issues.is_empty() {
+            "verified"
+        } else {
+            "unverified (observed records only)"
+        };
     println!("  Archive completeness: {completeness}");
 
-    if issues.is_empty() {
+    if !session.warnings.is_empty() {
+        println!(
+            "\nWarnings ({}):",
+            session.warnings.len(),
+        );
+        for warning in &session.warnings {
+            println!("  - {warning}");
+        }
+    }
+
+    if session.issues.is_empty() {
         println!("\nCompliance: PASS");
     } else {
         println!(
             "\nCompliance: FAIL ({} issue{})",
-            issues.len(),
-            if issues.len() == 1 { "" } else { "s" }
+            session.issues.len(),
+            if session.issues.len() == 1 { "" } else { "s" }
         );
-        for issue in issues {
+        for issue in &session.issues {
             println!("  - {issue}");
         }
     }
@@ -395,6 +402,21 @@ fn print_json_report(source_label: &str, session: &InspectSession, include_frame
         println!("  \"archive_end\": null,");
     }
 
+    if session.warnings.is_empty() {
+        println!("  \"warnings\": [],");
+    } else {
+        println!("  \"warnings\": [");
+        for (idx, warning) in session.warnings.iter().enumerate() {
+            let comma = if idx + 1 < session.warnings.len() {
+                ","
+            } else {
+                ""
+            };
+            println!("    {}{comma}", json_quote_str(warning));
+        }
+        println!("  ],");
+    }
+
     let issues_comma = if include_frames { "," } else { "" };
     if session.issues.is_empty() {
         println!("  \"issues\": []{issues_comma}");
@@ -427,6 +449,7 @@ struct InspectSession {
     saw_archive_end: bool,
     last_header: Option<FrameHeader>,
     end_summary: Option<ArchiveEndSideband>,
+    warnings: Vec<String>,
     issues: Vec<String>,
     json_frames: Vec<JsonFrameRow>,
 }
@@ -443,9 +466,15 @@ impl InspectSession {
             saw_archive_end: false,
             last_header: None,
             end_summary: None,
+            warnings: Vec::new(),
             issues: Vec::new(),
             json_frames: Vec::new(),
         }
+    }
+
+    fn record_warning(&mut self, msg: String) {
+        write_diagnostic(&format!("neotape-inspect: warning: {msg}"));
+        self.warnings.push(msg);
     }
 
     fn validate_and_tally(&mut self, frame_num: u64, data: &[u8], header: &FrameHeader) {
@@ -459,7 +488,7 @@ impl InspectSession {
                 ..
             }) => {
                 for w in warnings {
-                    write_diagnostic(&format!("neotape-inspect: warning: {w}"));
+                    self.record_warning(w);
                 }
                 if is_replay {
                     self.stats.replayed_frames += 1;
@@ -472,8 +501,9 @@ impl InspectSession {
                             && !self.sig_policy.requires_signed()
                             && self.stats.unsigned_frames == 1
                         {
-                            write_diagnostic(
-                                "neotape-inspect: warning: unsigned frame accepted because --require-signed is not set; pass --require-signed to require authentication",
+                            self.record_warning(
+                                "unsigned frame accepted because --require-signed is not set; pass --require-signed to require authentication"
+                                    .to_owned(),
                             );
                         }
                     }
@@ -757,9 +787,12 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         spool_total_bytes(std::slice::from_ref(&source))
     };
     let is_tape = matches!(source, MediaSource::Tape(_));
-    let mut reader = RecordReader::open(&source)
+    let (mut reader, open_warnings) = RecordReader::open_with_warnings(&source)
         .map_err(|e| CliError::runtime(format_media_error_with_hint(&e, is_tape)))?;
     let mut session = InspectSession::new(sig_policy, cli.debug, output_mode);
+    for w in open_warnings {
+        session.record_warning(w);
+    }
 
     let counters = Arc::new(TransferCounters::default());
     let mut progress =
@@ -795,15 +828,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         } else {
             println!("Source: {}", source.display_label());
         }
-        print_summary(
-            &session.stats,
-            session.last_header.as_ref(),
-            session.end_summary,
-            session.starts_at_one,
-            session.saw_archive_end,
-            &session.issues,
-            cli.bytes,
-        );
+        print_summary(&session, cli.bytes);
     }
 
     Ok(if session.issues.is_empty() {

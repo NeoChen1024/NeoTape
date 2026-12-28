@@ -16,6 +16,7 @@ use crate::ioctl::{
     MTBSF, MTBSR, MTEOM, MTFSF, MTFSR, MTOFFL, MTREW, MTSETBLK, MTWEOF, TapeStatus, clear_nonblock,
     mt_iocget, mt_ioctop,
 };
+use crate::scsi::{DriveHardwareStatus, query_tape_hardware_status};
 use crate::spool::SpoolReader;
 
 const OFF_CHANNEL_TYPE: usize = 176;
@@ -143,6 +144,10 @@ pub trait MediaDevice: Send + Debug {
             "eject",
             io::Error::from_raw_os_error(libc::ENOTTY),
         ))
+    }
+    /// Best-effort read-only query of tape drive hardware compression and encryption state.
+    fn hardware_status(&self) -> Option<DriveHardwareStatus> {
+        None
     }
 }
 
@@ -480,6 +485,10 @@ impl MediaDevice for LinuxTapeDevice {
 
     fn eject(&mut self) -> Result<(), MediaError> {
         self.0.eject()
+    }
+
+    fn hardware_status(&self) -> Option<DriveHardwareStatus> {
+        Some(query_tape_hardware_status(self.0.backend.0.as_raw_fd()))
     }
 }
 

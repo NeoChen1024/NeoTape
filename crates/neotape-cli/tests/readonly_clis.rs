@@ -64,35 +64,28 @@ fn inspect_verifies_golden_unsigned_signed_dependent_and_rejects_negative_frames
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("GblSeq"), "default summary mode must omit per-frame table:\n{stdout}");
-    assert!(stdout.contains("Volume block:      4.0K (4096 bytes)"), "stdout:\n{stdout}");
-    assert!(stdout.contains("Compliance: PASS"), "stdout:\n{stdout}");
-    assert!(stdout.contains("Archive completeness: verified"), "stdout:\n{stdout}");
-    assert!(stdout.contains("Replayed frames:   1"), "stdout:\n{stdout}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.contains("GblSeq") && stdout.contains("Volume block:      4.0K (4096 bytes)"));
+    assert!(stdout.contains("Warnings (1):") && stdout.contains("Compliance: PASS"));
+    assert!(
+        stderr.contains("volume_seq_num changed within backend volume from 1 to 2 at global_seq=2"),
+        "expected intra-volume volume_seq_num warning on stderr:\n{stderr}"
+    );
+    assert!(stdout.contains("Archive completeness: verified") && stdout.contains("Replayed frames:   1"));
 
     // --json summary (omits frames) and --json --no-summary (includes frames) produce valid JSON.
     let json_sum = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
-        .args(["--spool"])
-        .arg(dir.path())
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert_eq!(json_sum.status.code(), Some(0));
-    let json_sum_str = String::from_utf8_lossy(&json_sum.stdout);
-    assert!(json_sum_str.contains("\"compliance\": \"PASS\""));
-    assert!(!json_sum_str.contains("\"frames\":"));
-
+        .args(["--spool"]).arg(dir.path()).arg("--json").output().unwrap();
     let json_full = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
-        .args(["--spool"])
-        .arg(dir.path())
-        .args(["--json", "--no-summary"])
-        .output()
-        .unwrap();
-    assert_eq!(json_full.status.code(), Some(0));
+        .args(["--spool"]).arg(dir.path()).args(["--json", "--no-summary"]).output().unwrap();
+    assert_eq!((json_sum.status.code(), json_full.status.code()), (Some(0), Some(0)));
+    let json_sum_str = String::from_utf8_lossy(&json_sum.stdout);
     let json_full_str = String::from_utf8_lossy(&json_full.stdout);
-    assert!(json_full_str.contains("\"frames\": ["));
     let py_check = Command::new("python3")
-        .args(["-c", "import json,sys; d1=json.loads(sys.argv[1]); d2=json.loads(sys.argv[2]); assert d1['compliance']=='PASS' and 'frames' not in d1; assert len(d2['frames'])==4"])
+        .args([
+            "-c",
+            "import json,sys; d1=json.loads(sys.argv[1]); d2=json.loads(sys.argv[2]); assert d1['compliance']=='PASS' and 'frames' not in d1; assert len(d1['warnings'])==1 and 'from 1 to 2 at global_seq=2' in d1['warnings'][0]; assert len(d2['frames'])==4 and d2['warnings']==d1['warnings']",
+        ])
         .arg(json_sum_str.as_ref())
         .arg(json_full_str.as_ref())
         .status()
@@ -170,6 +163,7 @@ fn inspect_warns_on_dependent_archive_and_fails_on_negative_frame() {
         String::from_utf8_lossy(&dep_out.stderr)
     );
     assert!(String::from_utf8_lossy(&dep_out.stdout).contains("Base archive UID:"));
+    assert!(String::from_utf8_lossy(&dep_out.stdout).contains("Warnings (1):"));
 
     // 4. Negative golden frame fails compliance with exit 1; --no-summary prints per-frame table.
     let neg_dir = TempDir::new().unwrap();
@@ -425,6 +419,11 @@ fn scan_deduplicates_archives_and_rebuilds_multi_volume_resume_file() {
         "stderr: {}",
         String::from_utf8_lossy(&rebuilt.stderr)
     );
+    let rebuilt_stderr = String::from_utf8_lossy(&rebuilt.stderr);
+    assert!(
+        !rebuilt_stderr.contains("volume_seq_num changed"),
+        "expected no false intra-volume warning across separate volumes:\n{rebuilt_stderr}"
+    );
     let state = read_resume_file(&resume_path).unwrap();
     assert_eq!(state.header.archive_uid, uid);
     assert_eq!(state.header.plan_blake3, None);
@@ -595,4 +594,52 @@ fn inspect_json_escapes_special_names_and_reports_mid_scan_media_error() {
     } else {
         let _ = fs::set_permissions(&f2_path, fs::Permissions::from_mode(0o600));
     }
+}
+
+#[test]
+fn inspect_clean_single_volume_emits_no_warnings() {
+    let clean_dir = TempDir::new().unwrap();
+    for (idx, name) in ["signed_f1_content.bin", "signed_f2_end.bin"]
+        .iter()
+        .enumerate()
+    {
+        fs::write(
+            clean_dir.path().join(format!("NT{idx:06}.NTS")),
+            fs::read(golden_dir().join(name)).unwrap(),
+        )
+        .unwrap();
+    }
+    let clean_text = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(clean_dir.path())
+        .args(["-k"])
+        .arg(keys_dir().join("test_nopass.pub"))
+        .arg("--require-signed")
+        .output()
+        .unwrap();
+    assert_eq!(clean_text.status.code(), Some(0));
+    let clean_stdout = String::from_utf8_lossy(&clean_text.stdout);
+    assert!(!clean_stdout.contains("Warnings ("), "stdout:\n{clean_stdout}");
+    assert!(clean_stdout.contains("Compliance: PASS"), "stdout:\n{clean_stdout}");
+    assert!(
+        String::from_utf8_lossy(&clean_text.stderr).is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean_text.stderr)
+    );
+
+    let clean_json = Command::new(env!("CARGO_BIN_EXE_neotape-inspect"))
+        .args(["--spool"])
+        .arg(clean_dir.path())
+        .args(["-k"])
+        .arg(keys_dir().join("test_nopass.pub"))
+        .args(["--require-signed", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(clean_json.status.code(), Some(0));
+    let py_clean = Command::new("python3")
+        .args(["-c", "import json,sys; d=json.loads(sys.argv[1]); assert d['compliance']=='PASS' and d['warnings']==[]"])
+        .arg(String::from_utf8_lossy(&clean_json.stdout).as_ref())
+        .status()
+        .unwrap();
+    assert!(py_clean.success());
 }

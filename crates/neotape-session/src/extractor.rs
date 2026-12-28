@@ -622,6 +622,7 @@ fn serve_reader_client(
     catalog_output: &mut Option<Box<dyn Write>>,
     salvage_wake_fd: Option<RawFd>,
 ) -> bool {
+    state.validator.begin_backend_volume();
     let mut outstanding_credits = u64::from(INITIAL_CREDITS);
     let mut emitted_on_conn = 0u64;
     if state.debug {

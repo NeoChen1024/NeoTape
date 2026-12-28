@@ -39,10 +39,11 @@ Release binaries live under `target/release/`. Use `cargo build --release
 - `crates/neotape-core/`: safe Rust (`unsafe_code = "deny"`), zero OS/socket/
   tape dependencies. Owns `format`, `signature`, `validate`, `protocol`,
   `plan`, `resume`, and `common`.
-- `crates/neotape-media/`: Linux `st` `ioctl` wrappers, `MediaDevice`,
-  `LinuxTapeDevice`, `SpoolReader`/`SpoolWriter`, `NullDevice`, and TCP/UDS
-  sockets. Isolate `unsafe` FFI calls here with `#[expect(unsafe_code)]` and a
-  `// SAFETY:` comment.
+- `crates/neotape-media/`: Linux `st` `ioctl`/`SG_IO` wrappers, read-only SCSI
+  drive status queries (`scsi`), `MediaDevice`, `LinuxTapeDevice`,
+  `SpoolReader`/`SpoolWriter`, `NullDevice`, and TCP/UDS sockets. Isolate
+  `unsafe` FFI calls here with `#[expect(unsafe_code)]` and a `// SAFETY:`
+  comment.
 - `crates/neotape-pax/`: pure-Rust POSIX PAX encoder (`pax_codec`), push-based
   decoder (`pax_decode`), safe `O_NOFOLLOW` extractor (`extract`,
   `extract_sys`), opaque `OsStr` path rules (`source_spec`), filesystem scanner
