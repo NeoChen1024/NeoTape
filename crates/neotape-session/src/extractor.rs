@@ -122,7 +122,7 @@ pub enum ExtractorError {
 /// Sink receiving verified `ch_content` payload bytes from [`run_tcp_extractor`].
 pub trait ExtractorContentSink: Write {
     /// Called in `--salvage` mode when missing or damaged `ch_content` frames create a gap
-    /// before the next accepted frame (M1/m1).
+    /// before the next accepted frame.
     ///
     /// When the gap falls strictly within a single content slice, `exact_missing_bytes` carries
     /// the exact missing payload byte count (`missing_frames * (block_size - 512)`); when a gap

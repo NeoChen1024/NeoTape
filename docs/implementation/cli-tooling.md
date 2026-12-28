@@ -430,7 +430,10 @@ with status `1` after finalizing directories.
 - `--no-same-owner` / `--same-owner`: disable or force ownership restoration.
 - `--preserve-special-bits`: restore `setuid` and `setgid` mode bits (`07777`).
 - `--allow-devices`: create `c`/`b` device nodes via `mknodat`.
-- `--keep-old-files`: skip entries whose target path already exists.
+- `--keep-old-files`: skip entries whose destination path exists or has a
+  parent blocked by a non-directory or symlink. Hardlinks with a free
+  destination and unreachable link target still report an entry error and exit
+  with status `1`.
 - `--require-empty`: fail immediately if the target directory is not empty.
 
 If a wrong volume is loaded mid-restore (after at least one prior volume was

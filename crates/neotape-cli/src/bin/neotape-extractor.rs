@@ -143,7 +143,7 @@ fn run_extract_dir(
         ExtractMode::Normal
     };
     // Open and validate --extract-dir (including --require-empty) BEFORE truncating
-    // --catalog-output (m6).
+    // --catalog-output.
     let pax_extractor =
         PaxExtractor::open(target_dir, ext_opts).map_err(|e| CliError::runtime(e.to_string()))?;
     let catalog_output = open_catalog_output(cli.catalog_output.as_ref())?;
@@ -165,7 +165,7 @@ fn run_extract_dir(
     let summary = match run_tcp_extractor(opts, &mut sink, catalog_output) {
         Ok(s) => s,
         Err(e) => {
-            // Ensure deferred directories are finalized even on mid-stream failure (M4(a)).
+            // Ensure deferred directories are finalized even on mid-stream failure.
             let _ = sink.0.finish(true);
             return Err(CliError::runtime(e.to_string()));
         }

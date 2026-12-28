@@ -128,14 +128,14 @@ enum DecoderState {
         skipped_blocks: u64,
     },
     /// Reached clean end-of-archive (first all-zero 512-byte block); buffer 512-byte blocks
-    /// so salvage resync after trailing non-zero bytes stays block-aligned (n1).
+    /// so salvage resync after trailing non-zero bytes stays block-aligned.
     EndOfArchive {
         buf: [u8; TAR_BLOCK_SIZE],
         filled: usize,
     },
 }
 
-/// Outcome of advancing [`PaxStreamDecoder`] across a known-length salvage frame gap (M1).
+/// Outcome of advancing [`PaxStreamDecoder`] across a known-length salvage frame gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SalvageGapOutcome {
     /// Gap lies strictly inside the active regular file; caller should seek forward by
@@ -252,7 +252,7 @@ impl PaxStreamDecoder {
         };
     }
 
-    /// Advance the decoder across a salvage frame gap (M1).
+    /// Advance the decoder across a salvage frame gap.
     ///
     /// When `exact_missing_bytes` is `Some(missing)` (derived from intra-slice missing full
     /// frames per `02-frame-header.md`) and falls within the active regular file or its trailing
@@ -272,7 +272,7 @@ impl PaxStreamDecoder {
                 pad_remaining,
             } => {
                 if missing < *remaining {
-                    // Nit 1: avoid falling through to `missing - *remaining` when missing > i64::MAX.
+                    // Guard against falling into `missing - *remaining` when missing > i64::MAX.
                     if i64::try_from(missing).is_ok() {
                         *remaining -= missing;
                         return SalvageGapOutcome::SeekActiveFile {
@@ -644,14 +644,22 @@ impl PaxStreamDecoder {
         }
 
         let meta = build_entry_meta(blk, is_posix_ustar, kind, ustar_size, ov)?;
-        // Nit 2: if salvage resync landed directly on a bare USTAR header without a preceding
-        // PAX 'x' header, a lost 'x' header may have truncated path/linkpath or >8 GiB size.
+        // If salvage resync landed directly on a bare USTAR header whose fields show signs of
+        // PAX-override truncation (100-byte full name/linkname or 0-byte regular file that may
+        // represent a >8 GiB PAX size), warn with the entry name while avoiding false positives
+        // on normal short-name integer-second entries that never had a PAX 'x' header.
         if self.after_salvage_resync {
             self.after_salvage_resync = false;
-            sink.on_salvage_warning(&format!(
-                "salvage recovered '{}' directly after gap without a preceding PAX extended header; long path, link target, or >8 GiB size may be truncated",
-                escape_bytes_for_diagnostic(&meta.path)
-            ));
+            let ustar_name_full = c_bytes(&blk[0..100]).len() == 100;
+            let ustar_link_full = matches!(kind, PlanKind::Hardlink | PlanKind::Symlink)
+                && c_bytes(&blk[157..257]).len() == 100;
+            let possible_large_file = kind == PlanKind::Regular && ustar_size == 0;
+            if ustar_name_full || ustar_link_full || possible_large_file {
+                sink.on_salvage_warning(&format!(
+                    "salvage recovered '{}' directly after gap without a preceding PAX extended header; long path, link target, or >8 GiB size may be truncated",
+                    escape_bytes_for_diagnostic(&meta.path)
+                ));
+            }
         }
         let file_size = meta.size;
         sink.begin_entry(meta).map_err(PaxDecodeError::Sink)?;
@@ -691,7 +699,7 @@ fn build_entry_meta(
     } else {
         let name = c_bytes(&blk[0..100]);
         // Only POSIX `ustar\0` uses bytes 345..500 as a path prefix; GNU `ustar ` stores
-        // atime/ctime and sparse metadata there (n4).
+        // atime/ctime and sparse metadata there.
         let prefix = if is_posix_ustar {
             c_bytes(&blk[345..500])
         } else {
@@ -992,7 +1000,7 @@ fn apply_pax_keyword(
         }
         k if k.starts_with(b"GNU.sparse.") => {
             // Reject GNU sparse PAX entries instead of silently extracting truncated/renamed
-            // `GNUSparseFile.*` placeholders (m1).
+            // `GNUSparseFile.*` placeholders.
             return Err(PaxDecodeError::InvalidPaxHeader(
                 "GNU sparse PAX files are not supported".to_owned(),
             ));
@@ -1242,7 +1250,7 @@ mod tests {
     fn rejects_gnu_sparse_ignores_gnu_prefix_bytes_and_stops_at_first_zero_block() {
         use crate::pax_codec::encode_pax_record;
 
-        // m1: GNU.sparse.* PAX keywords must fail explicitly.
+        // GNU.sparse.* PAX keywords must fail explicitly.
         let mut sparse_payload = Vec::new();
         sparse_payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.major", b"1"));
         sparse_payload.extend_from_slice(&encode_pax_record(b"GNU.sparse.minor", b"0"));
@@ -1251,7 +1259,7 @@ mod tests {
             Err(PaxDecodeError::InvalidPaxHeader(ref m)) if m.contains("sparse")
         ));
 
-        // n4: GNU magic `ustar  \0` must NOT read bytes 345..500 (atime/ctime) as path prefix.
+        // GNU magic `ustar  \0` must NOT read bytes 345..500 (atime/ctime) as path prefix.
         let mut gnu_blk = [0u8; TAR_BLOCK_SIZE];
         gnu_blk[0..9].copy_from_slice(b"plain.txt");
         gnu_blk[100..108].copy_from_slice(b"0000644\0");
@@ -1269,7 +1277,7 @@ mod tests {
         gnu_blk[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
 
         let mut stream = gnu_blk.to_vec();
-        // n5: a single all-zero 512B block ends the archive (matching GNU tar / bsdtar).
+        // A single all-zero 512B block ends the archive (matching GNU tar / bsdtar).
         stream.extend_from_slice(&[0u8; TAR_BLOCK_SIZE]);
         let mut dec = PaxStreamDecoder::new();
         let mut sink = CollectSink::default();
@@ -1307,7 +1315,7 @@ mod tests {
         write_entry_bytes(&m2, b"22222", &mut stream).unwrap();
         write_eoa_marker(&mut stream).unwrap();
 
-        // Feed in 73-byte unaligned chunks so chunk boundaries cross inside the EOA zero padding (n1).
+        // Feed in 73-byte unaligned chunks so chunk boundaries cross inside the EOA zero padding.
         let mut dec = PaxStreamDecoder::with_salvage(true);
         let mut sink = CollectSink::default();
         for chunk in stream.chunks(73) {
@@ -1322,8 +1330,8 @@ mod tests {
     }
 
     #[test]
-    fn salvage_gap_guards_i64_max_underflow_and_warns_bare_ustar_after_resync() {
-        // Nit 1: missing < remaining with missing > i64::MAX must enter resync without underflow.
+    fn salvage_gap_guards_i64_max_underflow_and_warns_truncated_bare_ustar_only() {
+        // missing < remaining with missing > i64::MAX must enter resync without underflow.
         let mut dec = PaxStreamDecoder::with_salvage(true);
         dec.state = DecoderState::FileData {
             remaining: u64::MAX,
@@ -1334,9 +1342,8 @@ mod tests {
             SalvageGapOutcome::EnteredResync
         );
 
-        // Nit 2: resync landing directly on a bare USTAR header (no preceding 'x') warns with name.
-        let bare_meta = PaxEntryMeta {
-            path: b"bare_after_gap.txt".to_vec(),
+        let base_meta = PaxEntryMeta {
+            path: b"short_int_sec.txt".to_vec(),
             kind: PlanKind::Regular,
             mode: 0o644,
             size: 2,
@@ -1351,22 +1358,75 @@ mod tests {
             link_target: None,
             rdev: None,
         };
-        let mut stream = Vec::new();
-        write_entry_bytes(&bare_meta, b"ok", &mut stream).unwrap();
-        write_eoa_marker(&mut stream).unwrap();
 
-        let mut dec2 = PaxStreamDecoder::with_salvage(true);
-        dec2.enter_salvage_resync();
-        let mut sink = CollectSink::default();
-        dec2.feed(&stream, &mut sink).unwrap();
-        dec2.finish().unwrap();
-        assert_eq!(sink.entries.len(), 1);
+        // 1. Short-name non-empty integer-second file after resync MUST NOT emit false warning.
+        let mut short_stream = Vec::new();
+        write_entry_bytes(&base_meta, b"ok", &mut short_stream).unwrap();
+        write_eoa_marker(&mut short_stream).unwrap();
+        let mut dec_short = PaxStreamDecoder::with_salvage(true);
+        dec_short.enter_salvage_resync();
+        let mut sink_short = CollectSink::default();
+        dec_short.feed(&short_stream, &mut sink_short).unwrap();
+        dec_short.finish().unwrap();
+        assert_eq!(sink_short.entries.len(), 1);
         assert!(
-            sink.warnings
+            sink_short.warnings.is_empty(),
+            "unexpected false-positive warning on normal short USTAR entry: {:?}",
+            sink_short.warnings
+        );
+
+        // 2. Full 100-byte USTAR name (e.g. lost PAX 'x' header) MUST emit truncation warning.
+        let long_name = vec![b'a'; 100];
+        let mut trunc_stream = Vec::new();
+        write_entry_bytes(
+            &PaxEntryMeta {
+                path: long_name,
+                ..base_meta.clone()
+            },
+            b"ok",
+            &mut trunc_stream,
+        )
+        .unwrap();
+        write_eoa_marker(&mut trunc_stream).unwrap();
+        let mut dec_trunc = PaxStreamDecoder::with_salvage(true);
+        dec_trunc.enter_salvage_resync();
+        let mut sink_trunc = CollectSink::default();
+        dec_trunc.feed(&trunc_stream, &mut sink_trunc).unwrap();
+        dec_trunc.finish().unwrap();
+        assert!(
+            sink_trunc
+                .warnings
                 .iter()
-                .any(|w| w.contains("bare_after_gap.txt") && w.contains("without a preceding PAX")),
-            "expected bare USTAR warning after resync, got {:?}",
-            sink.warnings
+                .any(|w| w.contains("without a preceding PAX")),
+            "expected truncation warning for 100-byte USTAR name, got {:?}",
+            sink_trunc.warnings
+        );
+
+        // 3. Zero-size regular file after resync (may hide >8 GiB PAX size) MUST emit warning.
+        let mut zero_stream = Vec::new();
+        write_entry_bytes(
+            &PaxEntryMeta {
+                path: b"maybe_huge.img".to_vec(),
+                size: 0,
+                ..base_meta
+            },
+            &[],
+            &mut zero_stream,
+        )
+        .unwrap();
+        write_eoa_marker(&mut zero_stream).unwrap();
+        let mut dec_zero = PaxStreamDecoder::with_salvage(true);
+        dec_zero.enter_salvage_resync();
+        let mut sink_zero = CollectSink::default();
+        dec_zero.feed(&zero_stream, &mut sink_zero).unwrap();
+        dec_zero.finish().unwrap();
+        assert!(
+            sink_zero
+                .warnings
+                .iter()
+                .any(|w| w.contains("maybe_huge.img") && w.contains("without a preceding PAX")),
+            "expected truncation warning for zero-size bare USTAR entry, got {:?}",
+            sink_zero.warnings
         );
     }
 }

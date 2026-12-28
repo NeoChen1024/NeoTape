@@ -704,7 +704,7 @@ impl SharedSession {
     }
 
     /// Reserve and enqueue `next_frame` credits without blocking on socket writes (breaks the
-    /// Unix-socket 3-way deadlock between archiver send, writer ACK send, and `receive_loop` — M1).
+    /// Unix-socket 3-way deadlock between archiver send, writer ACK send, and `receive_loop`).
     fn replenish_credits(&self) -> Result<(), WriterError> {
         let delta = {
             let mut st = self
@@ -1149,9 +1149,9 @@ impl ReceiverContext {
 
 /// Wait for the next wire message using the active 200ms socket `SO_RCVTIMEO`, exiting cleanly
 /// with `Ok(None)` when `output_thread_main` already ended the session (including if a stray or
-/// misbehaving peer stalls mid-message — m1 / Nit 2), aborting stalled incomplete messages after
+/// misbehaving peer stalls mid-message), aborting stalled incomplete messages after
 /// 30s of zero progress, and surfacing producer `MessageType::Error` frames even if the output
-/// thread transitioned to `Failed` (M1c).
+/// thread transitioned to `Failed`.
 fn read_next_message_or_stop(
     shared: &SharedSession,
     rx_stream: &mut SocketStream,
@@ -1351,7 +1351,7 @@ fn finish_write_volume(
     if let Some(err) = receive_error {
         return Err(err);
     }
-    // m3: surface final-ACK delivery failures even when output_thread already reached
+    // Surface final-ACK delivery failures even when output_thread already reached
     // Complete or VolumeFull (so the caller knows the source never got the final ACK).
     if let Some(msg) = tx_err {
         return Err(WriterError::Protocol(format!(
@@ -1979,8 +1979,8 @@ mod tests {
                 assert_eq!(req.msg_type, MessageType::NextFrame);
                 client.write_message(&Message::frame_record(f1)).unwrap();
                 // Close ONLY the server's read half so writer's AckFrame hits EPIPE while the
-                // server intentionally keeps its write half open (m1) and optionally sends a
-                // valid-type partial 3-byte header and stalls (Nit 2).
+                // server intentionally keeps its write half open and optionally sends a
+                // valid-type partial 3-byte header and stalls.
                 client.shutdown_read().unwrap();
                 if trailing_partial {
                     let _ = client.write_all(&[MessageType::FrameRecord as u8, 0x00, 0x10]);
@@ -2074,7 +2074,7 @@ mod tests {
     }
 
     #[test]
-    fn unix_socket_stalled_sink_does_not_deadlock_with_volume_server_m1() {
+    fn unix_socket_stalled_sink_does_not_deadlock_with_volume_server() {
         use crate::frame_builder::{FrameBuilder, FrameBuilderConfig};
         use crate::volume_server::{VolumeServerOptions, run_volume_server};
 
@@ -2158,7 +2158,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_returns_error_when_peer_closes_read_half_before_final_ack_m3() {
+    fn writer_returns_error_when_peer_closes_read_half_before_final_ack() {
         let dir = TempDir::new().unwrap();
         let sock = dir.path().join("m3-final-ack.sock");
         let listener = SocketListener::bind(&EndpointAddress::Unix(sock.clone())).unwrap();
@@ -2197,8 +2197,8 @@ mod tests {
             client.write_message(&Message::frame_record(f1)).unwrap();
             let ack1 = client.read_message().unwrap().unwrap();
             assert_eq!(ack1.msg_type, MessageType::AckFrame);
-            // Minor 3: send tape_eof and wait briefly so all Running-phase credit/ACK traffic
-            // finishes before closing the read half, isolating the post-Complete tx_err check.
+            // Send tape_eof and wait briefly so all Running-phase credit/ACK traffic finishes
+            // before closing the read half, isolating the post-Complete tx_err check.
             client.write_message(&Message::tape_eof()).unwrap();
             thread::sleep(std::time::Duration::from_millis(100));
             client.shutdown_read().unwrap();

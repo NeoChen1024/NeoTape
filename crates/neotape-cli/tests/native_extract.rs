@@ -395,7 +395,7 @@ fn mt_pax_offline_extract_supports_isolated_slices_stdin_and_security_policies()
     let ex1_err = String::from_utf8_lossy(&ex1.stderr);
     assert!(
         ex1_err.contains("mt-pax: extract:") && ex1_err.contains("without 1024-byte tar EOA marker"),
-        "expected verbose line and no-EOA note (n6):\n{ex1_err}"
+        "expected verbose line and no-EOA note:\n{ex1_err}"
     );
 
     let out2 = tmp.path().join("out2");
@@ -504,7 +504,7 @@ fn extract_cli_usage_validation_returns_exit_2_and_require_empty_fails_fast() {
     fs::write(non_empty.join("existing"), b"x").unwrap();
 
     // neotape-extractor --require-empty fails BEFORE binding socket AND BEFORE truncating
-    // --catalog-output (m6).
+    // --catalog-output.
     let existing_cat = tmp.path().join("existing.plan");
     fs::write(&existing_cat, b"do-not-truncate").unwrap();
     let ext_non_empty = Command::new(env!("CARGO_BIN_EXE_neotape-extractor"))
@@ -518,7 +518,7 @@ fn extract_cli_usage_validation_returns_exit_2_and_require_empty_fails_fast() {
     assert!(String::from_utf8_lossy(&ext_non_empty.stderr).contains("not empty"));
     assert_eq!(fs::read(&existing_cat).unwrap(), b"do-not-truncate");
 
-    // n8: mt-pax --extract with missing -f file must fail BEFORE creating target directory.
+    // mt-pax --extract with missing -f file must fail BEFORE creating target directory.
     let should_not_exist = tmp.path().join("never_created_dir");
     let bad_in = Command::new(env!("CARGO_BIN_EXE_mt-pax"))
         .args(["--extract", "-f"])
@@ -724,7 +724,7 @@ fn append_raw_ustar_file(out: &mut Vec<u8>, path: &[u8], payload: &[u8]) {
     }
 }
 
-fn build_m1_salvage_source(src: &Path) -> Vec<u8> {
+fn build_salvage_nested_tar_source(src: &Path) -> Vec<u8> {
     fs::create_dir_all(src.join("d0")).unwrap();
     fs::write(src.join("d0/keep.txt"), b"ORIGINAL-KEEP").unwrap();
 
@@ -758,7 +758,7 @@ fn build_m1_salvage_source(src: &Path) -> Vec<u8> {
 fn salvage_extract_dir_preserves_nested_tar_large_file_and_detects_missing_frame_and_volume() {
     let tmp = TempDir::new().unwrap();
     let src = tmp.path().join("m1_src");
-    let big_data = build_m1_salvage_source(&src);
+    let big_data = build_salvage_nested_tar_source(&src);
 
     let plan = tmp.path().join("m1.plan");
     assert_eq!(
@@ -807,7 +807,7 @@ fn salvage_extract_dir_preserves_nested_tar_large_file_and_detects_missing_frame
     let mut raw = fs::read(&nts1).unwrap();
     let n_frames = raw.len() / 4096;
     assert!(n_frames >= 28, "expected >= 28 content frames, got {n_frames}");
-    // Corrupt frame 5 (inside nested.tar) and completely DELETE frame 18 (inside big.bin -> m1!).
+    // Corrupt frame 5 (inside nested.tar) and completely DELETE frame 18 (inside big.bin).
     raw[5 * 4096 + 600] ^= 0xff;
     let mut edited = Vec::with_capacity(raw.len() - 4096);
     edited.extend_from_slice(&raw[..18 * 4096]);
@@ -860,7 +860,7 @@ fn salvage_extract_dir_preserves_nested_tar_large_file_and_detects_missing_frame
 }
 
 #[test]
-fn salvage_extract_dir_detects_missing_middle_volume_m1() {
+fn salvage_extract_dir_detects_missing_middle_volume() {
     let tmp = TempDir::new().unwrap();
     let src = tmp.path().join("vol_src");
     fs::create_dir(&src).unwrap();

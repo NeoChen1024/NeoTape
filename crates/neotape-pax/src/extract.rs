@@ -30,7 +30,7 @@ use crate::pax_codec::PaxEntryMeta;
 use crate::pax_decode::{PaxDecodeError, PaxDecodeSink, PaxStreamDecoder, SalvageGapOutcome};
 
 /// Maximum simultaneously open directory fds inside [`remove_dir_tree_nofollow`] so deeply
-/// nested directory trees never hit `EMFILE` even under tight `RLIMIT_NOFILE` (n1).
+/// nested directory trees never hit `EMFILE` even under tight `RLIMIT_NOFILE`.
 const MAX_OPEN_REMOVE_FDS: usize = 64;
 
 /// Policy controlling whether extracted entries restore archived `uid`/`gid` ownership.
@@ -201,7 +201,7 @@ pub fn validate_relative_components(raw: &[u8]) -> Result<Vec<CString>, ExtractE
 }
 
 /// Check whether a symlink at `symlink_components` pointing to `target` stays strictly
-/// within the extraction root even in the presence of other symlinks (M2).
+/// within the extraction root even in the presence of other symlinks.
 ///
 /// Rejects empty/NUL/absolute targets, any `..` appearing after a non-`..` segment (which
 /// could bounce through a symlink like `s -> .` in `s/..`), and more leading `..` segments
@@ -229,7 +229,7 @@ pub fn is_symlink_target_within_root(symlink_components: &[CString], target: &[u
     true
 }
 
-/// Compact NUL-separated key encoding for `deferred_dirs` (m5: one allocation per directory).
+/// Compact NUL-separated key encoding for `deferred_dirs` (one allocation per directory).
 fn encode_dir_key(parts: &[CString]) -> Vec<u8> {
     if parts.is_empty() {
         return Vec::new();
@@ -357,7 +357,7 @@ impl ExtractSink {
     }
 
     /// Reject an unsafe/invalid archive entry in normal mode, or skip it with a warning in
-    /// `--salvage` mode so resynced inner tar fragments never abort recovery (M1b).
+    /// `--salvage` mode so resynced inner tar fragments never abort recovery.
     fn reject_or_skip_unsafe_entry(
         &mut self,
         is_regular: bool,
@@ -380,7 +380,7 @@ impl ExtractSink {
         write_diagnostic(&format!("{}: warning: {msg}", self.opts.log_label));
     }
 
-    /// Record a per-entry non-fatal OS error and keep extracting remaining entries (M4(b) option 1).
+    /// Record a per-entry non-fatal OS error and keep extracting remaining entries.
     fn record_entry_error(&mut self, msg: &str) {
         self.summary.errors += 1;
         write_diagnostic(&format!("{}: error: {msg}", self.opts.log_label));
@@ -478,7 +478,7 @@ impl ExtractSink {
     }
 
     /// Try opening a child directory via `O_NOFOLLOW`, temporarily lifting restrictive owner
-    /// permissions (such as pre-existing `0311` or `0000` directories — m4) on `EACCES`.
+    /// permissions (such as pre-existing `0311` or `0000` directories) on `EACCES`.
     fn open_dir_nofollow_lifting_perms(
         &mut self,
         parent_raw: RawFd,
@@ -643,7 +643,7 @@ impl ExtractSink {
         let target_mode = u32::from(meta.mode) & self.mode_mask;
 
         if components.is_empty() {
-            // Preserve pre-existing root permissions under --keep-old-files (n3).
+            // Preserve pre-existing root permissions under --keep-old-files.
             if self.opts.overwrite_policy == OverwritePolicy::KeepOld && self.root_existed {
                 self.summary.skipped_entries += 1;
                 return Ok(());
@@ -844,7 +844,7 @@ impl ExtractSink {
 
     /// Returns `true` when `--keep-old-files` should skip creating `(parents, leaf)` because the
     /// destination leaf already exists or one of its own parent directories is blocked by a
-    /// non-directory or symlink (Minor 1).
+    /// non-directory or symlink.
     fn should_skip_keep_old_dest(&self, parents: &[CString], leaf: &CStr) -> bool {
         if self.opts.overwrite_policy != OverwritePolicy::KeepOld {
             return false;
@@ -910,7 +910,7 @@ impl ExtractSink {
             )?;
             return Ok(None);
         }
-        // M2: re-check symlink target safety from the new hardlink's depth when targeting a symlink.
+        // Re-check symlink target safety from the new hardlink's depth when targeting a symlink.
         if self.opts.symlink_policy == SymlinkPolicy::RejectUnsafe
             && (target_st.st_mode & libc::S_IFMT) == libc::S_IFLNK
         {
@@ -965,9 +965,9 @@ impl ExtractSink {
                 format!("hardlink '{path_disp}' target cannot be root directory"),
             );
         }
-        // Minor 1: under --keep-old-files, skip only when the hardlink's own destination path
-        // already exists or its own parent directory is blocked; if the destination can be
-        // created and only the link target is unreachable/blocked, report a per-entry error.
+        // Under --keep-old-files, skip only when the hardlink's own destination path already
+        // exists or its own parent directory is blocked; if the destination can be created and
+        // only the link target is unreachable/blocked, report a per-entry error.
         if self.should_skip_keep_old_dest(parents, leaf) {
             self.summary.skipped_entries += 1;
             return Ok(());
@@ -979,7 +979,7 @@ impl ExtractSink {
         };
         let target_leaf = target_parts.last().expect("validated non-empty");
 
-        // n2: hardlink pointing to itself preserves the existing file (matching GNU tar).
+        // Hardlink pointing to itself preserves the existing file (matching GNU tar).
         if target_parts == components {
             self.log_extracted(meta, path_disp);
             self.bump_entry_count();
@@ -1081,7 +1081,7 @@ impl ExtractSink {
                 ));
             }
         }
-        // m3: fchmodat(..., AT_SYMLINK_NOFOLLOW) prevents any symlink-swap TOCTOU race.
+        // fchmodat(..., AT_SYMLINK_NOFOLLOW) prevents any symlink-swap TOCTOU race.
         if let Err(e) = fchmodat_nofollow(parent_fd.as_raw_fd(), leaf, target_mode) {
             self.handle_os_err(&format!("chmod '{path_disp}'"), &e)?;
         }
@@ -1096,7 +1096,7 @@ impl ExtractSink {
     }
 
     /// Best-effort post-order finalization of all deferred directories (deepest first).
-    /// Never stops on the first directory error (M4(a)) so every remaining directory's mode
+    /// Never stops on the first directory error so every remaining directory's mode
     /// and `mtime` are still restored.
     fn finalize_deferred_dirs(&mut self, lenient_missing: bool) {
         let mut dirs: Vec<(Vec<u8>, DeferredDirMeta)> = self.deferred_dirs.drain().collect();
@@ -1304,8 +1304,8 @@ fn evict_oldest_open_fd(stack: &mut [RemoveFrame], open_count: &mut usize) {
 
 /// Iteratively remove a directory tree under `(parent_fd, name)` using `O_NOFOLLOW` fds only:
 /// - Bounded call stack (iterative).
-/// - Bounded open fd count (`<= MAX_OPEN_REMOVE_FDS`, preventing `EMFILE` on 1500+ deep trees — n1).
-/// - Refuses to cross filesystem mount points relative to `parent_fd`'s device (`st_dev != parent_dev` -> `EXDEV` — m2/M2).
+/// - Bounded open fd count (`<= MAX_OPEN_REMOVE_FDS`, preventing `EMFILE` on 1500+ deep trees).
+/// - Refuses to cross filesystem mount points relative to `parent_fd`'s device (`st_dev != parent_dev` -> `EXDEV`).
 fn remove_dir_tree_nofollow(parent_fd: RawFd, name: &CStr) -> io::Result<()> {
     let expected_dev = fstat_fd(parent_fd)?.st_dev;
     let top_st = fstatat_nofollow(parent_fd, name)?;
@@ -1437,7 +1437,7 @@ impl PaxExtractor {
         })
     }
 
-    /// Notify the extractor of missing/damaged `ch_content` frame(s) in `--salvage` mode (M1/m1).
+    /// Notify the extractor of missing/damaged `ch_content` frame(s) in `--salvage` mode.
     ///
     /// When `exact_missing_bytes` is known (intra-slice missing full frames) and falls within an
     /// active regular file, advances the file offset to leave a zero-filled hole and preserves
@@ -1467,8 +1467,8 @@ impl PaxExtractor {
                     .warn("salvage gap fell inside padding or after EOA; stream remains aligned");
             }
             SalvageGapOutcome::EnteredResync => {
-                // Minor 2 (Option A): sparse-extend any active truncated regular file to its
-                // declared size and finalize mode/mtime/owner consistently before resyncing.
+                // Sparse-extend any active truncated regular file to its declared size and
+                // finalize mode/mtime/owner consistently before resyncing.
                 self.finalize_salvage_truncated_file(
                     "salvage gap interrupted '{path}' (missing tail sparse zero-filled); resyncing to next tar header",
                     "salvage gap interrupted skipped file; resyncing to next tar header",
@@ -1562,8 +1562,8 @@ impl PaxExtractor {
 
     /// Finalize the PAX stream and apply deferred bottom-up directory permissions and timestamps.
     ///
-    /// Always runs best-effort directory finalization even if an earlier fatal error occurred
-    /// (M4(a)). Pass `allow_truncated_eof = true` only for interrupted `--salvage` runs.
+    /// Always runs best-effort directory finalization even if an earlier fatal error occurred.
+    /// Pass `allow_truncated_eof = true` only for interrupted `--salvage` runs.
     pub fn finish(mut self, allow_truncated_eof: bool) -> Result<ExtractSummary, ExtractError> {
         let mut decode_err = None;
         if self.fatal_error.is_none() {
@@ -1762,7 +1762,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_symlink_traversal_parent_escape_m2_bypasses_and_unsafe_symlinks() {
+    fn blocks_symlink_traversal_parent_escape_symlink_bypasses_and_unsafe_symlinks() {
         let tmp = TempDir::new().unwrap();
         let outside = tmp.path().join("outside");
         fs::create_dir(&outside).unwrap();
@@ -1789,7 +1789,7 @@ mod tests {
         assert_eq!(fs::read(&outside_victim).unwrap(), b"untouched");
         assert!(fs::symlink_metadata(target1.join("escape")).unwrap().is_dir());
 
-        // 2. M2 bypass 1: `s -> .` + `t -> s/..` MUST be rejected under RejectUnsafe.
+        // 2. Symlink chain bypass: `s -> .` + `t -> s/..` MUST be rejected under RejectUnsafe.
         assert!(is_symlink_target_within_root(
             &[CString::new("a").unwrap(), CString::new("l").unwrap()],
             b"../b"
@@ -1807,7 +1807,7 @@ mod tests {
             b"../../outside"
         ));
 
-        // 3. M2 bypass 2: hardlink at root targeting `a/b/l -> ../../x` MUST be rejected.
+        // 3. Hardlink-to-symlink bypass: hardlink at root targeting `a/b/l -> ../../x` MUST be rejected.
         let target2 = tmp.path().join("t2");
         let mut s2 = Vec::new();
         let mut ok_sym = make_meta(b"a/b/l", PlanKind::Symlink, 0o777, 0);
@@ -1837,7 +1837,7 @@ mod tests {
     fn finalize_order_purge_eoa_and_abort_cleanup() {
         let tmp = TempDir::new().unwrap();
 
-        // 1. m7: bottom-up finalize order (`0000` outer dir wrapping `0555` inner dir + `0444` file).
+        // 1. Bottom-up finalize order (`0000` outer dir wrapping `0555` inner dir + `0444` file).
         let t_order = tmp.path().join("order");
         let mut s_order = Vec::new();
         write_entry_bytes(&make_meta(b"outer", PlanKind::Directory, 0o000, 0), &[], &mut s_order)
@@ -1875,7 +1875,7 @@ mod tests {
         fs::set_permissions(t_order.join("outer/inner"), fs::Permissions::from_mode(0o755))
             .unwrap();
 
-        // 2. m7: purge_deferred_under when directory `sub` is later replaced by regular file `sub`.
+        // 2. purge_deferred_under when directory `sub` is later replaced by regular file `sub`.
         let t_purge = tmp.path().join("purge");
         let mut s_purge = Vec::new();
         write_entry_bytes(&make_meta(b"sub", PlanKind::Directory, 0o555, 0), &[], &mut s_purge)
@@ -1893,14 +1893,14 @@ mod tests {
         assert_eq!(sum_purge.errors, 0);
         assert_eq!(fs::read(t_purge.join("sub")).unwrap(), b"file");
 
-        // 3. m7: non-zero trailing garbage after EOA MUST fail.
+        // 3. Non-zero trailing garbage after EOA MUST fail.
         let mut s_garbage = s_purge;
         s_garbage.extend_from_slice(b"GARBAGE");
         let mut ext_g = PaxExtractor::open(&tmp.path().join("garb"), ExtractOptions::default())
             .unwrap();
         assert!(ext_g.write_all(&s_garbage).is_err());
 
-        // 4. M4(a): pre-existing 0555 dir is STILL restored to 0555 even when extraction aborts!
+        // 4. Pre-existing 0555 dir is STILL restored to 0555 even when extraction aborts.
         let t_abort = tmp.path().join("abort");
         fs::create_dir_all(t_abort.join("user_ro")).unwrap();
         fs::set_permissions(t_abort.join("user_ro"), fs::Permissions::from_mode(0o555)).unwrap();
@@ -1932,7 +1932,7 @@ mod tests {
     fn handles_0311_dir_self_hardlink_keep_old_root_and_per_entry_continuation() {
         let tmp = TempDir::new().unwrap();
 
-        // m4 (0311 pre-existing dir), n2 (self-hardlink), n3 (--keep-old-files on `.`).
+        // Pre-existing 0311 dir, self-hardlink, and --keep-old-files on `.`.
         let t_misc = tmp.path().join("misc");
         fs::create_dir_all(t_misc.join("d0311")).unwrap();
         fs::set_permissions(&t_misc, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1964,7 +1964,7 @@ mod tests {
         fs::set_permissions(t_misc.join("d0311"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(fs::read(t_misc.join("d0311/x.txt")).unwrap(), b"keep");
 
-        // n3: --keep-old-files must NOT modify existing root `.` permissions (stays 0755, not 0711).
+        // --keep-old-files must NOT modify existing root `.` permissions (stays 0755, not 0711).
         let mut s_dot = Vec::new();
         write_entry_bytes(&make_meta(b".", PlanKind::Directory, 0o711, 0), &[], &mut s_dot)
             .unwrap();
@@ -1984,7 +1984,7 @@ mod tests {
             0o755
         );
 
-        // M4(b): non-fatal per-entry error (missing hardlink target) records error and continues
+        // Non-fatal per-entry error (missing hardlink target) records error and continues
         // extracting subsequent valid entries.
         let t_cont = tmp.path().join("continue_err");
         let mut s_cont = Vec::new();
@@ -2010,10 +2010,10 @@ mod tests {
     fn chown_failure_strips_special_bits_keep_old_skips_blocked_hardlink_and_exdev_is_nonfatal() {
         let tmp = TempDir::new().unwrap();
 
-        // M2: EXDEV must be treated as a per-entry non-fatal OS error, not a fatal storage fault.
+        // EXDEV must be treated as a per-entry non-fatal OS error, not a fatal storage fault.
         assert!(!is_fatal_io_error(&io::Error::from_raw_os_error(libc::EXDEV)));
 
-        // M3: when chown fails under --preserve-special-bits, setuid/setgid (0o6000) MUST be
+        // When chown fails under --preserve-special-bits, setuid/setgid (0o6000) MUST be
         // stripped on regular files, FIFOs, and directories (sticky 0o1000 remains intact).
         if current_euid() != 0 {
             let t_suid = tmp.path().join("suid");
@@ -2062,7 +2062,7 @@ mod tests {
             );
         }
 
-        // m2: --keep-old-files skips hardlinks whose parent is blocked by an existing symlink/file
+        // --keep-old-files skips hardlinks whose own parent is blocked by an existing symlink/file
         // and continues extracting subsequent entries without error.
         let t_ko = tmp.path().join("keep_old_hl");
         fs::create_dir(&t_ko).unwrap();
@@ -2167,7 +2167,7 @@ mod tests {
         .unwrap();
         let backup_payload_start = outer.len() - inner_tar.len();
         assert!(backup_payload_start > before_backup_len);
-        // Second file whose tail+padding gap tests `FinishActiveFile` (including mode/mtime — Nit 4).
+        // Second file whose tail+padding gap tests `FinishActiveFile` (including mode/mtime).
         let tail_data = vec![0x55u8; 7000];
         let before_tail_len = outer.len();
         write_entry_bytes(&make_meta(b"tail_gap.bin", PlanKind::Regular, 0o640, 7000), &tail_data, &mut outer)
@@ -2225,7 +2225,7 @@ mod tests {
     }
 
     #[test]
-    fn salvage_resync_sparse_extends_interrupted_file_and_restores_mode_mtime_minor2() {
+    fn salvage_resync_sparse_extends_interrupted_file_and_restores_mode_mtime() {
         let tmp = TempDir::new().unwrap();
         let mut stream = Vec::new();
         let data_a = vec![0x41u8; 10_000];
@@ -2281,7 +2281,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_old_errors_when_only_hardlink_target_parent_is_blocked_minor1() {
+    fn keep_old_errors_when_only_hardlink_target_parent_is_blocked() {
         let tmp = TempDir::new().unwrap();
         let dst = tmp.path().join("minor1");
         fs::create_dir(&dst).unwrap();
@@ -2318,7 +2318,7 @@ mod tests {
     }
 
     #[test]
-    fn salvage_skips_unsafe_paths_without_aborting_m1b() {
+    fn salvage_skips_unsafe_paths_without_aborting() {
         let tmp = TempDir::new().unwrap();
         let dst_unsafe = tmp.path().join("salv_unsafe");
         let mut s_unsafe = Vec::new();

@@ -319,7 +319,7 @@ fn validate_extract_cli(cli: &Cli) -> Result<(), CliError> {
 
 fn run_extract(cli: &Cli) -> Result<u8, CliError> {
     validate_extract_cli(cli)?;
-    // Open the input archive BEFORE creating target_dir so a typo in `-f` leaves no empty dir (n8).
+    // Open the input archive BEFORE creating target_dir so a typo in `-f` leaves no empty dir.
     let (mut input, total_bytes): (Box<dyn Read>, Option<u64>) = match cli.file.as_ref() {
         None => (Box::new(io::stdin().lock()), None),
         Some(p) if p.as_os_str() == "-" => (Box::new(io::stdin().lock()), None),
@@ -399,7 +399,7 @@ fn run_extract(cli: &Cli) -> Result<u8, CliError> {
         finish_progress_line();
     }
     if let Err(err) = loop_res {
-        // Finalize deferred directories even when extraction failed mid-stream (M4(a)).
+        // Finalize deferred directories even when extraction failed mid-stream.
         let _ = extractor.finish(true);
         return Err(err);
     }
