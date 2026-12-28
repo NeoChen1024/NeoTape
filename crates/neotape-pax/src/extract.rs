@@ -842,39 +842,47 @@ impl ExtractSink {
         Ok(())
     }
 
+    /// Returns `true` when `--keep-old-files` should skip creating `(parents, leaf)` because the
+    /// destination leaf already exists or one of its own parent directories is blocked by a
+    /// non-directory or symlink (Minor 1).
+    fn should_skip_keep_old_dest(&self, parents: &[CString], leaf: &CStr) -> bool {
+        if self.opts.overwrite_policy != OverwritePolicy::KeepOld {
+            return false;
+        }
+        let mut cur_fd: Option<OwnedFd> = None;
+        for seg in parents {
+            let parent_raw = cur_fd
+                .as_ref()
+                .map_or(self.root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+            match open_dir_nofollow(parent_raw, seg) {
+                Ok(fd) => cur_fd = Some(fd),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+        let parent_raw = cur_fd
+            .as_ref()
+            .map_or(self.root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+        fstatat_nofollow(parent_raw, leaf).is_ok()
+    }
+
     fn open_and_validate_hardlink_target(
         &mut self,
         components: &[CString],
         path_disp: &str,
         raw_target: &[u8],
-    ) -> Result<Option<(OwnedFd, Vec<CString>)>, String> {
-        let target_parts = match validate_relative_components(raw_target) {
-            Ok(p) => p,
-            Err(e) => {
-                self.reject_or_skip_unsafe_entry(false, e.to_string())?;
-                return Ok(None);
-            }
-        };
-        let Some((target_leaf, target_parents)) = target_parts.split_last() else {
-            self.reject_or_skip_unsafe_entry(
-                false,
-                format!("hardlink '{path_disp}' target cannot be root directory"),
-            )?;
-            return Ok(None);
-        };
+        target_parts: &[CString],
+    ) -> Result<Option<OwnedFd>, String> {
+        let (target_leaf, target_parents) = target_parts.split_last().expect("validated non-empty");
         let target_disp = escape_bytes_for_diagnostic(raw_target);
         let target_dir_fd = match self.open_existing_dir(target_parents) {
             Ok(fd) => fd,
             Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
-                // m2: under --keep-old-files, a pre-existing symlink or file blocking the parent
-                // simply skips the hardlink; otherwise report a per-entry error and continue.
-                if self.opts.overwrite_policy == OverwritePolicy::KeepOld {
-                    self.summary.skipped_entries += 1;
-                } else {
-                    self.record_entry_error(&format!(
-                        "unsafe hardlink target '{target_disp}' for '{path_disp}': {e}"
-                    ));
-                }
+                self.record_entry_error(&format!(
+                    "unsafe hardlink target '{target_disp}' for '{path_disp}': {e}"
+                ));
                 return Ok(None);
             }
             Err(e) => {
@@ -924,7 +932,7 @@ impl ExtractSink {
                 return Ok(None);
             }
         }
-        Ok(Some((target_dir_fd, target_parts)))
+        Ok(Some(target_dir_fd))
     }
 
     fn handle_hardlink(
@@ -945,8 +953,27 @@ impl ExtractSink {
                 format!("hardlink '{path_disp}' missing target"),
             );
         };
-        let Some((target_dir_fd, target_parts)) =
-            self.open_and_validate_hardlink_target(components, path_disp, raw_target)?
+        // Validate archive target path syntax before --keep-old-files skip so absolute or `..`
+        // targets are still rejected even if the destination already exists.
+        let target_parts = match validate_relative_components(raw_target) {
+            Ok(p) => p,
+            Err(e) => return self.reject_or_skip_unsafe_entry(false, e.to_string()),
+        };
+        if target_parts.is_empty() {
+            return self.reject_or_skip_unsafe_entry(
+                false,
+                format!("hardlink '{path_disp}' target cannot be root directory"),
+            );
+        }
+        // Minor 1: under --keep-old-files, skip only when the hardlink's own destination path
+        // already exists or its own parent directory is blocked; if the destination can be
+        // created and only the link target is unreachable/blocked, report a per-entry error.
+        if self.should_skip_keep_old_dest(parents, leaf) {
+            self.summary.skipped_entries += 1;
+            return Ok(());
+        }
+        let Some(target_dir_fd) =
+            self.open_and_validate_hardlink_target(components, path_disp, raw_target, &target_parts)?
         else {
             return Ok(());
         };
@@ -1425,29 +1452,28 @@ impl PaxExtractor {
                 missing_file_bytes,
                 total_missing,
             } => {
-                self.finish_salvage_truncated_tail(missing_file_bytes, total_missing);
+                self.finalize_salvage_truncated_file(
+                    &format!(
+                        "salvage gap of {total_missing} bytes truncated tail of '{{path}}' ({missing_file_bytes} trailing bytes sparse zero-filled); stream remains aligned"
+                    ),
+                    &format!(
+                        "salvage gap of {total_missing} bytes crossed end of skipped file; stream remains aligned"
+                    ),
+                    None,
+                );
             }
             SalvageGapOutcome::PreservedAlignment => {
                 self.sink
                     .warn("salvage gap fell inside padding or after EOA; stream remains aligned");
             }
             SalvageGapOutcome::EnteredResync => {
-                if let Some(ActiveFile::Writing {
-                    mut file,
-                    path_disp,
-                    ..
-                }) = self.sink.active_file.take()
-                {
-                    let _ = file.flush();
-                    drop(file);
-                    self.sink.warn(&format!(
-                        "salvage gap interrupted '{path_disp}' (file is incomplete/corrupt); resyncing to next tar header"
-                    ));
-                } else {
-                    self.sink.active_file = None;
-                    self.sink
-                        .warn("salvage gap in PAX stream; resyncing to next tar header");
-                }
+                // Minor 2 (Option A): sparse-extend any active truncated regular file to its
+                // declared size and finalize mode/mtime/owner consistently before resyncing.
+                self.finalize_salvage_truncated_file(
+                    "salvage gap interrupted '{path}' (missing tail sparse zero-filled); resyncing to next tar header",
+                    "salvage gap interrupted skipped file; resyncing to next tar header",
+                    Some("salvage gap in PAX stream; resyncing to next tar header"),
+                );
             }
         }
     }
@@ -1474,7 +1500,7 @@ impl PaxExtractor {
         if let Some((path, res)) = seek_outcome {
             match res {
                 Ok(_) => self.sink.warn(&format!(
-                    "salvage gap of {missing_bytes} bytes inside '{path}' (left zero-filled hole; preserved remaining file data)"
+                    "salvage gap of {missing_bytes} bytes inside '{path}' (left sparse zero-filled hole; preserved remaining file data)"
                 )),
                 Err(e) => {
                     let _ = self.sink.active_file.take();
@@ -1489,7 +1515,12 @@ impl PaxExtractor {
         }
     }
 
-    fn finish_salvage_truncated_tail(&mut self, missing_file_bytes: u64, total_missing: u64) {
+    fn finalize_salvage_truncated_file(
+        &mut self,
+        writing_msg_tpl: &str,
+        skipping_msg: &str,
+        none_msg: Option<&str>,
+    ) {
         let extend_outcome = match self.sink.active_file.as_mut() {
             Some(ActiveFile::Writing {
                 file,
@@ -1498,19 +1529,20 @@ impl PaxExtractor {
             }) => Some((path_disp.clone(), file.set_len(meta.size))),
             Some(ActiveFile::Skipping) => {
                 let _ = self.sink.active_file.take();
-                self.sink.warn(&format!(
-                    "salvage gap of {total_missing} bytes crossed end of skipped file; stream remains aligned"
-                ));
+                self.sink.warn(skipping_msg);
                 return;
             }
-            None => return,
+            None => {
+                if let Some(msg) = none_msg {
+                    self.sink.warn(msg);
+                }
+                return;
+            }
         };
         if let Some((path, res)) = extend_outcome {
             match res {
                 Ok(()) => {
-                    self.sink.warn(&format!(
-                        "salvage gap of {total_missing} bytes truncated tail of '{path}' ({missing_file_bytes} trailing bytes zero-filled); stream remains aligned"
-                    ));
+                    self.sink.warn(&writing_msg_tpl.replace("{path}", &path));
                     if let Err(err) = self.sink.end_file() {
                         self.fatal_error = Some(err);
                     }
@@ -1540,17 +1572,11 @@ impl PaxExtractor {
                     self.sink
                         .warn(&format!("incomplete PAX stream on salvage stop: {err}"));
                 }
-                if let Some(ActiveFile::Writing {
-                    mut file,
-                    path_disp,
-                    ..
-                }) = self.sink.active_file.take()
-                {
-                    let _ = file.flush();
-                    self.sink.warn(&format!(
-                        "salvage stopped mid-file '{path_disp}' (file is truncated)"
-                    ));
-                }
+                self.finalize_salvage_truncated_file(
+                    "salvage stopped mid-file '{path}' (missing tail sparse zero-filled)",
+                    "salvage stopped mid-skipped-file",
+                    None,
+                );
             } else if let Err(err) = self.decoder.finish() {
                 decode_err = Some(err);
             }
@@ -2141,10 +2167,10 @@ mod tests {
         .unwrap();
         let backup_payload_start = outer.len() - inner_tar.len();
         assert!(backup_payload_start > before_backup_len);
-        // Second file whose tail+padding gap tests `FinishActiveFile`.
+        // Second file whose tail+padding gap tests `FinishActiveFile` (including mode/mtime — Nit 4).
         let tail_data = vec![0x55u8; 7000];
         let before_tail_len = outer.len();
-        write_entry_bytes(&make_meta(b"tail_gap.bin", PlanKind::Regular, 0o644, 7000), &tail_data, &mut outer)
+        write_entry_bytes(&make_meta(b"tail_gap.bin", PlanKind::Regular, 0o640, 7000), &tail_data, &mut outer)
             .unwrap();
         let tail_padded_len = 7168usize; // 7000 bytes + 168 bytes padding to 512B block
         let tail_payload_start = outer.len() - tail_padded_len;
@@ -2192,7 +2218,103 @@ mod tests {
         assert_eq!(got_tail.len(), 7000);
         assert!(got_tail[..3584].iter().all(|&b| b == 0x55));
         assert!(got_tail[3584..].iter().all(|&b| b == 0));
+        let tail_md = fs::symlink_metadata(dst.join("tail_gap.bin")).unwrap();
+        assert_eq!(tail_md.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(tail_md.mtime(), 1_718_400_000);
         assert_eq!(fs::read(dst.join("survivor.txt")).unwrap(), b"SURVIVED");
+    }
+
+    #[test]
+    fn salvage_resync_sparse_extends_interrupted_file_and_restores_mode_mtime_minor2() {
+        let tmp = TempDir::new().unwrap();
+        let mut stream = Vec::new();
+        let data_a = vec![0x41u8; 10_000];
+        write_entry_bytes(
+            &make_meta(b"file_a.bin", PlanKind::Regular, 0o640, 10_000),
+            &data_a,
+            &mut stream,
+        )
+        .unwrap();
+        let a_payload_start = stream.len() - 10_240;
+        write_entry_bytes(
+            &make_meta(b"victim.bin", PlanKind::Regular, 0o644, 1024),
+            &vec![0x42u8; 1024],
+            &mut stream,
+        )
+        .unwrap();
+        let survivor_start = stream.len();
+        write_entry_bytes(
+            &make_meta(b"after_gap.txt", PlanKind::Regular, 0o644, 7),
+            b"intact!",
+            &mut stream,
+        )
+        .unwrap();
+        write_eoa_marker(&mut stream).unwrap();
+
+        // Gap starts at byte 5120 inside `file_a.bin` and crosses past `file_a.bin`'s padding
+        // into `victim.bin` (`missing > total_left` -> EnteredResync).
+        let cut = a_payload_start + 5120;
+        let missing = u64::try_from(survivor_start - cut).unwrap();
+        let dst = tmp.path().join("minor2");
+        let mut ext = PaxExtractor::open(
+            &dst,
+            ExtractOptions {
+                mode: ExtractMode::Salvage,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        ext.write_all(&stream[..cut]).unwrap();
+        ext.notify_salvage_gap(Some(missing));
+        ext.write_all(&stream[survivor_start..]).unwrap();
+        let sum = ext.finish(false).unwrap();
+        assert_eq!(sum.errors, 0);
+        assert_eq!(fs::read(dst.join("after_gap.txt")).unwrap(), b"intact!");
+
+        let got_a = fs::read(dst.join("file_a.bin")).unwrap();
+        assert_eq!(got_a.len(), 10_000);
+        assert!(got_a[..5120].iter().all(|&b| b == 0x41));
+        assert!(got_a[5120..].iter().all(|&b| b == 0));
+        let md_a = fs::symlink_metadata(dst.join("file_a.bin")).unwrap();
+        assert_eq!(md_a.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(md_a.mtime(), 1_718_400_000);
+    }
+
+    #[test]
+    fn keep_old_errors_when_only_hardlink_target_parent_is_blocked_minor1() {
+        let tmp = TempDir::new().unwrap();
+        let dst = tmp.path().join("minor1");
+        fs::create_dir(&dst).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", dst.join("data")).unwrap();
+
+        let mut stream = Vec::new();
+        write_entry_bytes(&make_meta(b"data/f", PlanKind::Regular, 0o644, 1), b"x", &mut stream)
+            .unwrap();
+        let mut hl = make_meta(b"other/h", PlanKind::Hardlink, 0o644, 0);
+        hl.link_target = Some(b"data/f".to_vec());
+        write_entry_bytes(&hl, &[], &mut stream).unwrap();
+        write_entry_bytes(
+            &make_meta(b"after.txt", PlanKind::Regular, 0o644, 2),
+            b"ok",
+            &mut stream,
+        )
+        .unwrap();
+        write_eoa_marker(&mut stream).unwrap();
+
+        let mut ext = PaxExtractor::open(
+            &dst,
+            ExtractOptions {
+                overwrite_policy: OverwritePolicy::KeepOld,
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+        ext.write_all(&stream).unwrap();
+        let sum = ext.finish(false).unwrap();
+        assert_eq!(sum.skipped_entries, 1);
+        assert_eq!(sum.errors, 1);
+        assert!(!dst.join("other/h").exists());
+        assert_eq!(fs::read(dst.join("after.txt")).unwrap(), b"ok");
     }
 
     #[test]

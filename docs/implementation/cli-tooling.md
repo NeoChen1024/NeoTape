@@ -408,10 +408,14 @@ By default, the extractor restores `01777` mode bits and strips `setuid` and
 the extractor strips `setuid` and `setgid` bits and logs a warning. The
 extractor overwrites existing entries without following symlinks. It allows
 symlink targets, skips `c` and `b` device nodes with a warning, and restores
-ownership only when running as root. In `--salvage --extract-dir` mode,
-intra-slice frame gaps inside a file leave a zero-filled hole and preserve
-remaining bytes. If a gap crosses a header or slice boundary, the extractor
-logs the affected filename and resyncs on 512-byte blocks.
+ownership only when running as root.
+
+In `--salvage --extract-dir` mode, intra-slice frame gaps inside a file leave
+a sparse zero-filled hole and preserve remaining bytes. If a gap crosses a
+header or slice boundary, the extractor sparse-extends any interrupted file,
+logs its name, and resyncs on 512-byte blocks. If a nested tar file loses its
+own header, 512-byte resync can extract inner entries and overwrite matching
+paths.
 
 Extraction stops immediately on storage faults (`ENOSPC`, `EDQUOT`, `EIO`,
 `EROFS`). Outside `--salvage`, extraction also stops on PAX decode errors,

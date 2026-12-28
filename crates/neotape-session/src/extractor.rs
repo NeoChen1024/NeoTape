@@ -255,8 +255,9 @@ impl ExtractorState {
                     let cap = u64::try_from(header.max_payload_size()).expect("usize fits in u64");
                     let missing_bytes = missing_frames.checked_mul(cap);
                     write_diagnostic(&format!(
-                        "neotape-extractor: warning: salvage detected {missing_frames} missing frame(s) in slice {slice} (ch_seq {}..{ch_seq})",
-                        prev.ch_seq + 1
+                        "neotape-extractor: warning: salvage detected {missing_frames} missing frame(s) in slice {slice} (ch_seq {}..={})",
+                        prev.ch_seq + 1,
+                        ch_seq - 1
                     ));
                     output.on_salvage_gap(missing_bytes);
                 } else {

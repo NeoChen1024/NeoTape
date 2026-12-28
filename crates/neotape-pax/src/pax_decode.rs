@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use neotape_core::common::escape_bytes_for_diagnostic;
 use neotape_core::plan::{MAX_RDEV_COMPONENT, PlanDeviceNumber, PlanKind, PlanTimestamp};
 use thiserror::Error;
 
@@ -207,6 +208,7 @@ pub struct PaxStreamDecoder {
     next_pax: Option<PaxOverrides>,
     saw_eoa: bool,
     salvage: bool,
+    after_salvage_resync: bool,
 }
 
 impl Default for PaxStreamDecoder {
@@ -234,6 +236,7 @@ impl PaxStreamDecoder {
             next_pax: None,
             saw_eoa: false,
             salvage,
+            after_salvage_resync: false,
         }
     }
 
@@ -241,6 +244,7 @@ impl PaxStreamDecoder {
     /// scan forward in 512-byte steps for the next valid tar header.
     pub fn enter_salvage_resync(&mut self) {
         self.next_pax = None;
+        self.after_salvage_resync = true;
         self.state = DecoderState::Resyncing {
             buf: [0u8; TAR_BLOCK_SIZE],
             filled: 0,
@@ -267,36 +271,40 @@ impl PaxStreamDecoder {
                 remaining,
                 pad_remaining,
             } => {
-                if missing < *remaining && i64::try_from(missing).is_ok() {
-                    *remaining -= missing;
-                    SalvageGapOutcome::SeekActiveFile {
-                        missing_bytes: missing,
+                if missing < *remaining {
+                    // Nit 1: avoid falling through to `missing - *remaining` when missing > i64::MAX.
+                    if i64::try_from(missing).is_ok() {
+                        *remaining -= missing;
+                        return SalvageGapOutcome::SeekActiveFile {
+                            missing_bytes: missing,
+                        };
+                    }
+                    self.enter_salvage_resync();
+                    return SalvageGapOutcome::EnteredResync;
+                }
+                let total_left = remaining.saturating_add(
+                    u64::try_from(*pad_remaining).expect("usize fits in u64"),
+                );
+                if missing <= total_left {
+                    let missing_file_bytes = *remaining;
+                    let pad_consumed =
+                        usize::try_from(missing - *remaining).expect("<= pad_remaining");
+                    let new_pad = *pad_remaining - pad_consumed;
+                    self.state = if new_pad > 0 {
+                        DecoderState::Padding { remaining: new_pad }
+                    } else {
+                        DecoderState::Header {
+                            buf: [0u8; TAR_BLOCK_SIZE],
+                            filled: 0,
+                        }
+                    };
+                    SalvageGapOutcome::FinishActiveFile {
+                        missing_file_bytes,
+                        total_missing: missing,
                     }
                 } else {
-                    let total_left = remaining.saturating_add(
-                        u64::try_from(*pad_remaining).expect("usize fits in u64"),
-                    );
-                    if missing <= total_left {
-                        let missing_file_bytes = *remaining;
-                        let pad_consumed =
-                            usize::try_from(missing - *remaining).expect("<= pad_remaining");
-                        let new_pad = *pad_remaining - pad_consumed;
-                        self.state = if new_pad > 0 {
-                            DecoderState::Padding { remaining: new_pad }
-                        } else {
-                            DecoderState::Header {
-                                buf: [0u8; TAR_BLOCK_SIZE],
-                                filled: 0,
-                            }
-                        };
-                        SalvageGapOutcome::FinishActiveFile {
-                            missing_file_bytes,
-                            total_missing: missing,
-                        }
-                    } else {
-                        self.enter_salvage_resync();
-                        SalvageGapOutcome::EnteredResync
-                    }
+                    self.enter_salvage_resync();
+                    SalvageGapOutcome::EnteredResync
                 }
             }
             DecoderState::Padding { remaining } => {
@@ -453,6 +461,7 @@ impl PaxStreamDecoder {
         }
         sink.on_salvage_warning("non-zero data after EOA marker in salvage mode; resyncing");
         self.next_pax = None;
+        self.after_salvage_resync = true;
         if is_valid_resync_header(block) {
             self.handle_header_or_resync(block, sink)
         } else {
@@ -581,6 +590,7 @@ impl PaxStreamDecoder {
             }
             // Stop at the first all-zero 512-byte block (matching GNU tar and bsdtar).
             self.saw_eoa = true;
+            self.after_salvage_resync = false;
             self.state = DecoderState::EndOfArchive {
                 buf: [0u8; TAR_BLOCK_SIZE],
                 filled: 0,
@@ -594,6 +604,7 @@ impl PaxStreamDecoder {
         let ustar_size = parse_octal_u64(&blk[124..136], "size")?.unwrap_or(0);
 
         if typeflag == b'x' || typeflag == b'g' {
+            self.after_salvage_resync = false;
             let max_u64 = u64::try_from(MAX_PAX_EXT_HEADER_SIZE).expect("fits u64");
             if ustar_size > max_u64 {
                 return Err(PaxDecodeError::PaxHeaderTooLarge(ustar_size));
@@ -633,6 +644,15 @@ impl PaxStreamDecoder {
         }
 
         let meta = build_entry_meta(blk, is_posix_ustar, kind, ustar_size, ov)?;
+        // Nit 2: if salvage resync landed directly on a bare USTAR header without a preceding
+        // PAX 'x' header, a lost 'x' header may have truncated path/linkpath or >8 GiB size.
+        if self.after_salvage_resync {
+            self.after_salvage_resync = false;
+            sink.on_salvage_warning(&format!(
+                "salvage recovered '{}' directly after gap without a preceding PAX extended header; long path, link target, or >8 GiB size may be truncated",
+                escape_bytes_for_diagnostic(&meta.path)
+            ));
+        }
         let file_size = meta.size;
         sink.begin_entry(meta).map_err(PaxDecodeError::Sink)?;
 
@@ -1074,6 +1094,7 @@ mod tests {
     struct CollectSink {
         entries: Vec<(PaxEntryMeta, Vec<u8>)>,
         active: Option<(PaxEntryMeta, Vec<u8>)>,
+        warnings: Vec<String>,
     }
 
     impl PaxDecodeSink for CollectSink {
@@ -1097,6 +1118,9 @@ mod tests {
             let done = self.active.take().expect("active regular file");
             self.entries.push(done);
             Ok(())
+        }
+        fn on_salvage_warning(&mut self, msg: &str) {
+            self.warnings.push(msg.to_owned());
         }
     }
 
@@ -1295,5 +1319,54 @@ mod tests {
         assert_eq!(sink.entries[0].1, b"11111");
         assert_eq!(sink.entries[1].0.path, b"second.txt");
         assert_eq!(sink.entries[1].1, b"22222");
+    }
+
+    #[test]
+    fn salvage_gap_guards_i64_max_underflow_and_warns_bare_ustar_after_resync() {
+        // Nit 1: missing < remaining with missing > i64::MAX must enter resync without underflow.
+        let mut dec = PaxStreamDecoder::with_salvage(true);
+        dec.state = DecoderState::FileData {
+            remaining: u64::MAX,
+            pad_remaining: 0,
+        };
+        assert_eq!(
+            dec.handle_salvage_gap(Some(u64::MAX - 1)),
+            SalvageGapOutcome::EnteredResync
+        );
+
+        // Nit 2: resync landing directly on a bare USTAR header (no preceding 'x') warns with name.
+        let bare_meta = PaxEntryMeta {
+            path: b"bare_after_gap.txt".to_vec(),
+            kind: PlanKind::Regular,
+            mode: 0o644,
+            size: 2,
+            mtime: Some(PlanTimestamp {
+                sec: 1_700_000_000,
+                nsec: 0,
+            }),
+            uid: Some(1000),
+            uname: Vec::new(),
+            gid: Some(1000),
+            gname: Vec::new(),
+            link_target: None,
+            rdev: None,
+        };
+        let mut stream = Vec::new();
+        write_entry_bytes(&bare_meta, b"ok", &mut stream).unwrap();
+        write_eoa_marker(&mut stream).unwrap();
+
+        let mut dec2 = PaxStreamDecoder::with_salvage(true);
+        dec2.enter_salvage_resync();
+        let mut sink = CollectSink::default();
+        dec2.feed(&stream, &mut sink).unwrap();
+        dec2.finish().unwrap();
+        assert_eq!(sink.entries.len(), 1);
+        assert!(
+            sink.warnings
+                .iter()
+                .any(|w| w.contains("bare_after_gap.txt") && w.contains("without a preceding PAX")),
+            "expected bare USTAR warning after resync, got {:?}",
+            sink.warnings
+        );
     }
 }

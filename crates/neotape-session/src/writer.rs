@@ -2197,10 +2197,11 @@ mod tests {
             client.write_message(&Message::frame_record(f1)).unwrap();
             let ack1 = client.read_message().unwrap().unwrap();
             assert_eq!(ack1.msg_type, MessageType::AckFrame);
-            // Close read half BEFORE sending archive_end so writer finishes NullDevice commit
-            // (status == Complete) while tx_thread fails to deliver the final ACK (m3).
-            client.shutdown_read().unwrap();
+            // Minor 3: send tape_eof and wait briefly so all Running-phase credit/ACK traffic
+            // finishes before closing the read half, isolating the post-Complete tx_err check.
             client.write_message(&Message::tape_eof()).unwrap();
+            thread::sleep(std::time::Duration::from_millis(100));
+            client.shutdown_read().unwrap();
             client.write_message(&Message::frame_record(f2)).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !done_srv.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
@@ -2236,8 +2237,12 @@ mod tests {
             "writer hung waiting for half-closed peer after Complete: {elapsed:?}"
         );
         assert!(
-            matches!(res, Err(WriterError::Protocol(_))),
-            "expected protocol error when final ACK cannot be delivered, got {res:?}"
+            matches!(
+                res,
+                Err(WriterError::Protocol(ref msg))
+                    if msg.contains("failed to send acknowledgement to source")
+            ),
+            "expected post-Complete final ACK delivery error, got {res:?}"
         );
     }
 }
