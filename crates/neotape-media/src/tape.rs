@@ -1044,4 +1044,61 @@ mod tests {
         core.eject().unwrap();
         assert!(core.backend.mtop_results.is_empty());
     }
+
+    #[test]
+    fn record_reader_clamps_mtfsf_step_to_24bit_scsi_space_limit() {
+        #[derive(Debug, Default)]
+        struct StepRecorder {
+            steps: std::sync::Arc<std::sync::Mutex<Vec<i32>>>,
+        }
+        impl MediaDevice for StepRecorder {
+            fn device_label(&self) -> &'static str {
+                "step-recorder"
+            }
+            fn read_record(&mut self) -> Result<RecordEvent, MediaError> {
+                Ok(RecordEvent::End)
+            }
+            fn write_record(&mut self, _data: &[u8]) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn write_filemark(&mut self, _count: i32) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn rewind(&mut self) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn space_to_eod(&mut self) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn space_fwd_filemarks(&mut self, count: i32) -> Result<(), MediaError> {
+                self.steps.lock().unwrap().push(count);
+                Ok(())
+            }
+            fn space_back_filemarks(&mut self, _count: i32) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn space_fwd_records(&mut self, _count: i32) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn space_back_records(&mut self, _count: i32) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn set_variable_block_mode(&mut self) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn status(&self) -> Result<TapeStatus, MediaError> {
+                Ok(TapeStatus {
+                    gstat: GMT_ONLINE,
+                    ..TapeStatus::default()
+                })
+            }
+        }
+        let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut rr = RecordReader::from_device(Box::new(StepRecorder {
+            steps: std::sync::Arc::clone(&steps),
+        }));
+        rr.skip_files(0x0100_0005).unwrap();
+        let recorded = steps.lock().unwrap().clone();
+        assert_eq!(recorded, vec![0x7F_FFFF, 0x7F_FFFF, 7]);
+    }
 }

@@ -341,9 +341,17 @@ impl SummaryOutputHandle {
         let Some(path) = path else {
             return Ok(None);
         };
-        let probe = AtomicOutputWriter::open(Some(path))
-            .map_err(|e| CliError::runtime(format!("open summary {}: {e}", path.display())))?;
-        drop(probe);
+        // A FIFO or character/block device is opened only once when the report is written,
+        // so probing it early would send a premature EOF to a waiting reader. Regular files,
+        // new paths, and directories are still write-probed at startup.
+        let skip_probe = fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir());
+        if !skip_probe {
+            drop(
+                AtomicOutputWriter::open(Some(path)).map_err(|e| {
+                    CliError::runtime(format!("open summary {}: {e}", path.display()))
+                })?,
+            );
+        }
         Ok(Some(Self {
             path: path.to_path_buf(),
         }))

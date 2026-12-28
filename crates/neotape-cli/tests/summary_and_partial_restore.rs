@@ -973,3 +973,79 @@ fn target_uid_and_magic_header_bitflips_are_not_skipped_and_sigterm_leaves_no_su
         );
     }
 }
+
+#[test]
+fn summary_output_to_fifo_delivers_report_and_partial_recovers_mid_restore_corrupt_vol2() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Existing directory as --summary-output fails immediately at startup (exit 1).
+    let existing_dir = tmp.path().join("already_a_dir");
+    fs::create_dir(&existing_dir).unwrap();
+    let dir_fail = Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+        .args(["-l", &format!("unix://{}", tmp.path().join("dir.sock").display())])
+        .args(["-i", "/dev/null", "--summary-output"]).arg(&existing_dir)
+        .output().unwrap();
+    assert_eq!(dir_fail.status.code(), Some(1));
+
+    // 2. FIFO as --summary-output must NOT be opened+closed at startup; background reader must
+    //    receive the complete JSON report when the archive finishes.
+    let fifo = tmp.path().join("summary.fifo");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let reader_guard = ChildGuard::new(
+        Command::new("cat").arg(&fifo).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap(),
+    );
+    let raw_in = tmp.path().join("fifo_in.bin");
+    fs::write(&raw_in, b"fifo-summary-payload").unwrap();
+    let raw_sock = tmp.path().join("fifo_raw.sock");
+    let mut raw_srv = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_neotape-raw-store"))
+            .args(["-l", &format!("unix://{}", raw_sock.display()), "-i"]).arg(&raw_in)
+            .args(["-b", "4K", "--summary-output"]).arg(&fifo)
+            .stderr(Stdio::piped()).spawn().unwrap(),
+    );
+    wait_for_socket(&raw_sock, &mut raw_srv);
+    let fifo_spool = tmp.path().join("fifo_spool");
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_neotape-write"))
+            .args(["-c", &format!("unix://{}", raw_sock.display()), "--spool"]).arg(&fifo_spool)
+            .status().unwrap().code(),
+        Some(0)
+    );
+    assert_eq!(raw_srv.wait_with_timeout(Duration::from_secs(10)).status.code(), Some(0));
+    let fifo_out = reader_guard.wait_with_timeout(Duration::from_secs(10));
+    assert!(fifo_out.status.success());
+    let fifo_text = String::from_utf8_lossy(&fifo_out.stdout);
+    assert!(fifo_text.contains("\"format\": \"neotape-summary/1\""));
+    assert!(fifo_text.contains("\"total_content_bytes\": 20"));
+
+    // 3. Partial restore (--slices) after Vol 1 already accepted frames (processed_frames > 0):
+    //    a corrupt first record on Vol 2 is rejected as a recoverable bad volume and feeding
+    //    the real remaining volumes still completes with exit 0.
+    let (_plan, _sum, spools) =
+        build_multi_slice_signed_archive(tmp.path(), "midcorrupt", 6, "4K", Some("24K"), None);
+    assert!(spools.len() >= 3);
+    let bad_vol2 = tmp.path().join("bad_vol2");
+    fs::create_dir(&bad_vol2).unwrap();
+    for entry in fs::read_dir(&spools[1]).unwrap() {
+        let p = entry.unwrap().path();
+        let mut bytes = fs::read(&p).unwrap();
+        if p.file_name().unwrap() == "NT000000.NTS" {
+            bytes[512] ^= 0xFF; // corrupt payload of first record on Vol 2
+        }
+        fs::write(bad_vol2.join(p.file_name().unwrap()), &bytes).unwrap();
+    }
+    let dst = tmp.path().join("dst_midcorrupt");
+    let mut seq = vec![spools[0].clone(), bad_vol2];
+    seq.extend(spools[1..].iter().cloned());
+    let mut codes = vec![0i32, 1i32];
+    codes.extend(std::iter::repeat_n(0i32, spools.len() - 1));
+    let (ext_out, _) = run_partial_extractor_readers(
+        &tmp.path().join("ext_midcorrupt.sock"),
+        &["--extract-dir", dst.to_str().unwrap(), "--slices", "1,6"],
+        &seq,
+        &codes,
+    );
+    assert_eq!(ext_out.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&ext_out.stderr));
+    assert!(String::from_utf8_lossy(&ext_out.stderr).contains("waiting for correct volume"));
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+}
